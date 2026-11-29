@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="18 18 72 72" role="img" aria-labelledby="noema-title">
+  <title id="noema-title">Noema</title>
+  <defs>
+    <linearGradient id="noema-gradient" gradientUnits="userSpaceOnUse" x1="36" y1="33" x2="84" y2="87">
+      <stop offset="0" stop-color="#1346C9"/>
+      <stop offset=".5" stop-color="#6F5CF6"/>
+      <stop offset="1" stop-color="#9F5EF8"/>
+    </linearGradient>
+    <linearGradient id="noema-star" gradientUnits="userSpaceOnUse" x1="81" y1="22" x2="99" y2="40">
+      <stop offset="0" stop-color="#A78BFA"/>
+      <stop offset="1" stop-color="#735BF5"/>
+    </linearGradient>
+  </defs>
+  <rect x="18.246" y="18.246" width="71.508" height="71.508" rx="16.91" fill="#FFFFFF" stroke="#E5E7EE" stroke-width=".492"/>
+  <g transform="translate(15 15) scale(.65)">
+    <g fill="none" stroke-linecap="round" stroke-width="16">
+      <path d="M36,36V84M84,36V84" stroke="#0E0F12"/>
+      <path d="M36,33L84,87" stroke="url(#noema-gradient)"/>
+    </g>
+    <path d="M90,22L92.6,28.4L99,31L92.6,33.6L90,40L87.4,33.6L81,31L87.4,28.4Z" fill="url(#noema-star)"/>
+    <path d="M24,89.8a2.2,2.2 0,1 1,0 4.4a2.2,2.2 0,1 1,0 -4.4Z" fill="#5379E4"/>
+  </g>
+</svg>

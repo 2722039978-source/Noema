@@ -1,0 +1,13 @@
+<resources>
+    <string name="noema_cua_service_label">Noema 读屏</string>
+    <string name="noema_cua_service_description">仅在解锁、用户选定应用并确认可见停止控件后读取脱敏节点。音量减键、通知或悬浮窗均可停止。</string>
+    <string name="noema_cua_approval_title">确认 Noema 操作</string>
+    <string name="noema_cua_approval_details">目标应用 %1$s\n界面目标 %2$s\n操作 %3$s\n授权仅用于本次操作，最迟于 %4$d 秒后失效。</string>
+    <string name="noema_cua_approval_allow">批准此步骤</string>
+    <string name="noema_cua_approval_deny">拒绝</string>
+    <string name="noema_cua_approval_stop">停止读屏</string>
+    <string name="noema_cua_action_scroll">滚动</string>
+    <string name="noema_cua_action_send">发送</string>
+    <string name="noema_cua_action_delete">删除</string>
+    <string name="noema_cua_action_change">执行操作</string>
+</resources>

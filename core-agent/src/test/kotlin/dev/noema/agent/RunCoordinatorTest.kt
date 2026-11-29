@@ -1,0 +1,416 @@
+package dev.noema.agent
+
+import dev.noema.skills.CalendarOperation
+import dev.noema.skills.CalendarOutcome
+import dev.noema.skills.CardEnvelope
+import dev.noema.skills.ExecutionGrantRef
+import dev.noema.skills.ModelResult
+import dev.noema.skills.SessionScope
+import dev.noema.skills.SkillFailureCode
+import dev.noema.skills.SkillKey
+import dev.noema.skills.SkillResult
+import dev.noema.skills.SkillUiPayload
+import dev.noema.skills.ToolEffectState
+import dev.noema.skills.TurnRef
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.URI
+
+class RunCoordinatorTest {
+    private val scope = SessionScope.Persistent(TurnRef("chat", "turn", "run"))
+    private val profile = ModelProfile("profile", "1", "model", URI("https://example.org/v1/chat/completions"), LlmProtocol.OpenAiChat)
+    private val tool = ProviderTool("noema_t0001", SkillKey("calendar.query", "1", "b".repeat(64)), "Query", JsonObject(emptyMap()), setOf("schema"))
+    private val call = ProviderCall("call", tool.wireName, JsonObject(emptyMap()), setOf("input"))
+    private val input = ModelMessage.User("Read the schedule", setOf("input"))
+
+    @Test
+    fun textTurnPublishesOnlyJournaledPhases() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.TextDelta("Answer"), LlmStreamEvent.Completed(emptyList())) }
+        val coordinator = fixture.coordinator(this)
+
+        requireNotNull(coordinator.start(input)).join()
+
+        assertEquals(AgentTurnState.Delivered(DeliveryOutcome.Completed, emptyList()), coordinator.status.value.state)
+        assertEquals(fixture.journal.entries.size.toLong(), coordinator.status.value.lastSeq)
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L), fixture.journal.entries.map { it.seq })
+        assertEquals(listOf("Input", "Reasoning", "Executing", "Delivered"), fixture.journal.entries.mapNotNull {
+            (it.event as? AgentEvent.StateChanged)?.state?.javaClass?.simpleName
+        })
+        assertEquals(AgentEvent.AssistantText("Answer"), fixture.journal.entries[2].event)
+    }
+
+    @Test
+    fun proxyAuthenticationAndTlsFailuresSurfaceDiagnosticsWithoutModelRetries() = runBlocking {
+        val cases = listOf(StreamFailure.ProxyAuthentication to HttpsConnectionFailure.ProxyAuthentication,
+            StreamFailure.Tls to HttpsConnectionFailure.Tls)
+        for ((reason, diagnostic) in cases) {
+            val fixture = Fixture { flowOf(LlmStreamEvent.Failed(reason)) }
+            val coordinator = fixture.coordinator(this)
+            requireNotNull(coordinator.start(input)).join()
+            assertEquals(1, fixture.requestCount)
+            assertEquals(AgentTurnState.Failed(RunFailure.Provider, diagnostic.userMessage), coordinator.status.value.state)
+        }
+    }
+
+    @Test
+    fun sealedCallsUseOnlyFrozenAliasesAndNeverReplayAnAlreadyDispatchedCall() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call))) }
+        val coordinator = fixture.coordinator(this)
+
+        requireNotNull(coordinator.start(input)).join()
+
+        assertEquals(1, fixture.dispatchCount)
+        assertEquals(2, fixture.requestCount)
+        assertEquals(RunFailure.Protocol, (coordinator.status.value.state as AgentTurnState.Failed).reason)
+        assertEquals(1, fixture.journal.entries.count { it.event is AgentEvent.CardUpsert })
+    }
+
+    @Test
+    fun unknownAliasAndUnsealedStreamNeverReachTheToolResolver() = runBlocking {
+        val responses = listOf(flowOf(LlmStreamEvent.Completed(listOf(call.copy(wireName = "unlisted")))),
+            flowOf(LlmStreamEvent.TextDelta("partial")))
+        for (response in responses) {
+            val fixture = Fixture { response }
+            val run = fixture.coordinator(this)
+            requireNotNull(run.start(input)).join()
+            assertEquals(0, fixture.resolveCount)
+            assertEquals(0, fixture.dispatchCount)
+            assertEquals(RunFailure.Protocol, (run.status.value.state as AgentTurnState.Failed).reason)
+        }
+    }
+
+    @Test
+    fun aSealedToolResponseCompletesTheFlowNormallyAndRetainsContinuation() = runBlocking {
+        val completion = CompletableDeferred<Throwable?>()
+        val continuation = ContinuationRef(profile, scope, "session", "opaque", setOf("input"))
+        val fixture = Fixture { request ->
+            if (request.messages.size == 1) {
+                flowOf(LlmStreamEvent.Completed(listOf(call), continuation)).onCompletion { completion.complete(it) }
+            } else flow {
+                assertEquals(null, completion.await())
+                assertEquals(continuation, request.continuationRef)
+                emit(LlmStreamEvent.Completed(emptyList()))
+            }
+        }
+        val run = fixture.coordinator(this)
+
+        requireNotNull(run.start(input)).join()
+
+        assertEquals(1, fixture.dispatchCount)
+        assertEquals(2, fixture.requestCount)
+        assertTrue(run.status.value.state is AgentTurnState.Delivered)
+    }
+
+    @Test
+    fun eventsAfterASealedResponsePreventToolDispatch() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call)), LlmStreamEvent.TextDelta("too late")) }
+        val run = fixture.coordinator(this)
+
+        requireNotNull(run.start(input)).join()
+
+        assertEquals(0, fixture.dispatchCount)
+        assertEquals(RunFailure.Protocol, (run.status.value.state as AgentTurnState.Failed).reason)
+    }
+
+    @Test
+    fun rejectsAChangedTargetAtTheExecutionBoundaryEvenAfterLocalApproval() = runBlocking {
+        val fixture = Fixture { request ->
+            if (request.messages.size == 1) flowOf(LlmStreamEvent.Completed(listOf(call)))
+            else flowOf(LlmStreamEvent.Completed(emptyList()))
+        }
+        fixture.decide = { request, proof ->
+            when (proof) {
+                null -> PermissionDecision.Ask(ApprovalChallenge("approval", request, "Review selected calendar", 30_000L))
+                "approval" -> if (fixture.permissionCount == 2) grant(request)
+                else PermissionDecision.Deny(DenyReason.Stale, "Target changed")
+                else -> error("Wrong proof")
+            }
+        }
+        val coordinator = fixture.coordinator(this)
+        val job = requireNotNull(coordinator.start(input))
+        withTimeout(5_000) { coordinator.status.first { it.state is AgentTurnState.AwaitingApproval } }
+
+        assertFalse(coordinator.resolveLocalApproval("another", true))
+        assertTrue(coordinator.resolveLocalApproval("approval", true))
+        assertFalse(coordinator.resolveLocalApproval("approval", true))
+        job.join()
+
+        assertEquals(3, fixture.permissionCount)
+        assertEquals(0, fixture.dispatchCount)
+        assertEquals(2, fixture.requestCount)
+        assertTrue(fixture.journal.entries.any { (it.event as? AgentEvent.ToolFailed)?.failure?.code == SkillFailureCode.Denied })
+    }
+
+    @Test
+    fun stopClosesProviderFlowAndInvalidatesEpochBeforeReturning() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val exited = CompletableDeferred<Unit>()
+        val fixture = Fixture {
+            flow {
+                entered.complete(Unit)
+                try { awaitCancellation() } finally { exited.complete(Unit) }
+            }
+        }
+        val coordinator = fixture.coordinator(this)
+        val job = requireNotNull(coordinator.start(input))
+        withTimeout(5_000) { entered.await() }
+
+        assertTrue(coordinator.stop(CancelReason.EmergencyStop))
+        assertEquals(1L, coordinator.epoch)
+        withTimeout(5_000) { exited.await() }
+        job.join()
+
+        assertEquals(AgentTurnState.Cancelled(CancelReason.EmergencyStop, emptyList()), coordinator.status.value.state)
+        assertFalse(coordinator.stop(CancelReason.User))
+        assertEquals(null, coordinator.start(input))
+    }
+
+    @Test
+    fun backgroundRestrictionClosesProviderAndPersistsTheLastSafeStage() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val exited = CompletableDeferred<Unit>()
+        val fixture = Fixture {
+            flow {
+                entered.complete(Unit)
+                try { awaitCancellation() } finally { exited.complete(Unit) }
+            }
+        }
+        val coordinator = fixture.coordinator(this)
+        assertFalse(coordinator.pauseForBackground())
+        val job = requireNotNull(coordinator.start(input))
+        withTimeout(5_000) { entered.await() }
+
+        assertTrue(coordinator.pauseForBackground())
+        assertFalse(coordinator.isActive)
+        assertEquals(1L, coordinator.epoch)
+        assertEquals(1, fixture.invalidations)
+        assertFalse(coordinator.stop(CancelReason.User))
+        withTimeout(5_000) { exited.await() }
+        job.join()
+
+        val paused = AgentTurnState.Paused(PauseReason.BackgroundRestricted, ResumeStage.Reasoning, null)
+        assertEquals(paused, coordinator.status.value.state)
+        assertEquals(paused, fixture.journal.checkpoint(scope)?.state)
+        assertEquals(0, fixture.dispatchCount)
+        assertEquals(1, fixture.requestCount)
+    }
+
+    @Test
+    fun backgroundRestrictionRevokesAPendingApprovalBeforeReturning() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call))) }
+        fixture.decide = { request, _ ->
+            PermissionDecision.Ask(ApprovalChallenge("approval", request, "Review selected calendar", 30_000L))
+        }
+        val coordinator = fixture.coordinator(this)
+        val job = requireNotNull(coordinator.start(input))
+        withTimeout(5_000) { coordinator.status.first { it.state is AgentTurnState.AwaitingApproval } }
+
+        assertTrue(coordinator.pauseForBackground())
+        assertFalse(coordinator.resolveLocalApproval("approval", true))
+        job.join()
+
+        assertEquals(AgentTurnState.Paused(PauseReason.BackgroundRestricted, ResumeStage.Tooling, null),
+            fixture.journal.checkpoint(scope)?.state)
+        assertEquals(0, fixture.dispatchCount)
+        assertEquals(1, fixture.requestCount)
+    }
+
+    @Test
+    fun backgroundRestrictionPreservesAnUnverifiedInFlightTool() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call))) }
+        fixture.performTool = { entered.complete(Unit); awaitCancellation() }
+        val coordinator = fixture.coordinator(this)
+        val job = requireNotNull(coordinator.start(input))
+        withTimeout(5_000) { entered.await() }
+
+        assertTrue(coordinator.pauseForBackground())
+        job.join()
+
+        assertEquals(AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null),
+            fixture.journal.checkpoint(scope)?.state)
+        assertTrue(fixture.journal.entries.any {
+            (it.event as? AgentEvent.ToolFailed)?.failure?.effectState == ToolEffectState.EffectUnknown
+        })
+        assertEquals(1, fixture.dispatchCount)
+        assertEquals(1, fixture.requestCount)
+    }
+
+    @Test
+    fun completedUnknownReceiptWinsARaceWithBackgroundRestriction() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call))) }
+        val coordinator = fixture.coordinator(this)
+        fixture.performTool = {
+            assertTrue(coordinator.pauseForBackground())
+            SkillResult.Failure(SkillFailureCode.EffectUnknown, "Unknown", ToolEffectState.EffectUnknown,
+                receiptRef = "unknown-receipt")
+        }
+
+        requireNotNull(coordinator.start(input)).join()
+
+        assertEquals(AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, "unknown-receipt"),
+            fixture.journal.checkpoint(scope)?.state)
+        assertTrue(fixture.journal.entries.any { it.event == AgentEvent.EffectRecorded("call", "unknown-receipt") })
+        assertEquals(1, fixture.dispatchCount)
+        assertEquals(1, fixture.requestCount)
+    }
+
+    @Test
+    fun unknownEffectPausesWithoutAnotherModelCallOrDispatch() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call))) }
+        fixture.result = SkillResult.Failure(SkillFailureCode.EffectUnknown, "Unknown", ToolEffectState.EffectUnknown,
+            receiptRef = "unknown-receipt")
+        val coordinator = fixture.coordinator(this)
+
+        requireNotNull(coordinator.start(input)).join()
+
+        assertEquals(1, fixture.dispatchCount)
+        assertEquals(1, fixture.requestCount)
+        assertEquals(PauseReason.EffectUnknown, (coordinator.status.value.state as AgentTurnState.Paused).reason)
+        assertTrue(fixture.journal.entries.any { it.event == AgentEvent.EffectRecorded("call", "unknown-receipt") })
+    }
+
+    @Test
+    fun cancellingAnInFlightToolFromItsTransportLeavesAnUnknownEffect() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call))) }
+        fixture.performTool = { throw kotlinx.coroutines.CancellationException("Transport detached") }
+        val coordinator = fixture.coordinator(this)
+
+        requireNotNull(coordinator.start(input)).join()
+
+        assertEquals(1, fixture.dispatchCount)
+        assertEquals(1, fixture.requestCount)
+        assertEquals(AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null), coordinator.status.value.state)
+        assertTrue(fixture.journal.entries.any {
+            (it.event as? AgentEvent.ToolFailed)?.failure?.effectState == ToolEffectState.EffectUnknown
+        })
+    }
+
+    @Test
+    fun stopsNonEmptyDeliveryWithAnUnknownEffectCheckpoint() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val fixture = Fixture { flowOf(LlmStreamEvent.TextDelta("Draft ready"), LlmStreamEvent.Completed(emptyList())) }
+        fixture.deliveryIds = listOf("draft-op")
+        fixture.finishDelivery = { entered.complete(Unit); awaitCancellation() }
+        val coordinator = fixture.coordinator(this)
+        val job = requireNotNull(coordinator.start(input))
+        withTimeout(5_000) { entered.await() }
+
+        assertTrue(coordinator.stop(CancelReason.User))
+        job.join()
+
+        assertEquals(AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null), coordinator.status.value.state)
+        assertTrue(fixture.journal.entries.any { it.event == AgentEvent.StateChanged(
+            AgentTurnState.Executing(ExecutionStep.Delivery(listOf("draft-op")))) })
+        assertEquals(1, fixture.requestCount)
+    }
+
+    @Test
+    fun mismatchedCanonicalToolArgumentsNeverReachTooling() = runBlocking {
+        val fixture = Fixture { request ->
+            if (request.messages.size == 1) flowOf(LlmStreamEvent.Completed(listOf(call)))
+            else flowOf(LlmStreamEvent.Completed(emptyList()))
+        }
+        fixture.boundArgsDigest = "c".repeat(64)
+        val coordinator = fixture.coordinator(this)
+
+        requireNotNull(coordinator.start(input)).join()
+
+        assertEquals(0, fixture.permissionCount)
+        assertEquals(0, fixture.dispatchCount)
+        assertFalse(fixture.journal.entries.any { (it.event as? AgentEvent.StateChanged)?.state is AgentTurnState.Tooling })
+    }
+
+    private fun grant(request: PermissionRequest): PermissionDecision.Allow = PermissionDecision.Allow(
+        ExecutionGrantRef("tool-grant", (request.subject as PermissionSubject.Tool).callId, request.epoch)
+    )
+
+    private inner class Fixture(private val response: (LlmRequest) -> Flow<LlmStreamEvent>) {
+        val journal = TestJournal()
+        var requestCount = 0
+        var resolveCount = 0
+        var dispatchCount = 0
+        var performTool: suspend () -> SkillResult = { result }
+        var permissionCount = 0
+        var invalidations = 0
+        var boundArgsDigest = canonicalCallArguments(call.arguments).sha256
+        var deliveryIds: List<String> = emptyList()
+        var finishDelivery: suspend () -> TurnDelivery = { TurnDelivery.Verified(DeliveryOutcome.Completed, emptyList()) }
+        var decide: (PermissionRequest, String?) -> PermissionDecision = { request, _ -> grant(request) }
+        private val card = SkillUiPayload.CalendarReceipt(CalendarOperation.Query, emptyList(), 0, null, CalendarOutcome.Observed, "receipt")
+        var result: SkillResult = SkillResult.Success(ModelResult("No events", listOf("tool-source")),
+            listOf(CardEnvelope(1, 0, card.kind, "card", 1, scope.turn.turnId, scope.turn.runId, call.callId, tool.key.skillId, card)), "receipt")
+
+        fun coordinator(parent: kotlinx.coroutines.CoroutineScope): RunCoordinator<SessionScope.Persistent> = RunCoordinator(
+            scope, parent, journal, object : LlmProviderClient {
+                override val protocol = profile.protocol
+                override fun stream(request: LlmRequest): Flow<LlmStreamEvent> {
+                    requestCount++
+                    return response(request)
+                }
+            }, object : RunPermissionBoundary {
+                override suspend fun evaluate(request: PermissionRequest, approvalId: String?): PermissionDecision {
+                    permissionCount++
+                    return decide(request, approvalId)
+                }
+
+                override fun approveFromTrustedUi(approvalId: String, scope: SessionScope, epoch: Long) = true
+                override fun denyFromTrustedUi(approvalId: String, scope: SessionScope, epoch: Long) = true
+                override fun consumeTool(request: PermissionRequest, grant: ExecutionGrantRef) = true
+                override fun invalidateRun(scope: SessionScope) { invalidations++ }
+            }, object : TurnDriver<SessionScope.Persistent> {
+                override suspend fun prepare(prompt: TurnPrompt<SessionScope.Persistent>, approvalId: String?): ModelPreparation {
+                    val requestId = "request-${prompt.attempt}"
+                    val refs = prompt.messages.flatMap { it.sourceRefs }.toSet() + tool.sourceRefs
+                    return ModelPreparation.Ready(LlmRequest(requestId, scope, profile, prompt.effort, EffectiveReasoning.EndpointDefault,
+                        2048, prompt.messages, listOf(tool), EgressGrantRef("grant", requestId, profile.endpoint, refs, "a".repeat(64)),
+                        "session", prompt.continuation))
+                }
+
+                override suspend fun resolve(call: ProviderCall, tool: ProviderTool, scope: SessionScope.Persistent, epoch: Long): ToolPreparation {
+                    resolveCount++
+                    val request = PermissionRequest(scope, PermissionSubject.Tool(call.callId, tool.key, "Read"), boundArgsDigest,
+                        "calendar:chosen", epoch, PermissionGate.Tool)
+                    return ToolPreparation.Valid(request) {
+                        dispatchCount++
+                        performTool()
+                    }
+                }
+
+                override fun deliveryOperationIds(scope: SessionScope.Persistent) = deliveryIds
+
+                override suspend fun deliver(scope: SessionScope.Persistent, operationIds: List<String>, epoch: Long) =
+                    finishDelivery()
+            }, wallClock = { 0L })
+    }
+
+    private inner class TestJournal : RunJournal<SessionScope.Persistent> {
+        val entries = mutableListOf<JournalEntry>()
+        private var checkpoint: RunCheckpoint<SessionScope.Persistent>? = null
+
+        override suspend fun append(update: JournalUpdate<SessionScope.Persistent>): AppendResult {
+            if (update.expectedLastSeq != entries.size.toLong()) return AppendResult.Stale(entries.size.toLong())
+            update.events.forEach { entries += JournalEntry(update.scope.turn, entries.size + 1L, 0L, it.event) }
+            checkpoint = update.checkpoint
+            return AppendResult.Stored(entries.size.toLong())
+        }
+
+        override suspend fun checkpoint(scope: SessionScope.Persistent): RunCheckpoint<SessionScope.Persistent>? = checkpoint
+
+        override fun observe(scope: SessionScope.Persistent, afterSeq: Long): Flow<JournalEntry> = flow {
+            entries.filter { it.seq > afterSeq }.forEach { emit(it) }
+        }
+    }
+}

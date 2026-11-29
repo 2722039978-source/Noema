@@ -1,0 +1,23 @@
+Noema uses subsets of LXGW WenKai and the original JetBrains Mono fonts.
+
+Noema UI Text Regular and Medium, subsets of LXGW WenKai 1.521 under SIL Open Font License 1.1
+Copyright 2021–2025 LXGW and copyright 2020 The Klee Project Authors.
+License: LXGW-WenKai-OFL.txt
+Source: https://github.com/lxgw/LxgwWenKai/tree/v1.521/fonts/TTF
+Original LXGWWenKai-Regular.ttf  b64b7add297672bf04c54ce229678ddf09b4f9671cb1ece1f24c868f4226edd0
+Original LXGWWenKai-Medium.ttf   1b74667333612eb05b7a1a70a9b324458251cd81e9a1d6c1bfd22da871734b9c
+Shipped wenkai_regular.ttf       ae03f19c8ed2a4c91f69e19876118118bc7965032831aabbe0a5e726e0cc2582
+Shipped wenkai_medium.ttf        6bc377944e026f9252d6ddbe2bdeb0ebfaa411bf5facc9d0e2a4936b5bbe4095
+Recipe uses fontTools 4.68.0 and Python 3.14.7 under tools/fonts/subset_wenkai.py.
+wenkai-codepoints.txt canonical LF SHA-256
+3a75d48b4deac741d088ac3d1feb7870c47ef994da2157b69de4977a7ffd6fc2
+The fixed set combines GB2312 level-one Han characters, production UI characters, punctuation, and Latin characters.
+
+JetBrains Mono 2.304, SIL Open Font License 1.1
+Copyright 2020 The JetBrains Mono Project Authors.
+License: JetBrains-Mono-OFL.txt
+Source: https://github.com/JetBrains/JetBrainsMono/tree/v2.304/fonts/ttf
+jetbrains_mono_regular.ttf  a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f
+jetbrains_mono_medium.ttf   31c92d01a8a08528b718a43addf0ad3df0af2ca4b7b3290a452f70f358e14d3d
+
+All fingerprints are SHA-256.

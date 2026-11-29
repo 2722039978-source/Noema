@@ -1,0 +1,633 @@
+package dev.noema.agent
+
+import dev.noema.skills.ExecutionGrantRef
+import dev.noema.skills.SessionScope
+import dev.noema.skills.SkillFailureCode
+import dev.noema.skills.SkillResult
+import dev.noema.skills.ToolEffectState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+interface RunPermissionBoundary : PermissionEngine {
+    fun approveFromTrustedUi(approvalId: String, scope: SessionScope, epoch: Long): Boolean
+    fun denyFromTrustedUi(approvalId: String, scope: SessionScope, epoch: Long): Boolean
+    fun consumeTool(request: PermissionRequest, grant: ExecutionGrantRef): Boolean
+    fun invalidateRun(scope: SessionScope)
+}
+
+data class RunStatus(val state: AgentTurnState, val lastSeq: Long)
+
+data class TurnPrompt<S : SessionScope>(
+    val scope: S,
+    val epoch: Long,
+    val attempt: Int,
+    val effort: ReasoningEffort,
+    val messages: List<ModelMessage>,
+    val continuation: ContinuationRef?,
+)
+
+sealed interface ModelPreparation {
+    data class Ready(val request: LlmRequest) : ModelPreparation
+    data class Ask(val challenge: ApprovalChallenge) : ModelPreparation
+    data class Pause(val reason: PauseReason) : ModelPreparation
+}
+
+sealed interface ToolPreparation {
+    data class Invalid(val failure: SkillResult.Failure) : ToolPreparation {
+        init { require(failure.effectState == ToolEffectState.NotDispatched) }
+    }
+
+    /** The resolver must validate the pinned schema and capture typed arguments before creating this plan. */
+    class Valid(
+        val request: PermissionRequest,
+        val required: Boolean = false,
+        val execute: suspend (ExecutionGrantRef) -> SkillResult,
+    ) : ToolPreparation
+
+    /** Built-in discovery control. It has no effect permission or deliverable card. */
+    data class Selection(val safeModelReply: String, val sourceRefs: Set<String>) : ToolPreparation
+}
+
+sealed interface TurnDelivery {
+    data class Verified(val outcome: DeliveryOutcome, val receiptRefs: List<String>) : TurnDelivery
+    data class Paused(val reason: PauseReason, val checkpointRef: String? = null) : TurnDelivery
+    data class Failed(val safeMessage: String) : TurnDelivery
+}
+
+interface TurnDriver<S : SessionScope> {
+    /** Budget, immutable request encoding and source grants are evaluated before a request is ready. */
+    suspend fun prepare(prompt: TurnPrompt<S>, approvalId: String?): ModelPreparation
+    suspend fun resolve(call: ProviderCall, tool: ProviderTool, scope: S, epoch: Long): ToolPreparation
+    fun deliveryOperationIds(scope: S): List<String> = emptyList()
+    suspend fun deliver(scope: S, operationIds: List<String>, epoch: Long): TurnDelivery {
+        check(operationIds.isEmpty())
+        return TurnDelivery.Verified(DeliveryOutcome.Completed, emptyList())
+    }
+    fun close(scope: S) = Unit
+}
+
+/** Single writer for one registered turn. Journal commits precede UI publication. */
+class RunCoordinator<S : SessionScope>(
+    val scope: S,
+    private val parent: CoroutineScope,
+    private val journal: RunJournal<S>,
+    private val provider: LlmProviderClient,
+    private val permissions: RunPermissionBoundary,
+    private val driver: TurnDriver<S>,
+    private val wallClock: () -> Long = System::currentTimeMillis,
+    private val monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val modelTimeoutMs: Long = 120_000L,
+    private val resume: RunResumePoint<S>? = null,
+) {
+    init { require(resume == null || resume.scope == scope) }
+    private val gate = Any()
+    private var worker: Job? = null
+    private var started = false
+    private var closed = false
+    private var interruption: Interruption? = null
+    private var pendingApproval: PendingApproval? = null
+    private var inFlightCall: String? = null
+    private var inFlightDelivery = false
+    private val dispatchedCalls = mutableSetOf<String>()
+    private val receipts = linkedSetOf<String>()
+
+    @Volatile
+    var isActive: Boolean = false
+        private set
+
+    @Volatile
+    var epoch: Long = resume?.epoch ?: 0
+        private set
+
+    private val mutableStatus = MutableStateFlow(RunStatus(resume?.paused ?: AgentTurnState.Input, resume?.lastSeq ?: 0L))
+    val status: StateFlow<RunStatus> = mutableStatus.asStateFlow()
+
+    fun events(afterSeq: Long = 0) = journal.observe(scope, afterSeq)
+
+    @OptIn(DelicateCoroutinesApi::class)
+    fun start(input: ModelMessage.User, effort: ReasoningEffort = ReasoningEffort()): Job? {
+        synchronized(gate) {
+            if (started || closed) return null
+            started = true
+            isActive = true
+        }
+        val snapshot = input.copy(sourceRefs = input.sourceRefs.toSet(), attachments = input.attachments.map {
+            it.copy(sourceRefs = it.sourceRefs.toSet())
+        })
+        val job = parent.launch(start = CoroutineStart.ATOMIC) { runTurn(snapshot, effort) }
+        val stoppedBeforeLaunch = synchronized(gate) {
+            worker = job
+            interruption != null
+        }
+        if (stoppedBeforeLaunch) job.cancel()
+        return job
+    }
+
+    fun stop(reason: CancelReason): Boolean = interrupt(Interruption.Stop(reason))
+
+    /** Release background authority immediately. The worker records the checkpoint before it exits. */
+    fun pauseForBackground(): Boolean = interrupt(Interruption.Background)
+
+    private fun interrupt(request: Interruption): Boolean {
+        val job = synchronized(gate) {
+            if (!started || closed || interruption != null) return false
+            interruption = request
+            isActive = false
+            epoch++
+            pendingApproval = null
+            permissions.invalidateRun(scope)
+            worker
+        }
+        job?.cancel()
+        return true
+    }
+
+    /** Call only from the host's local confirmation surface. Chat and tool text are not approval inputs. */
+    fun resolveLocalApproval(id: String, approved: Boolean): Boolean = synchronized(gate) {
+        val pending = pendingApproval ?: return false
+        if (interruption != null || pending.challenge.id != id || pending.answer.isCompleted ||
+            pending.challenge.expiresAtUtcMs <= wallClock()) return false
+        val accepted = if (approved) permissions.approveFromTrustedUi(id, scope, epoch)
+            else permissions.denyFromTrustedUi(id, scope, epoch)
+        accepted && pending.answer.complete(approved)
+    }
+
+    private suspend fun runTurn(input: ModelMessage.User, effort: ReasoningEffort) {
+        try {
+            if (resume != null && journal.checkpoint(scope)?.state != resume.paused) return
+            change(AgentTurnState.Input)
+            checkRunning()
+            if (input.text.isBlank() && input.attachments.isEmpty()) {
+                change(AgentTurnState.Failed(RunFailure.InvalidInput, "输入为空"))
+                return
+            }
+            advance(input, effort)
+        } catch (_: SupersededWriter) {
+            // An existing owner already advanced this journal. Do not dispatch or overwrite it.
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) { finishCancellation() }
+            throw cancelled
+        } catch (_: Exception) {
+            change(AgentTurnState.Failed(RunFailure.Verification, "无法核验本轮状态"))
+        } finally {
+            synchronized(gate) {
+                closed = true
+                isActive = false
+                pendingApproval = null
+                permissions.invalidateRun(scope)
+            }
+            driver.close(scope)
+        }
+    }
+
+    private suspend fun advance(input: ModelMessage.User, effort: ReasoningEffort) {
+        val messages = mutableListOf<ModelMessage>(input)
+        var continuation: ContinuationRef? = null
+        var requests = 0
+        var callCount = 0
+        var retries = 0
+        var profile: ModelProfile? = null
+        val seen = mutableSetOf<String>()
+        val repeatedPlans = mutableSetOf<List<CallIntent>>()
+        val knownFacts = mutableSetOf<String>()
+
+        while (requests < MAX_REQUESTS) {
+            checkRunning()
+            val prompt = TurnPrompt(scope, epoch, (resume?.attempt ?: 0) + ++requests, effort, messages.toList(), continuation)
+            change(AgentTurnState.Reasoning(prompt.attempt, effort))
+            val staged = prepare(prompt) ?: return
+            val request = staged.snapshotDraft().withGrant(staged.egress)
+            if (request.profile.protocol != provider.protocol || request.scope != scope || request.requested != effort ||
+                (profile != null && request.profile != profile)) {
+                change(AgentTurnState.Failed(RunFailure.Protocol, "模型请求与当前轮次不匹配"))
+                return
+            }
+            profile = request.profile
+            val response = read(request)
+            when (val terminal = response.terminal) {
+                is LlmStreamEvent.Failed -> {
+                    val transient = terminal.reason == StreamFailure.Network || terminal.reason == StreamFailure.RateLimited
+                    if (transient && !response.visibleOutput && retries < MAX_RETRIES && requests < MAX_REQUESTS) {
+                        retries++
+                        delay((terminal.retryAfterMs ?: (retries * 250L)).coerceIn(0, MAX_RETRY_WAIT_MS))
+                        continue
+                    }
+                    if (terminal.reason == StreamFailure.Authentication) {
+                        change(AgentTurnState.Paused(PauseReason.MissingCredential, ResumeStage.Reasoning, null))
+                    } else {
+                        val failure = if (terminal.reason in PROTOCOL_FAILURES) RunFailure.Protocol else RunFailure.Provider
+                        val message = when (terminal.reason) {
+                            StreamFailure.ProxyAuthentication -> HttpsConnectionFailure.ProxyAuthentication.userMessage
+                            StreamFailure.Tls -> HttpsConnectionFailure.Tls.userMessage
+                            else -> "模型流未成功完成 · ${terminal.reason}"
+                        }
+                        change(AgentTurnState.Failed(failure, message))
+                    }
+                    return
+                }
+                is LlmStreamEvent.Completed -> {
+                    retries = 0
+                    val calls = terminal.sealedCalls.toList()
+                    val nextContinuation = terminal.continuationRef
+                    if (nextContinuation != null && (nextContinuation.scope != scope || nextContinuation.profile != request.profile ||
+                            nextContinuation.protocolSessionId != request.protocolSessionId)) {
+                        change(AgentTurnState.Failed(RunFailure.Protocol, "模型续传引用与当前请求不匹配"))
+                        return
+                    }
+                    if (calls.isEmpty()) {
+                        deliver()
+                        return
+                    }
+                    val tools = request.tools.associateBy(ProviderTool::wireName)
+                    if (calls.any { it.callId.isBlank() || it.callId.length > MAX_CALL_ID ||
+                            it.wireName !in tools || !seen.add(it.callId) }) {
+                        change(AgentTurnState.Failed(RunFailure.Protocol, "模型工具调用别名或标识无效"))
+                        return
+                    }
+                    if (callCount + calls.size > MAX_CALLS) {
+                        change(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Tooling, null))
+                        return
+                    }
+                    callCount += calls.size
+                    val plans = calls.map { call ->
+                        val tool = tools.getValue(call.wireName)
+                        val digest = try { canonicalCallArguments(call.arguments).sha256 }
+                            catch (_: IllegalArgumentException) { null }
+                        val preparation = if (digest != null) driver.resolve(call, tool, scope, epoch) else ToolPreparation.Invalid(
+                            SkillResult.Failure(SkillFailureCode.InvalidArguments, "工具参数无法规范化", ToolEffectState.NotDispatched),
+                        )
+                        PreparedCall(call, tool, digest, preparation)
+                    }
+                    val intents = plans.mapNotNull { plan ->
+                        (plan.preparation as? ToolPreparation.Valid)?.request?.let {
+                            CallIntent(plan.tool.key.skillId, it.argsDigest, it.targetFingerprint)
+                        }
+                    }
+                    if (intents.isNotEmpty() && !repeatedPlans.add(intents)) {
+                        change(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Tooling, null))
+                        return
+                    }
+                    messages += ModelMessage.Assistant(response.text.takeIf(String::isNotEmpty), calls, request.requiredSourceRefs)
+                    var hasNewFacts = false
+                    for (plan in plans) {
+                        val selection = plan.preparation as? ToolPreparation.Selection
+                        if (selection != null) {
+                            if (plan.call.wireName != "select_skills" || plan.tool.key.skillId != "noema.select_skills") {
+                                change(AgentTurnState.Failed(RunFailure.Protocol, "发现控制标识无效"))
+                                return
+                            }
+                            messages += ModelMessage.ToolReply(plan.call.callId, selection.safeModelReply, selection.sourceRefs)
+                            hasNewFacts = knownFacts.add(selection.safeModelReply) || hasNewFacts
+                            continue
+                        }
+                        val result = execute(plan) ?: return
+                        val modelResult = (result as? SkillResult.Success)?.modelResult
+                        if (modelResult != null) {
+                            messages += ModelMessage.ToolReply(plan.call.callId, modelResult.facts, modelResult.sourceRefs.toSet())
+                            hasNewFacts = knownFacts.add(modelResult.facts) || hasNewFacts
+                        } else {
+                            result as SkillResult.Failure
+                            messages += ModelMessage.ToolReply(plan.call.callId, "Tool unavailable · ${result.code}", emptySet())
+                        }
+                    }
+                    if (hasNewFacts) repeatedPlans.clear()
+                    continuation = nextContinuation
+                }
+                else -> error("Only terminal stream events reach the coordinator")
+            }
+        }
+        change(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Reasoning, null))
+    }
+
+    private suspend fun prepare(prompt: TurnPrompt<S>): LlmRequest? {
+        return when (val prepared = driver.prepare(prompt, null)) {
+            is ModelPreparation.Ready -> prepared.request
+            is ModelPreparation.Pause -> pauseForPreparation(prepared.reason)
+            is ModelPreparation.Ask -> {
+                val request = prepared.challenge.request
+                val subject = request.subject as? PermissionSubject.Egress
+                if (request.scope != scope || request.epoch != epoch || request.gate != PermissionGate.ModelEgress || subject == null) {
+                    change(AgentTurnState.Failed(RunFailure.Protocol, "模型出站审批无效"))
+                    return null
+                }
+                when (awaitApproval(prepared.challenge)) {
+                    ApprovalAnswer.Expired -> pauseForPreparation(PauseReason.ApprovalExpired)
+                    ApprovalAnswer.Rejected -> pauseForPreparation(PauseReason.MissingGrant)
+                    ApprovalAnswer.Approved -> {
+                        change(AgentTurnState.Reasoning(prompt.attempt, prompt.effort))
+                        val authorized = driver.prepare(prompt, prepared.challenge.id) as? ModelPreparation.Ready
+                            ?: return pauseForPreparation(PauseReason.MissingGrant)
+                        val ready = authorized.request
+                        val egress = ready.egress
+                        if (modelEgressPermission(scope, ready.profile, egress.requestId, egress.sourceRefs,
+                                egress.bodyDigest, epoch) != request) {
+                            return pauseForPreparation(PauseReason.MissingGrant)
+                        }
+                        authorized.request
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun pauseForPreparation(reason: PauseReason): LlmRequest? {
+        change(AgentTurnState.Paused(reason, ResumeStage.Reasoning, null))
+        return null
+    }
+
+    private suspend fun read(request: LlmRequest): ModelRead {
+        checkRunning()
+        val text = StringBuilder()
+        var sawSummary = false
+        var terminal: LlmStreamEvent? = null
+        val completion = try {
+            withTimeoutOrNull(modelTimeoutMs) {
+                provider.stream(request).collect { event ->
+                    if (terminal != null) throw InvalidStream(StreamFailure.Malformed)
+                    when (event) {
+                        is LlmStreamEvent.TextDelta -> {
+                            if (event.text.length > MAX_ANSWER_CHARS - text.length) throw InvalidStream(StreamFailure.Truncated)
+                            text.append(event.text)
+                            publish(listOf(AgentEvent.AssistantText(event.text)))
+                        }
+                        is LlmStreamEvent.PublicSummary -> {
+                            sawSummary = true
+                            publish(listOf(AgentEvent.PublicSummary(event.text)))
+                        }
+                        is LlmStreamEvent.Completed, is LlmStreamEvent.Failed -> terminal = event
+                    }
+                }
+                terminal ?: LlmStreamEvent.Failed(StreamFailure.Truncated)
+            } ?: LlmStreamEvent.Failed(StreamFailure.Network)
+        } catch (invalid: InvalidStream) {
+            LlmStreamEvent.Failed(invalid.reason)
+        }
+        return ModelRead(text.toString(), sawSummary || text.isNotEmpty(), completion)
+    }
+
+    private suspend fun execute(prepared: PreparedCall): SkillResult? {
+        val (call, tool, digest, preparation) = prepared
+        if (preparation is ToolPreparation.Invalid) {
+            publish(listOf(AgentEvent.ToolFailed(call.callId, preparation.failure)))
+            return preparation.failure
+        }
+        preparation as ToolPreparation.Valid
+        val request = preparation.request
+        val subject = request.subject as? PermissionSubject.Tool
+        if (request.scope != scope || request.epoch != epoch || request.gate != PermissionGate.Tool ||
+            subject == null || subject.callId != call.callId || subject.key != tool.key || request.argsDigest != digest) {
+            return toolDenied(call.callId, preparation.required)
+        }
+
+        change(AgentTurnState.Tooling(call.callId, tool.key))
+        var approvalId: String? = null
+        when (val initial = permissions.evaluate(request)) {
+            is PermissionDecision.Deny -> return toolDenied(call.callId, preparation.required)
+            is PermissionDecision.Allow -> Unit
+            is PermissionDecision.Ask -> {
+                if (initial.challenge.request != request) return toolDenied(call.callId, preparation.required)
+                when (awaitApproval(initial.challenge)) {
+                    ApprovalAnswer.Expired -> {
+                        change(AgentTurnState.Paused(PauseReason.ApprovalExpired, ResumeStage.Tooling, null))
+                        return null
+                    }
+                    ApprovalAnswer.Rejected -> return toolDenied(call.callId, preparation.required)
+                    ApprovalAnswer.Approved -> approvalId = initial.challenge.id
+                }
+                change(AgentTurnState.Tooling(call.callId, tool.key))
+                if (permissions.evaluate(request, approvalId) !is PermissionDecision.Allow) {
+                    return toolDenied(call.callId, preparation.required)
+                }
+            }
+        }
+        change(AgentTurnState.Executing(ExecutionStep.Tool(call.callId)))
+        val boundary = permissions.evaluate(request, approvalId) as? PermissionDecision.Allow
+            ?: return toolDenied(call.callId, preparation.required)
+        checkRunning()
+        val startedAt = monotonicMs()
+        val grant = boundary.grant
+        if (!beginDispatch(call.callId, request, grant)) return toolDenied(call.callId, preparation.required)
+
+        val result = try {
+            checkRunning()
+            preparation.execute(grant)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            unknownEffect()
+        }
+        val safeResult = if (result is SkillResult.Success && result.cards.any { card ->
+                card.turnId != scope.turn.turnId || card.runId != scope.turn.runId ||
+                    card.callId != call.callId || card.skillId != tool.key.skillId
+            }) unknownEffect() else result
+        val elapsed = (monotonicMs() - startedAt).coerceAtLeast(0)
+        val paused = withContext(NonCancellable) { recordResult(call.callId, safeResult, elapsed) }
+        if (paused) return null
+        checkRunning()
+        if (safeResult is SkillResult.Failure && preparation.required) {
+            change(AgentTurnState.Failed(RunFailure.Tool, "必要工具未完成"))
+            return null
+        }
+        return safeResult
+    }
+
+    private fun beginDispatch(callId: String, request: PermissionRequest, grant: ExecutionGrantRef): Boolean = synchronized(gate) {
+        if (closed || interruption != null || request.epoch != epoch || grant.callId != callId || grant.epoch != epoch ||
+            callId in dispatchedCalls || !permissions.consumeTool(request, grant)) return false
+        check(inFlightCall == null)
+        dispatchedCalls.add(callId)
+        inFlightCall = callId
+        true
+    }
+
+    private suspend fun toolDenied(callId: String, required: Boolean): SkillResult.Failure? {
+        val failure = SkillResult.Failure(SkillFailureCode.Denied, "该工具权限或目标未通过复核", ToolEffectState.NotDispatched)
+        publish(listOf(AgentEvent.ToolFailed(callId, failure)))
+        if (!required) return failure
+        change(AgentTurnState.Failed(RunFailure.Tool, "必要工具未获授权"))
+        return null
+    }
+
+    private suspend fun recordResult(callId: String, result: SkillResult, elapsedMs: Long): Boolean {
+        val paused = (result as? SkillResult.Failure)?.takeIf {
+            it.effectState == ToolEffectState.EffectUnknown || it.effectState == ToolEffectState.Dispatched
+        }?.let { AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, it.receiptRef) }
+        val events = buildList {
+            add(AgentEvent.ToolTiming(callId, elapsedMs))
+            when (result) {
+                is SkillResult.Success -> {
+                    receipts.add(result.receiptRef)
+                    add(AgentEvent.EffectRecorded(callId, result.receiptRef))
+                    result.cards.forEach { add(AgentEvent.CardUpsert(it)) }
+                }
+                is SkillResult.Failure -> {
+                    result.receiptRef?.let {
+                        receipts.add(it)
+                        add(AgentEvent.EffectRecorded(callId, it))
+                    }
+                    add(AgentEvent.ToolFailed(callId, result))
+                }
+            }
+            if (paused != null) add(AgentEvent.StateChanged(paused))
+        }
+        publish(events, paused ?: status.value.state)
+        inFlightCall = null
+        return paused != null
+    }
+
+    private suspend fun deliver() {
+        checkRunning()
+        val operations = driver.deliveryOperationIds(scope).toList()
+        change(AgentTurnState.Executing(ExecutionStep.Delivery(operations)))
+        checkRunning()
+        synchronized(gate) {
+            if (interruption != null || closed) throw CancellationException()
+            inFlightDelivery = operations.isNotEmpty()
+        }
+        val delivery = try {
+            driver.deliver(scope, operations, epoch)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (inFlightDelivery) TurnDelivery.Paused(PauseReason.EffectUnknown)
+            else TurnDelivery.Failed("无法核验交付状态")
+        }
+        withContext(NonCancellable) {
+            when (delivery) {
+                is TurnDelivery.Verified -> {
+                    receipts.addAll(delivery.receiptRefs)
+                    change(AgentTurnState.Delivered(delivery.outcome, receipts.toList()))
+                }
+                is TurnDelivery.Paused -> change(AgentTurnState.Paused(delivery.reason, ResumeStage.Executing, delivery.checkpointRef))
+                is TurnDelivery.Failed -> change(AgentTurnState.Failed(RunFailure.Verification, delivery.safeMessage))
+            }
+            inFlightDelivery = false
+        }
+    }
+
+    private suspend fun awaitApproval(challenge: ApprovalChallenge): ApprovalAnswer {
+        val pending = PendingApproval(challenge, CompletableDeferred())
+        synchronized(gate) {
+            if (interruption != null || challenge.request.epoch != epoch) throw CancellationException()
+            pendingApproval = pending
+        }
+        try {
+            change(AgentTurnState.AwaitingApproval(challenge))
+            val remaining = (challenge.expiresAtUtcMs - wallClock()).coerceIn(0, MAX_APPROVAL_MS)
+            val answer = withTimeoutOrNull(remaining) { pending.answer.await() }
+            if (answer == null) {
+                permissions.denyFromTrustedUi(challenge.id, scope, epoch)
+                return ApprovalAnswer.Expired
+            }
+            publish(listOf(AgentEvent.ApprovalResolved(challenge.id, answer)))
+            return if (answer) ApprovalAnswer.Approved else ApprovalAnswer.Rejected
+        } finally {
+            synchronized(gate) { pendingApproval = null }
+        }
+    }
+
+    private suspend fun change(state: AgentTurnState) = publish(listOf(AgentEvent.StateChanged(state)), state)
+
+    private suspend fun publish(events: List<AgentEvent>, state: AgentTurnState = status.value.state) =
+        withContext(NonCancellable) {
+            // Cancellation must preserve the watermark of an already committed transaction.
+            val current = status.value
+            val checkpoint = RunCheckpoint(scope, state, (state as? AgentTurnState.Paused)?.checkpointRef)
+            val update = JournalUpdate(scope, current.lastSeq, events.map { ScopedEvent(scope, it) }, checkpoint)
+            when (val result = journal.append(update)) {
+                is AppendResult.Stored -> {
+                    check(result.lastSeq == current.lastSeq + events.size)
+                    mutableStatus.value = RunStatus(state, result.lastSeq)
+                }
+                is AppendResult.Stale -> throw SupersededWriter()
+            }
+        }
+
+    private suspend fun finishCancellation() {
+        try {
+            val state = status.value.state
+            if (state is AgentTurnState.Delivered || state is AgentTurnState.Cancelled || state is AgentTurnState.Failed ||
+                state is AgentTurnState.Paused) return
+            if (inFlightDelivery) {
+                change(AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null))
+                return
+            }
+            val request = synchronized(gate) { interruption }
+            val interruptedCall = inFlightCall
+            when {
+                request is Interruption.Stop -> {
+                    val cancelled = AgentTurnState.Cancelled(request.reason, receipts.toList())
+                    if (interruptedCall == null) change(cancelled) else publish(listOf(
+                        AgentEvent.ToolFailed(interruptedCall, unknownEffect()), AgentEvent.StateChanged(cancelled),
+                    ), cancelled)
+                }
+                interruptedCall != null -> {
+                    val paused = AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null)
+                    publish(listOf(AgentEvent.ToolFailed(interruptedCall, unknownEffect()), AgentEvent.StateChanged(paused)), paused)
+                }
+                else -> change(AgentTurnState.Paused(PauseReason.BackgroundRestricted, resumeStage(state), null))
+            }
+        } catch (_: SupersededWriter) {
+            // This process no longer owns the journal watermark.
+        }
+    }
+
+    private suspend fun checkRunning() {
+        currentCoroutineContext().ensureActive()
+        synchronized(gate) {
+            if (interruption != null || closed) throw CancellationException()
+        }
+    }
+
+    private fun resumeStage(state: AgentTurnState): ResumeStage = when (state) {
+        AgentTurnState.Input -> ResumeStage.Input
+        is AgentTurnState.Executing -> ResumeStage.Executing
+        is AgentTurnState.Tooling -> ResumeStage.Tooling
+        is AgentTurnState.AwaitingApproval -> if (state.challenge.request.gate == PermissionGate.Tool) ResumeStage.Tooling
+            else ResumeStage.Reasoning
+        else -> ResumeStage.Reasoning
+    }
+
+    private fun unknownEffect() = SkillResult.Failure(
+        SkillFailureCode.EffectUnknown, "工具已进入执行，未取得可核验结果", ToolEffectState.EffectUnknown,
+    )
+
+    private data class PendingApproval(val challenge: ApprovalChallenge, val answer: CompletableDeferred<Boolean>)
+    private sealed interface Interruption {
+        data class Stop(val reason: CancelReason) : Interruption
+        data object Background : Interruption
+    }
+    private enum class ApprovalAnswer { Expired, Rejected, Approved }
+    private data class PreparedCall(
+        val call: ProviderCall, val tool: ProviderTool, val argsDigest: String?, val preparation: ToolPreparation,
+    )
+    private data class CallIntent(val skillId: String, val argsDigest: String, val targetFingerprint: String)
+    private data class ModelRead(val text: String, val visibleOutput: Boolean, val terminal: LlmStreamEvent)
+    private class InvalidStream(val reason: StreamFailure) : RuntimeException()
+    private class SupersededWriter : RuntimeException()
+
+    private companion object {
+        const val MAX_REQUESTS = 12
+        const val MAX_CALLS = 24
+        const val MAX_RETRIES = 2
+        const val MAX_RETRY_WAIT_MS = 10_000L
+        const val MAX_APPROVAL_MS = 120_000L
+        const val MAX_CALL_ID = 256
+        const val MAX_ANSWER_CHARS = 1_048_576
+        val PROTOCOL_FAILURES = setOf(StreamFailure.Malformed, StreamFailure.Truncated, StreamFailure.Filtered)
+    }
+}

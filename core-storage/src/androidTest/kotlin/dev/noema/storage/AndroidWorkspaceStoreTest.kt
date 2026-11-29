@@ -1,0 +1,161 @@
+package dev.noema.storage
+
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import dev.noema.skills.SessionScope
+import dev.noema.skills.PreviewKind
+import dev.noema.skills.WorkspaceContentSource
+import dev.noema.skills.WorkspaceFileRef
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+import java.nio.file.Files
+import java.util.UUID
+
+@RunWith(AndroidJUnit4::class)
+class AndroidWorkspaceStoreTest {
+    @Test
+    fun workspaceArtifactKeepsTheActualParentsAndChangedBytesInvalidateTheirProof() = runBlocking {
+        withFixture { database, context ->
+            val workspace = AndroidWorkspaceStore(context, database)
+            val sessions = RoomPersistentSessionStore(database, workspace)
+            val root = workspace.addManaged("父源 test")
+            val original = "source bytes".encodeToByteArray()
+            val owner = sessions.open()
+            val published = workspace.publish(owner, workspace.newManagedDraft(owner, root.workspaceId, "source.txt", original))
+            val turn = sessions.open()
+            val source = WorkspaceContentSource(WorkspaceFileRef(root.workspaceId, requireNotNull(published.after.objectId)),
+                requireNotNull(published.after.contentHash).hex)
+            assertTrue(workspace.verifiesSource(turn, root, source))
+            assertFalse(workspace.verifiesSource(turn, root, source.copy(sha256 = "a".repeat(64))))
+            val parents = WorkspaceArtifactParents(root.workspaceId, listOf(source), listOf("user:exact-input"))
+            val repository = PersistentArtifactRepository(context, database) { _, _ -> true }
+            val artifact = repository.writeOwned(turn, "call", "derived.txt", "text/plain", PreviewKind.Text,
+                "derived".encodeToByteArray(), parents = parents)
+            val reopened = requireNotNull(repository.open(artifact.artifactId))
+            assertEquals(parents, Json.decodeFromString<WorkspaceArtifactParents>(requireNotNull(reopened.entry.parentSourcesJson)))
+            val newer = sessions.open()
+            workspace.publish(newer, workspace.newManagedDraft(newer, root.workspaceId, "source.txt", "changed".encodeToByteArray()))
+            assertFalse(workspace.verifiesSource(turn, root, source))
+        }
+    }
+
+    @Test
+    fun roomPublishesPrivateBlobAndRejectsAbaEvenWhenTheObservedShaMatches() = runBlocking {
+        withFixture { database, context ->
+            val workspace = AndroidWorkspaceStore(context, database)
+            val sessions = RoomPersistentSessionStore(database, workspace)
+            val root = workspace.addManaged("仪器测试 · ABA").workspaceId
+            val initial = sessions.open()
+            val original = "first\r\n".encodeToByteArray()
+            val created = workspace.publish(initial, workspace.newManagedDraft(initial, root, "sample.txt", original))
+            assertArrayEquals(original, workspace.read(initial, created.after))
+
+            val staleOwner = sessions.open()
+            val stale = workspace.newManagedDraft(staleOwner, root, "sample.txt", "stale".encodeToByteArray())
+            val pending = workspace.approvals.approveManaged(
+                staleOwner, stale.opId, workspace.managedMutation(staleOwner, stale.opId), UUID.randomUUID().toString(),
+            )
+            val newerOwner = sessions.open()
+            workspace.publish(newerOwner, workspace.newManagedDraft(newerOwner, root, "sample.txt", "changed".encodeToByteArray()))
+            val returnedOwner = sessions.open()
+            val returned = workspace.publish(
+                returnedOwner, workspace.newManagedDraft(returnedOwner, root, "sample.txt", original),
+            )
+
+            assertEquals(created.after.contentHash, returned.after.contentHash)
+            assertEquals(created.after.objectId, returned.after.objectId)
+            assertTrue(returned.after.slotGeneration > created.after.slotGeneration)
+            assertTrue(requireNotNull(returned.after.objectGeneration) > requireNotNull(created.after.objectGeneration))
+            assertEquals(
+                CommitResult.Conflict(stale.opId, created.after.contentHash),
+                workspace.commitManaged(pending),
+            )
+            assertEquals(returned.after, workspace.managedVersion(returned.after.slot))
+            assertArrayEquals(original, workspace.read(returnedOwner, returned.after))
+        }
+    }
+
+    @Test
+    fun undoRestoresOriginalBytesInReverseOrderAndPreservesALaterEdit() = runBlocking {
+        withFixture { database, context ->
+            val workspace = AndroidWorkspaceStore(context, database)
+            val sessions = RoomPersistentSessionStore(database, workspace)
+            val root = workspace.addManaged("仪器测试 · 整轮撤销").workspaceId
+            val initial = sessions.open()
+            val first = byteArrayOf(1, 0, 4)
+            val second = "original\r\nbytes\r\n".encodeToByteArray()
+            workspace.publish(initial, workspace.newManagedDraft(initial, root, "changed.bin", first))
+            val baselineSecond = workspace.publish(initial, workspace.newManagedDraft(initial, root, "restore.txt", second))
+
+            val owner = sessions.open()
+            val changed = workspace.newManagedDraft(owner, root, "changed.bin", byteArrayOf(8, 7))
+            val restore = workspace.newManagedDraft(owner, root, "restore.txt", "ours\n".encodeToByteArray())
+            workspace.publish(owner, changed)
+            val appliedRestore = workspace.publish(owner, restore)
+            val external = sessions.open()
+            val laterBytes = byteArrayOf(9, 0, 7, -1)
+            val later = workspace.publish(external, workspace.newManagedDraft(external, root, "changed.bin", laterBytes))
+
+            val token = UUID.randomUUID().toString()
+            val plan = workspace.turnOperations(owner)
+            val undo = workspace.undoTurn(owner, token, workspace.approvals.approveUndo(owner, token, plan))
+            assertEquals(owner.turn.turnId, undo.turnId)
+            assertEquals(listOf(restore.opId, changed.opId), undo.items.map { it.opId })
+            val restored = undo.items[0] as UndoItem.Restored
+            assertEquals(UndoItem.Skipped(changed.opId, UndoConflict.ExternalChange), undo.items[1])
+            assertEquals(baselineSecond.after.contentHash, restored.verified.contentHash)
+            assertTrue(restored.verified.slotGeneration > appliedRestore.after.slotGeneration)
+            assertEquals(later.after, workspace.managedVersion(later.after.slot))
+            assertArrayEquals(laterBytes, workspace.read(external, later.after))
+            assertArrayEquals(second, workspace.read(owner, restored.verified))
+        }
+    }
+
+    private suspend fun AndroidWorkspaceStore.publish(
+        scope: SessionScope.Persistent,
+        draft: DraftRef,
+    ): CommitResult.ManagedApplied {
+        val mutation = managedMutation(scope, draft.opId)
+        val request = approvals.approveManaged(scope, draft.opId, mutation, UUID.randomUUID().toString())
+        val applied = commitManaged(request) as CommitResult.ManagedApplied
+        assertEquals(draft.proposedHash, applied.after.contentHash)
+        assertEquals(applied, commitManaged(request))
+        return applied
+    }
+
+    private suspend fun AndroidWorkspaceStore.read(scope: SessionScope.Persistent, version: ManagedVersion): ByteArray {
+        val id = version.slot.workspaceId
+        val file = WorkspaceFileRef(id, requireNotNull(version.objectId))
+        return access(scope, setOf(id)).read(file).use { it.readBytes() }
+    }
+
+    private suspend fun withFixture(block: suspend (NoemaDatabase, Context) -> Unit) {
+        val app = ApplicationProvider.getApplicationContext<Context>()
+        val directory = Files.createTempDirectory(app.filesDir.toPath(), "workspace-test-").toFile()
+        val filesContext = object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = directory
+        }
+        val name = "workspace-test-${UUID.randomUUID()}.db"
+        try {
+            val database = NoemaDatabase.open(app, name)
+            try {
+                block(database, filesContext)
+            } finally {
+                database.close()
+            }
+        } finally {
+            app.deleteDatabase(name)
+            directory.deleteRecursively()
+        }
+    }
+}

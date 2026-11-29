@@ -1,0 +1,296 @@
+package dev.noema.agent
+
+import dev.noema.skills.SessionScope
+import dev.noema.skills.TurnRef
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.SocketException
+import java.net.URI
+import javax.net.ssl.SSLSocketFactory
+import java.util.concurrent.TimeUnit
+
+class OkHttpModelTransportTest {
+    private val certificate = HeldCertificate.Builder()
+        .commonName("Noema loopback fixture")
+        .addSubjectAlternativeName("127.0.0.1")
+        .build()
+    private val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+    private val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+    private val network = OkHttpClient.Builder()
+        .sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager)
+        .build()
+    private val encoder = ModelRequestEncoder()
+
+    @Test fun approvedSnapshotSendsExactBodyAndStreamsPublicText() = runBlocking {
+        server().use { server ->
+            server.enqueue(sse(
+                """{"type":"response.output_text.delta","delta":"你好"}""",
+                """{"type":"response.completed","response":{"status":"completed","output":[]}}""",
+            ))
+            val input = draft(server.url("/v1/responses").toUri())
+            val digest = encoder.bodyDigest(input)
+            val gate = ModelEgressGate { snapshot, bodyHash ->
+                snapshot.requiredSourceRefs == setOf("user-input") && bodyHash == digest
+            }
+            val events = client(input.profile, gate).stream(input.granted()).toList()
+            assertEquals(
+                listOf(LlmStreamEvent.TextDelta("你好"), LlmStreamEvent.Completed(emptyList())),
+                events,
+            )
+            val request = server.takeRequest(2, TimeUnit.SECONDS)!!
+            val body = request.body.readUtf8()
+            assertEquals(digest, hashModelBody(body.toByteArray(Charsets.UTF_8)))
+            val decoded = Json.parseToJsonElement(body).jsonObject
+            assertEquals("false", decoded.getValue("store").jsonPrimitive.content)
+            assertEquals("true", decoded.getValue("stream").jsonPrimitive.content)
+            assertEquals("Bearer test-token", request.getHeader("Authorization"))
+            assertNull(request.getHeader("Cookie"))
+        }
+    }
+
+    @Test fun deniedPolicyAndChangedBodyNeverOpenAConnection() = runBlocking {
+        server().use { server ->
+            val input = draft(server.url("/v1/responses").toUri())
+            val request = input.granted()
+            val client = client(input.profile, ModelEgressGate { _, _ -> false })
+            assertTrue(client.stream(request).toList().single() is LlmStreamEvent.Failed)
+            var policyCalls = 0
+            val policy = ModelEgressGate { _, _ -> policyCalls++; true }
+            val tampered = request.copy(messages = listOf(ModelMessage.User("changed", setOf("user-input"))))
+            assertTrue(client(input.profile, policy).stream(tampered).toList().single() is LlmStreamEvent.Failed)
+            assertEquals(0, policyCalls)
+            assertEquals(0, server.requestCount)
+        }
+    }
+
+    @Test fun ephemeralScopeCannotSendToApprovedCompatibleEndpoint() = runBlocking {
+        server().use { server ->
+            val input = draft(server.url("/v1/responses").toUri(), SessionScope.Ephemeral(turn))
+            var checked = false
+            val client = client(input.profile, ModelEgressGate { _, _ -> checked = true; true })
+            assertTrue(client.stream(input.granted()).toList().single() is LlmStreamEvent.Failed)
+            assertFalse(checked)
+            assertEquals(0, server.requestCount)
+        }
+    }
+
+    @Test fun redirectAndRetryAfterZeroNeverReplayAuthorizedRequest() = runBlocking {
+        server().use { server ->
+            server().use { redirect ->
+                server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", redirect.url("/leak")))
+                server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
+                server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "2"))
+                val input = draft(server.url("/v1/responses").toUri())
+                val client = client(input.profile, ModelEgressGate { _, _ -> true })
+                assertTrue(client.stream(input.granted()).toList().single() is LlmStreamEvent.Failed)
+                assertTrue(client.stream(input.granted()).toList().single() is LlmStreamEvent.Failed)
+                assertEquals(
+                    LlmStreamEvent.Failed(StreamFailure.RateLimited, retryAfterMs = 2000),
+                    client.stream(input.granted()).toList().single(),
+                )
+                assertEquals(3, server.requestCount)
+                assertEquals(0, redirect.requestCount)
+            }
+        }
+    }
+
+    @Test fun systemProxyReceivesOnlyTheConnectRequestBeforeEndToEndTls() = runBlocking {
+        server().use { direct ->
+            proxy(serverTls.sslSocketFactory()).use { proxy ->
+                proxy.enqueue(tunnelAccepted())
+                proxy.enqueue(sse("""{"type":"response.completed","response":{"status":"completed","output":[]}}"""))
+                val input = draft(direct.url("/v1/responses").toUri())
+                val selector = selectorFor(proxy)
+                val client = client(input.profile, ModelEgressGate { _, _ -> true }, network.newBuilder().proxySelector(selector).build())
+                assertEquals(LlmStreamEvent.Completed(emptyList()), client.stream(input.granted()).toList().single())
+                val tunnel = requireNotNull(proxy.takeRequest(2, TimeUnit.SECONDS))
+                assertEquals("CONNECT", tunnel.method)
+                assertNull(tunnel.getHeader("Authorization"))
+                assertNull(tunnel.getHeader("Proxy-Authorization"))
+                assertNull(tunnel.getHeader("Cookie"))
+                assertEquals(0L, tunnel.bodySize)
+                val request = requireNotNull(proxy.takeRequest(2, TimeUnit.SECONDS))
+                assertEquals("POST", request.method)
+                assertEquals("Bearer test-token", request.getHeader("Authorization"))
+                assertNull(request.getHeader("Proxy-Authorization"))
+                assertEquals(0, direct.requestCount)
+            }
+        }
+    }
+
+    @Test fun proxyAuthenticationErrorsDoNotReplayViaSystemOfferedDirectRoute() = runBlocking {
+        server().use { direct ->
+            authenticationProxy().use { proxy ->
+                repeat(2) { proxy.enqueue(MockResponse().setResponseCode(407).setHeader("Proxy-Authenticate", "Basic realm=proxy")) }
+                val input = draft(direct.url("/v1/responses").toUri())
+                val oldSelector = ProxySelector.getDefault()
+                try {
+                    ProxySelector.setDefault(selectorFor(proxy))
+                    val client = OkHttpLlmProviderClient(input.profile.protocol, encoder, ModelEgressGate { _, _ -> true },
+                        ModelCredentialProvider { "test-token" }, ModelDestinationPolicy(setOf(input.profile)))
+                    repeat(2) {
+                        assertEquals(LlmStreamEvent.Failed(StreamFailure.ProxyAuthentication), client.stream(input.granted()).toList().single())
+                        val tunnel = requireNotNull(proxy.takeRequest(2, TimeUnit.SECONDS))
+                        assertEquals("CONNECT", tunnel.method)
+                        assertNull(tunnel.getHeader("Authorization"))
+                        assertNull(tunnel.getHeader("Proxy-Authorization"))
+                    }
+                } finally {
+                    ProxySelector.setDefault(oldSelector)
+                }
+                assertEquals(2, proxy.requestCount)
+                assertEquals(0, direct.requestCount)
+            }
+        }
+    }
+
+    @Test fun proxiedTlsChecksTheDestinationHostnameAndNeverAttemptsDirectOnFailure() = runBlocking {
+        val wrongHost = HeldCertificate.Builder().commonName("incorrect.example").addSubjectAlternativeName("incorrect.example").build()
+        val proxyTls = HandshakeCertificates.Builder().heldCertificate(wrongHost).build()
+        val trust = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate)
+            .addTrustedCertificate(wrongHost.certificate).build()
+        server().use { direct ->
+            proxy(proxyTls.sslSocketFactory()).use { proxy ->
+                proxy.enqueue(tunnelAccepted())
+                val input = draft(direct.url("/v1/responses").toUri())
+                val proxied = network.newBuilder().proxySelector(selectorFor(proxy))
+                    .sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build()
+                val client = client(input.profile, ModelEgressGate { _, _ -> true }, proxied)
+                assertEquals(LlmStreamEvent.Failed(StreamFailure.Tls), client.stream(input.granted()).toList().single())
+                val tunnel = requireNotNull(proxy.takeRequest(2, TimeUnit.SECONDS))
+                assertEquals("CONNECT", tunnel.method)
+                assertNull(tunnel.getHeader("Authorization"))
+                assertEquals(1, proxy.requestCount)
+                assertEquals(0, direct.requestCount)
+            }
+        }
+    }
+
+    @Test fun systemRouteChangesDoNotReuseAnOldDirectConnection() = runBlocking {
+        server().use { direct ->
+            authenticationProxy().use { proxy ->
+                direct.enqueue(sse("""{"type":"response.completed","response":{"status":"completed","output":[]}}"""))
+                proxy.enqueue(MockResponse().setResponseCode(407).setHeader("Proxy-Authenticate", "Basic realm=proxy"))
+                val input = draft(direct.url("/v1/responses").toUri())
+                var useProxy = false
+                val selector = object : ProxySelector() {
+                    override fun select(uri: URI): List<Proxy> = if (useProxy) selectorFor(proxy).select(uri) else listOf(Proxy.NO_PROXY)
+                    override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
+                }
+                val client = client(input.profile, ModelEgressGate { _, _ -> true }, network.newBuilder().proxySelector(selector).build())
+                assertEquals(LlmStreamEvent.Completed(emptyList()), client.stream(input.granted()).toList().single())
+                useProxy = true
+                assertEquals(LlmStreamEvent.Failed(StreamFailure.ProxyAuthentication), client.stream(input.granted()).toList().single())
+                assertEquals(1, direct.requestCount)
+                assertEquals(1, proxy.requestCount)
+            }
+        }
+    }
+
+    @Test fun identifiesPlatformSocksAuthenticationWithoutMislabelingGenericIoErrors() {
+        assertEquals(HttpsConnectionFailure.ProxyAuthentication, SocketException("SOCKS : No acceptable methods").httpsConnectionFailure())
+        assertEquals(HttpsConnectionFailure.ProxyAuthentication, SocketException("SOCKS : authentication failed").httpsConnectionFailure())
+        assertNull(IOException("Connection reset").httpsConnectionFailure())
+    }
+
+    @Test fun cancelsPendingResponseWithoutPublishingNetworkFailure() = runBlocking {
+        server().use { server ->
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val input = draft(server.url("/v1/responses").toUri())
+            val observed = mutableListOf<LlmStreamEvent>()
+            val job = launch {
+                client(input.profile, ModelEgressGate { _, _ -> true }).stream(input.granted()).toList(observed)
+            }
+            assertNotNull(withContext(Dispatchers.IO) { server.takeRequest(3, TimeUnit.SECONDS) })
+            withTimeout(3000) { job.cancelAndJoin() }
+            assertTrue(observed.isEmpty())
+        }
+    }
+
+    @Test fun destinationPolicyRejectsImitationsAndRequiresExactCompatibleProfile() {
+        val deepSeek = ModelProfile("deep", "1", "model", URI("https://api.deepseek.com/chat/completions"), LlmProtocol.DeepSeekChat)
+        val anthropic = ModelProfile("claude", "1", "model", URI("https://api.anthropic.com/v1/messages"), LlmProtocol.AnthropicMessages)
+        val lookalike = deepSeek.copy(endpoint = URI("https://api.deepseek.com.bad.example/chat/completions"))
+        val compat = draft(URI("https://compat.example/api/v1/responses")).profile
+        val policy = ModelDestinationPolicy(setOf(compat, lookalike))
+        assertTrue(policy.allows(deepSeek))
+        assertTrue(policy.allows(anthropic))
+        assertTrue(policy.allows(compat))
+        assertTrue(policy.allowsOfficial(deepSeek))
+        assertFalse(policy.allowsOfficial(compat))
+        assertFalse(policy.allows(lookalike))
+        assertFalse(policy.allows(compat.copy(revision = "2")))
+        assertFalse(policy.allows(deepSeek.copy(endpoint = URI("https://api.deepseek.com:8443/chat/completions"))))
+        assertFalse(policy.allows(anthropic.copy(endpoint = URI("https://api.anthropic.com/v1/messages?path=/other"))))
+    }
+
+    private fun client(profile: ModelProfile, gate: ModelEgressGate, baseClient: OkHttpClient = network) = OkHttpLlmProviderClient(
+        profile.protocol, encoder, gate, ModelCredentialProvider { "test-token" },
+        ModelDestinationPolicy(setOf(profile)),
+        baseClient,
+    )
+
+    private fun ModelRequestDraft.granted(): LlmRequest = withGrant(
+        EgressGrantRef("test-grant", requestId, profile.endpoint, requiredSourceRefs, encoder.bodyDigest(this)),
+    )
+
+    private fun server(): MockWebServer = MockWebServer().apply {
+        useHttps(serverTls.sslSocketFactory(), false)
+        start(InetAddress.getByName("127.0.0.1"), 0)
+    }
+
+    private fun proxy(tls: SSLSocketFactory): MockWebServer = MockWebServer().apply {
+        useHttps(tls, tunnelProxy = true)
+        start(InetAddress.getByName("127.0.0.1"), 0)
+    }
+
+    private fun authenticationProxy(): MockWebServer = MockWebServer().apply {
+        start(InetAddress.getByName("127.0.0.1"), 0)
+    }
+
+    private fun tunnelAccepted() = MockResponse().setResponseCode(200).setSocketPolicy(SocketPolicy.UPGRADE_TO_SSL_AT_END)
+
+    private fun selectorFor(proxy: MockWebServer): ProxySelector = object : ProxySelector() {
+        override fun select(uri: URI): List<Proxy> = listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxy.port)), Proxy.NO_PROXY)
+        override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
+    }
+
+    private fun sse(vararg frames: String) = MockResponse().setHeader("Content-Type", "text/event-stream")
+        .setBody(frames.joinToString("\n\n", postfix = "\n\n") { "data: ${it}" })
+        .throttleBody(7, 1, TimeUnit.MILLISECONDS)
+
+    private val turn = TurnRef("conversation", "turn", "run")
+
+    private fun draft(uri: URI, scope: SessionScope = SessionScope.Persistent(turn)) = ModelRequestDraft(
+        "request", scope,
+        ModelProfile("profile", "1", "model", uri, LlmProtocol.OpenAiResponses),
+        ReasoningEffort(), EffectiveReasoning.EndpointDefault, 4096,
+        listOf(ModelMessage.User("hello", setOf("user-input"))), emptyList(), "protocol-session",
+    )
+}

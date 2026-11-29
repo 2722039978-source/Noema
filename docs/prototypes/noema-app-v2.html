@@ -1,0 +1,2258 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-font="wenkai" data-effort="ultra">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Noema Android · 纯白文楷四级完整交互原型（思考流光 × 读屏悬浮窗）</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@300;400;500;600&family=Noto+Serif+SC:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-webfont@1.7.0/style.css" />
+  <script>if (window.self !== window.top) document.documentElement.classList.add('in-embed');</script>
+  <style>
+    :root {
+      --bg-stage: #ebedf0;
+      --bg-app: #ffffff;
+      --bg-soft: #f4f4f6;
+      --bg-warm: #f8f7f4;
+      --ink-1: #0e0f12;
+      --ink-2: #5b5e66;
+      --ink-3: #8f939e;
+      --ok: #0e9f76;
+      --ok-soft: rgba(14, 159, 118, 0.11);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.11);
+      --err: #dc4c41;
+      --err-soft: rgba(220, 76, 65, 0.11);
+      --border: rgba(14, 15, 18, 0.08);
+      --border-hi: rgba(14, 15, 18, 0.15);
+
+      --font-main: 'LXGW WenKai', 'Noto Serif SC', serif;
+      --font-serif: 'Noto Serif SC', 'LXGW WenKai', serif;
+      --font-ui: 'LXGW WenKai', 'Noto Sans SC', sans-serif;
+      --font-micro: 'Noto Sans SC', sans-serif;
+      --font-mono: 'JetBrains Mono', Consolas, monospace;
+    }
+
+    html[data-font="serif"] {
+      --font-main: 'Noto Serif SC', 'Source Han Serif SC', serif;
+      --font-ui: 'Noto Serif SC', serif;
+    }
+    html[data-font="wenkai-sans"] {
+      --font-main: 'LXGW WenKai', 'Noto Serif SC', serif;
+      --font-ui: 'Noto Sans SC', sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+
+    body {
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 18% 8%, rgba(255, 255, 255, 0.95), transparent 46%),
+        radial-gradient(circle at 82% 88%, rgba(125, 211, 192, 0.14), transparent 42%),
+        var(--bg-stage);
+      color: var(--ink-1);
+      font-family: var(--font-main);
+      display: flex; flex-direction: column; align-items: center;
+      padding: 18px 16px 36px;
+    }
+
+    /* Top Studio Bar */
+    .studio-bar {
+      width: 100%; max-width: 1080px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 16px; margin-bottom: 18px;
+      background: rgba(255,255,255,0.92); backdrop-filter: blur(12px);
+      border: 1px solid var(--border); border-radius: 18px;
+      font-family: var(--font-micro); font-size: 12px;
+    }
+    .studio-bar .left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .back-a { color: var(--ink-2); text-decoration: none; padding: 5px 10px; border-radius: 9px; border: 1px solid var(--border); }
+    .pill-dark { padding: 4px 11px; border-radius: 999px; background: var(--ink-1); color: #fff; font-weight: 600; }
+    .level-crumb { padding: 4px 10px; border-radius: 999px; background: var(--ok-soft); color: var(--ok); font-weight: 600; }
+    .bar-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .b-btn {
+      font-family: var(--font-micro); font-size: 11.5px; padding: 6px 11px; border-radius: 999px;
+      border: 1px solid var(--border); background: #fff; color: var(--ink-2); cursor: pointer; transition: all 150ms;
+    }
+    .b-btn:hover { border-color: var(--border-hi); color: var(--ink-1); }
+    .b-btn.active { background: var(--ink-1); color: #fff; border-color: var(--ink-1); }
+    .b-btn.glow {
+      background: linear-gradient(120deg, #eff6ff, #f5f3ff, #ecfdf5);
+      border-color: rgba(99, 102, 241, 0.35); color: #3730a3; font-weight: 600;
+    }
+
+    /* Main Split: Left Phone + Right 4-Level Interactive Sitemap */
+    .layout {
+      width: 100%; max-width: 1080px;
+      display: grid; grid-template-columns: auto 1fr; gap: 28px; align-items: start;
+    }
+
+    /* Android Phone Container (Real Mobile Hardware Ergonomics) */
+    .phone {
+      width: var(--phone-w, 396px); height: var(--phone-h, 836px);
+      background: var(--bg-app);
+      border-radius: 44px;
+      border: 6px solid #18191d;
+      box-shadow: 0 38px 94px rgba(15, 20, 28, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.08);
+      position: relative; overflow: hidden;
+      display: flex; flex-direction: column;
+      transition: width 240ms cubic-bezier(.22,1,.36,1), height 240ms cubic-bezier(.22,1,.36,1);
+    }
+
+    /* Real Android Status Bar with Punch-Hole Camera & Notification Shade Trigger */
+    .sys-bar {
+      height: 36px; padding: 0 20px;
+      display: flex; align-items: center; justify-content: space-between;
+      font-family: var(--font-micro); font-size: 11.5px; font-weight: 600; color: var(--ink-1);
+      flex-shrink: 0; position: relative; z-index: 6; user-select: none;
+    }
+    .cam-hole {
+      position: absolute; left: 50%; top: 10px; transform: translateX(-50%);
+      width: 12px; height: 12px; border-radius: 50%;
+      background: radial-gradient(circle at 38% 35%, #2d3842 0%, #0d1014 55%, #050608 100%);
+      box-shadow: 0 0 0 1px rgba(0,0,0,0.08);
+      pointer-events: none;
+    }
+    .sys-right { display: flex; align-items: center; gap: 6px; }
+    .sys-notif-btn {
+      font-family: var(--font-micro); font-size: 10px; font-weight: 600;
+      padding: 2px 7px; border-radius: 999px; border: 1px solid rgba(99,102,241,0.22);
+      background: rgba(99,102,241,0.08); color: #4f46e5; cursor: pointer;
+    }
+    .sys-notif-btn:hover { background: rgba(99,102,241,0.16); }
+
+    /* Stacked Screen Engine (L1 / L2 / L3 / L4) */
+    .screen-stack { flex: 1; position: relative; overflow: hidden; }
+    .screen {
+      position: absolute; inset: 0;
+      background: var(--bg-app);
+      display: flex; flex-direction: column;
+      opacity: 0; pointer-events: none;
+      transform: translateX(26px);
+      transition: transform 240ms cubic-bezier(.22,1,.36,1), opacity 200ms ease;
+      z-index: 1;
+    }
+    .screen.active { opacity: 1; pointer-events: auto; transform: translateX(0); z-index: 3; }
+    .screen.under { opacity: 0.96; transform: translateX(-18px); z-index: 2; pointer-events: none; }
+
+    /* Reusable Minimal Top Navigation (PRISM Mobile Ergonomics: Left Brand+Drawer, Right Utility Icons) */
+    .top-nav {
+      height: 50px; padding: 0 12px;
+      display: flex; align-items: center; justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .top-nav.sub { border-bottom: 1px solid var(--border); }
+    .brand-nav-btn {
+      display: inline-flex; align-items: center; gap: 9px;
+      padding: 5px 10px 5px 8px; border-radius: 14px; border: none; background: transparent;
+      color: var(--ink-1); cursor: pointer; transition: background 150ms;
+    }
+    .brand-nav-btn:hover { background: var(--bg-soft); }
+    .menu-bars { display: flex; flex-direction: column; gap: 3.5px; width: 15px; }
+    .menu-bars span { display: block; height: 1.6px; border-radius: 2px; background: var(--ink-1); }
+    .menu-bars span:nth-child(2) { width: 11px; }
+    .brand-mark-sm { width: 20px; height: 20px; flex-shrink: 0; display: block; }
+    .brand-word { font-family: var(--font-main); font-size: 17px; font-weight: 600; letter-spacing: 0.04em; }
+
+    .top-acts { display: flex; align-items: center; gap: 6px; }
+    .top-act-btn {
+      width: 34px; height: 34px; border-radius: 12px; border: 1px solid var(--border);
+      background: #fff; color: var(--ink-2); display: grid; place-items: center; cursor: pointer;
+      transition: all 150ms; position: relative;
+    }
+    .top-act-btn:hover { color: var(--ink-1); border-color: var(--border-hi); background: var(--bg-soft); }
+    .top-act-btn svg { width: 17px; height: 17px; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .top-act-btn.temp-on {
+      color: #6d28d9; background: rgba(139,92,246,0.10);
+      border: 1.2px dashed rgba(139,92,246,0.52);
+    }
+    .top-act-btn.temp-on::after {
+      content: ""; position: absolute; top: 4px; right: 4px;
+      width: 5px; height: 5px; border-radius: 50%; background: #7c3aed;
+    }
+
+    .ico-btn {
+      width: 36px; height: 36px; border-radius: 50%; border: none; background: transparent;
+      color: var(--ink-1); display: grid; place-items: center; cursor: pointer; transition: background 140ms;
+    }
+    .ico-btn:hover { background: var(--bg-soft); }
+    .ico-btn svg { width: 20px; height: 20px; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+
+    .nav-title {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 16px; font-weight: 600; letter-spacing: 0.03em;
+      background: transparent; border: none; color: var(--ink-1);
+      padding: 6px 10px; border-radius: 999px; font-family: var(--font-main);
+    }
+    .lvl-tag {
+      font-family: var(--font-mono); font-size: 9.5px; padding: 2px 6px;
+      border-radius: 6px; background: var(--bg-soft); color: var(--ink-3); font-weight: 500;
+    }
+
+    /* Android Bottom Gesture Bar */
+    .nav-gesture-bar {
+      height: 16px; display: grid; place-items: center; flex-shrink: 0; background: var(--bg-app);
+    }
+    .nav-gesture-bar span { width: 116px; height: 4px; border-radius: 999px; background: rgba(14,15,18,0.18); }
+
+    .scroll {
+      flex: 1; overflow-y: auto; padding: 10px 16px 18px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .scroll::-webkit-scrollbar { width: 0; }
+
+    /* ============================================================
+       GPT PRISMATIC SHIMMER / LIQUID AURORA THINKING EFFECTS
+       ============================================================ */
+    @keyframes gptFlow {
+      0%   { background-position: 0% 50%; }
+      50%  { background-position: 100% 50%; }
+      100% { background-position: 0% 50%; }
+    }
+    @keyframes textSweep {
+      0%   { background-position: -180% 0; }
+      100% { background-position: 180% 0; }
+    }
+    @keyframes orbitPulse {
+      0%, 100% { transform: scale(0.95); opacity: 0.78; }
+      50% { transform: scale(1.06); opacity: 1; }
+    }
+    @keyframes borderSpin {
+      0%   { filter: hue-rotate(0deg); }
+      100% { filter: hue-rotate(360deg); }
+    }
+
+    /* Thinking Trace Accordion (Click expands actual CoT & tool steps, NOT effort picker!) */
+    .think-card {
+      border-radius: 20px; background: var(--bg-soft); border: 1px solid var(--border);
+      overflow: hidden; transition: all 220ms;
+    }
+    .think-card.is-shimmer {
+      background:
+        linear-gradient(#ffffff, #ffffff) padding-box,
+        linear-gradient(110deg, #1d4ed8, #4f46e5, #8b5cf6, #a855f7, #38bdf8, #1d4ed8) border-box;
+      border: 1.5px solid transparent;
+      background-size: 100% 100%, 260% 260%;
+      animation: gptFlow 3.2s ease infinite;
+      box-shadow: 0 4px 16px rgba(124, 58, 237, 0.12);
+    }
+    .thinking-pill {
+      width: 100%;
+      display: flex; align-items: center; gap: 9px;
+      padding: 9px 13px; border: none; background: transparent;
+      cursor: pointer; text-align: left;
+    }
+    .thinking-pill .t-chev {
+      margin-left: auto; width: 14px; height: 14px; stroke: var(--ink-3); fill: none; stroke-width: 2;
+      transition: transform 200ms ease; flex-shrink: 0;
+    }
+    .think-card.open .thinking-pill .t-chev { transform: rotate(180deg); }
+    .think-trace-body {
+      display: none; padding: 10px 13px 12px; border-top: 1px solid var(--border);
+      background: #fafafa; flex-direction: column; gap: 8px;
+      font-family: var(--font-micro); font-size: 11.5px; color: var(--ink-2);
+    }
+    .think-card.open .think-trace-body { display: flex; }
+    .tt-row { display: flex; align-items: flex-start; gap: 8px; line-height: 1.5; }
+    .tt-idx {
+      font-family: var(--font-mono); font-size: 9.5px; font-weight: 700;
+      padding: 1px 5px; border-radius: 5px; background: rgba(79,70,229,0.10); color: #4f46e5;
+      flex-shrink: 0; margin-top: 2px;
+    }
+    .tt-tool {
+      font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+      padding: 1px 6px; border-radius: 5px; background: var(--ok-soft); color: var(--ok); margin-right: 4px;
+    }
+    .prism-orb {
+      width: 15px; height: 15px; border-radius: 50%; flex-shrink: 0;
+      background: conic-gradient(from 0deg, #1d4ed8, #4f46e5, #8b5cf6, #c084fc, #38bdf8, #1d4ed8);
+      animation: borderSpin 3s linear infinite, orbitPulse 2.2s ease-in-out infinite;
+      box-shadow: 0 0 9px rgba(124, 58, 237, 0.42);
+    }
+    .think-card:not(.is-shimmer) .prism-orb {
+      background: var(--ink-2); animation: none; box-shadow: none;
+    }
+    .shimmer-txt {
+      font-family: var(--font-ui); font-size: 12.5px; font-weight: 600;
+      color: var(--ink-2);
+    }
+    .think-card.is-shimmer .shimmer-txt {
+      background: linear-gradient(90deg, #1e1b4b 14%, #3b82f6 38%, #8b5cf6 52%, #a855f7 66%, #1e1b4b 88%);
+      background-size: 260% auto;
+      -webkit-background-clip: text; background-clip: text;
+      color: transparent;
+      animation: textSweep 2.4s linear infinite;
+    }
+
+    /* Composer Shell with Dynamic Cosmic Effort Ring */
+    .comp-wrap { padding: 6px 12px 6px; background: var(--bg-app); flex-shrink: 0; }
+    .comp-shell {
+      border-radius: 26px;
+      padding: 1.5px;
+      background: var(--border);
+      transition: all 260ms ease;
+    }
+    html[data-effort="standard"] .comp-shell {
+      background: linear-gradient(120deg, rgba(59,130,246,0.34), rgba(99,102,241,0.32), rgba(59,130,246,0.18));
+      background-size: 200% 200%; animation: gptFlow 6s ease infinite;
+    }
+    html[data-effort="high"] .comp-shell {
+      background: linear-gradient(110deg, #2563eb, #6366f1, #8b5cf6, #38bdf8, #2563eb);
+      background-size: 260% 260%; animation: gptFlow 3.6s ease infinite;
+      box-shadow: 0 8px 24px rgba(99, 102, 241, 0.16);
+    }
+    html[data-effort="ultra"] .comp-shell {
+      padding: 2px;
+      background: linear-gradient(105deg, #1442c7, #4f46e5, #8b5cf6, #a855f7, #6366f1, #1442c7);
+      background-size: 300% 300%; animation: gptFlow 2.6s ease infinite;
+      box-shadow: 0 10px 30px rgba(124, 58, 237, 0.22), 0 0 20px rgba(59, 130, 246, 0.14);
+    }
+
+    .gpt-composer {
+      background: #f5f5f7; border-radius: 24.5px;
+      padding: 9px 10px 8px 14px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    html[data-effort="high"] .gpt-composer,
+    html[data-effort="ultra"] .gpt-composer { background: #fbfbfe; }
+
+    .dock-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .dock-chips:empty { display: none; }
+    .d-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-family: var(--font-micro); font-size: 11px; font-weight: 600;
+      padding: 2px 8px; border-radius: 8px; background: #fff; border: 1px solid var(--border); color: var(--ink-2);
+    }
+    .d-chip.temp { background: rgba(139,92,246,0.10); color: #6d28d9; border: 1px dashed rgba(139,92,246,0.45); }
+    .d-chip button { border: none; background: transparent; color: inherit; cursor: pointer; font-weight: 700; padding: 0 2px; }
+
+    .gpt-composer textarea {
+      width: 100%; border: none; outline: none; background: transparent; resize: none;
+      min-height: 24px; max-height: 86px; line-height: 1.5;
+      font-family: var(--font-main); font-size: 14.5px; color: var(--ink-1);
+    }
+    .gpt-composer textarea::placeholder { color: var(--ink-3); }
+    .comp-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .comp-left { display: flex; align-items: center; gap: 4px; }
+    .c-ico {
+      width: 32px; height: 32px; border-radius: 50%; border: none; background: transparent;
+      color: var(--ink-2); display: grid; place-items: center; cursor: pointer;
+    }
+    .c-ico:hover { background: rgba(0,0,0,0.06); color: var(--ink-1); }
+    .c-ico svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* SINGLE Effort Selector Pill inside Bottom Composer Dock */
+    .effort-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      height: 30px; padding: 0 11px; border-radius: 999px;
+      border: 1px solid var(--border); background: #fff;
+      font-family: var(--font-micro); font-size: 11.5px; font-weight: 600; color: var(--ink-2);
+      cursor: pointer; transition: all 180ms;
+    }
+    .effort-pill svg.bolt-ico { width: 13px; height: 13px; fill: currentColor; flex-shrink: 0; }
+    html[data-effort="standard"] .effort-pill { border-color: rgba(59,130,246,0.34); color: #2563eb; background: #f8fbff; }
+    html[data-effort="high"] .effort-pill { border-color: rgba(99,102,241,0.42); color: #4f46e5; background: #f8f8ff; }
+    html[data-effort="ultra"] .effort-pill {
+      border-color: rgba(139,92,246,0.48); color: #7c3aed; background: #faf5ff;
+      box-shadow: 0 2px 10px rgba(139, 92, 246, 0.16);
+    }
+
+    .send-btn {
+      width: 34px; height: 34px; border-radius: 50%; border: none;
+      background: var(--ink-1); color: #fff; display: grid; place-items: center; cursor: pointer;
+      transition: transform 140ms, background 180ms;
+    }
+    .send-btn:active { transform: scale(0.92); }
+    html[data-effort="ultra"] .send-btn:not(.is-stop) {
+      background: linear-gradient(135deg, #1d4ed8, #6d28d9, #9333ea);
+      background-size: 200% 200%; animation: gptFlow 2.6s ease infinite;
+    }
+    .send-btn.is-stop { background: #dc4c41 !important; }
+    .send-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; }
+
+    /* Android Pull-Down Notification Shade (PRISM Mobile Pattern) */
+    .android-shade {
+      position: absolute; inset: 0; z-index: 48;
+      background: rgba(14, 17, 24, 0.88); backdrop-filter: blur(22px);
+      padding: 42px 14px 20px; display: none; flex-direction: column; gap: 12px;
+      color: #f8fafc; animation: fadeIn 180ms ease;
+    }
+    .android-shade.open { display: flex; }
+    .sh-head { display: flex; align-items: flex-start; justify-content: space-between; }
+    .sh-clock { font-family: var(--font-mono); font-size: 28px; font-weight: 500; line-height: 1.1; }
+    .sh-date { font-family: var(--font-micro); font-size: 11.5px; color: rgba(255,255,255,0.62); margin-top: 3px; }
+    .sh-close {
+      padding: 6px 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.18);
+      background: rgba(255,255,255,0.10); color: #fff; font-family: var(--font-micro); font-size: 11.5px; cursor: pointer;
+    }
+    .qs-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .qs-btn {
+      padding: 10px 12px; border-radius: 16px; border: 1px solid rgba(255,255,255,0.10);
+      background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.85);
+      display: flex; align-items: center; gap: 9px; text-align: left; cursor: pointer; font-family: var(--font-micro);
+    }
+    .qs-btn.on { background: rgba(99,102,241,0.28); border-color: rgba(167,139,250,0.42); color: #fff; }
+    .qs-btn b { display: block; font-size: 12px; }
+    .qs-btn small { font-size: 10px; opacity: 0.72; }
+    .notif-card {
+      padding: 13px 14px; border-radius: 20px; background: rgba(30, 34, 44, 0.94);
+      border: 1px solid rgba(255,255,255,0.12); display: flex; flex-direction: column; gap: 8px;
+    }
+    .nc-top { display: flex; align-items: center; gap: 7px; font-family: var(--font-micro); font-size: 11px; color: rgba(255,255,255,0.72); }
+    .nc-title { font-size: 14px; font-weight: 600; }
+    .nc-sub { font-family: var(--font-micro); font-size: 11.5px; color: rgba(255,255,255,0.74); line-height: 1.5; }
+    .nc-bar { height: 4px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; }
+    .nc-bar i { display: block; height: 100%; width: 78%; background: linear-gradient(90deg, #3b82f6, #8b5cf6, #a855f7); }
+    .nc-reply { display: flex; gap: 6px; margin-top: 2px; }
+    .nc-reply input {
+      flex: 1; padding: 7px 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.18);
+      background: rgba(255,255,255,0.09); color: #fff; font-family: var(--font-main); font-size: 12px; outline: none;
+    }
+    .nc-reply button {
+      padding: 0 13px; border-radius: 999px; border: none; background: #8b5cf6; color: #fff;
+      font-family: var(--font-micro); font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+
+    /* ============================================================
+       L1: CHAT STREAM COMPONENTS (Minimal Text, Visual First)
+       ============================================================ */
+    .u-pill {
+      align-self: flex-end; max-width: 82%;
+      background: var(--bg-soft); color: var(--ink-1);
+      padding: 10px 15px; border-radius: 20px 20px 5px 20px;
+      font-size: 14.5px; line-height: 1.65;
+    }
+    .img-2up { display: grid; grid-template-columns: 1.25fr 1fr; gap: 8px; }
+    .img-tile {
+      height: 152px; border-radius: 20px; overflow: hidden; position: relative;
+      cursor: pointer; border: 1px solid var(--border);
+    }
+    .img-tile img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 280ms; }
+    .img-tile:hover img { transform: scale(1.04); }
+    .img-tag {
+      position: absolute; left: 9px; bottom: 9px;
+      padding: 3px 9px; border-radius: 999px;
+      background: rgba(255,255,255,0.88); backdrop-filter: blur(8px);
+      font-family: var(--font-micro); font-size: 10.5px; font-weight: 600; color: var(--ink-1);
+    }
+
+    .chart-card {
+      background: var(--bg-warm); border: 1px solid var(--border); border-radius: 22px;
+      padding: 13px 15px; display: flex; flex-direction: column; gap: 8px;
+      cursor: pointer; transition: border-color 150ms;
+    }
+    .chart-card:hover { border-color: var(--border-hi); }
+    .ch-top { display: flex; justify-content: space-between; align-items: baseline; }
+    .ch-t { font-size: 15px; font-weight: 600; }
+    .ch-n { font-family: var(--font-micro); font-size: 19px; font-weight: 700; color: var(--ok); }
+    .ch-bars { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; align-items: end; height: 56px; }
+    .bar-c { display: flex; flex-direction: column; align-items: center; gap: 4px; height: 100%; justify-content: flex-end; }
+    .bar-f { width: 100%; border-radius: 7px; background: #dedfe3; }
+    .bar-f.hi { background: var(--ink-1); }
+    .bar-f.ok { background: var(--ok); }
+    .bar-l { font-family: var(--font-mono); font-size: 9px; color: var(--ink-3); }
+
+    .file-card {
+      display: flex; align-items: center; justify-content: space-between;
+      background: var(--bg-soft); border-radius: 18px; padding: 10px 12px;
+      cursor: pointer; transition: background 140ms;
+    }
+    .file-card:hover { background: #ececef; }
+    .fc-l { display: flex; align-items: center; gap: 10px; }
+    .fc-ico {
+      width: 36px; height: 36px; border-radius: 12px; background: var(--ink-1); color: #fff;
+      display: grid; place-items: center; font-family: var(--font-micro); font-size: 11px; font-weight: 700;
+    }
+    .fc-n { font-size: 14px; font-weight: 600; }
+    .fc-s { font-family: var(--font-micro); font-size: 11px; color: var(--ink-3); }
+    .fc-acts { display: flex; gap: 6px; }
+    .c-mini {
+      width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--border);
+      background: #fff; color: var(--ink-1); display: grid; place-items: center; cursor: pointer;
+    }
+    .c-mini.ok { background: var(--ink-1); color: #fff; border-color: var(--ink-1); }
+    .c-mini svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; }
+
+    .ai-short { font-size: 14.5px; line-height: 1.72; color: var(--ink-1); }
+
+    /* ============================================================
+       L1-B: LEFT SIDEBAR DRAWER
+       ============================================================ */
+    .drawer-mask {
+      position: absolute; inset: 0; background: rgba(14,15,18,0.34); backdrop-filter: blur(3px);
+      opacity: 0; pointer-events: none; transition: opacity 220ms; z-index: 30;
+    }
+    .drawer-mask.open { opacity: 1; pointer-events: auto; }
+    .drawer {
+      position: absolute; top: 0; bottom: 0; left: 0; width: 308px;
+      background: #fafafa; border-right: 1px solid var(--border);
+      transform: translateX(-100%); transition: transform 240ms cubic-bezier(.22,1,.36,1);
+      z-index: 31; display: flex; flex-direction: column; padding: 42px 14px 18px;
+    }
+    .drawer.open { transform: translateX(0); }
+
+    .d-search {
+      display: flex; align-items: center; gap: 8px;
+      background: #efefef; border-radius: 999px; padding: 8px 13px; margin-bottom: 14px;
+    }
+    .d-search svg { width: 15px; height: 15px; stroke: var(--ink-3); fill: none; stroke-width: 2; }
+    .d-search input { flex: 1; border: none; outline: none; background: transparent; font-family: var(--font-main); font-size: 13.5px; }
+
+    .d-nav { display: flex; flex-direction: column; gap: 3px; margin-bottom: 12px; }
+    .dn-item {
+      display: flex; align-items: center; gap: 11px; padding: 9px 11px; border-radius: 13px;
+      font-size: 14px; color: var(--ink-1); cursor: pointer; transition: background 140ms;
+    }
+    .dn-item:hover { background: #efefef; }
+    .dn-item.special {
+      background: linear-gradient(115deg, rgba(56,189,248,0.10), rgba(129,140,248,0.10), rgba(14,159,118,0.10));
+      border: 1px solid rgba(99,102,241,0.18);
+    }
+    .dn-item svg { width: 18px; height: 18px; stroke: var(--ink-2); fill: none; stroke-width: 1.8; flex-shrink: 0; }
+    .dn-item.special svg { stroke: #4f46e5; }
+    .dn-badge { margin-left: auto; font-family: var(--font-micro); font-size: 10.5px; color: var(--ink-3); }
+    .dn-badge.live { color: #4f46e5; font-weight: 600; }
+
+    .d-grp { font-family: var(--font-micro); font-size: 11px; color: var(--ink-3); padding: 8px 10px 4px; font-weight: 600; }
+    .d-hist { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
+    .dh-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; cursor: pointer; }
+    .dh-row:hover, .dh-row.active { background: #efefef; }
+    .dh-thumb { width: 28px; height: 28px; border-radius: 8px; object-fit: cover; flex-shrink: 0; }
+    .dh-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin: 0 10px; flex-shrink: 0; }
+    .dh-t { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+
+    .d-foot {
+      padding-top: 12px; border-top: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .d-user { display: flex; align-items: center; gap: 9px; font-size: 13.5px; cursor: pointer; }
+    .d-user i { width: 30px; height: 30px; border-radius: 50%; background: var(--ink-1); color: #fff; display: grid; place-items: center; font-style: normal; font-family: var(--font-micro); font-size: 12px; font-weight: 600; }
+
+    /* ============================================================
+       L2 / L3 / L4 SHARED CARD STYLES
+       ============================================================ */
+    .card {
+      background: var(--bg-soft); border-radius: 22px; padding: 15px 16px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .card.white { background: #fff; border: 1px solid var(--border); }
+    .sec-lbl {
+      font-family: var(--font-micro); font-size: 11px; color: var(--ink-3);
+      font-weight: 600; letter-spacing: 0.05em; padding: 0 4px;
+      display: flex; justify-content: space-between;
+    }
+    .row-link {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: var(--bg-soft); border-radius: 18px; padding: 13px 14px;
+      cursor: pointer; transition: background 140ms;
+    }
+    .row-link:hover { background: #ebecef; }
+    .rl-l { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .rl-ico {
+      width: 36px; height: 36px; border-radius: 12px; background: #fff;
+      display: grid; place-items: center; flex-shrink: 0; border: 1px solid var(--border);
+    }
+    .rl-ico svg { width: 18px; height: 18px; stroke: var(--ink-1); fill: none; stroke-width: 1.8; }
+    .rl-t { font-size: 14.5px; font-weight: 600; }
+    .rl-s { font-family: var(--font-micro); font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+    .chev { color: var(--ink-3); font-family: var(--font-micro); font-size: 15px; }
+
+    .big-btn {
+      width: 100%; border: none; border-radius: 18px; padding: 14px 16px;
+      background: var(--ink-1); color: #fff; font-family: var(--font-main); font-size: 15px; font-weight: 600;
+      cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px;
+      transition: transform 140ms, opacity 140ms;
+    }
+    .big-btn:active { transform: scale(0.98); }
+    .big-btn.prism {
+      background: linear-gradient(115deg, #111827, #312e81, #0f766e, #111827);
+      background-size: 260% 260%; animation: gptFlow 4s ease infinite;
+      box-shadow: 0 12px 28px rgba(49, 46, 129, 0.24);
+    }
+    .big-btn.soft { background: var(--bg-soft); color: var(--ink-1); }
+    .big-btn.danger { background: var(--err-soft); color: var(--err); }
+
+    /* L2 Screen-Reader Hero Banner */
+    .cua-hero {
+      border-radius: 26px; padding: 20px 18px;
+      background:
+        radial-gradient(circle at 85% 20%, rgba(129, 140, 248, 0.20), transparent 48%),
+        radial-gradient(circle at 15% 90%, rgba(14, 159, 118, 0.16), transparent 50%),
+        #f7f8fc;
+      border: 1px solid rgba(99, 102, 241, 0.16);
+      display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;
+    }
+    .cua-orb-big {
+      width: 56px; height: 56px; border-radius: 20px;
+      background: #fff; border: 1.5px solid rgba(99,102,241,0.28);
+      display: grid; place-items: center;
+      box-shadow: 0 10px 26px rgba(99, 102, 241, 0.16);
+    }
+    .perm-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .perm-tile {
+      background: var(--bg-soft); border-radius: 16px; padding: 12px 8px;
+      display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center;
+      cursor: pointer; border: 1.5px solid transparent; transition: all 160ms;
+    }
+    .perm-tile.ok { background: var(--ok-soft); border-color: rgba(14,159,118,0.28); }
+    .perm-tile svg { width: 18px; height: 18px; stroke: var(--ink-1); fill: none; stroke-width: 1.8; }
+    .perm-tile.ok svg { stroke: var(--ok); }
+    .perm-tile span { font-size: 12px; font-weight: 600; }
+    .perm-tile small { font-family: var(--font-micro); font-size: 10px; color: var(--ink-3); }
+    .perm-tile.ok small { color: var(--ok); }
+
+    /* L2 Gallery Grid */
+    .gal-tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+    .gt { padding: 5px 12px; border-radius: 999px; border: none; background: var(--bg-soft); color: var(--ink-2); font-family: var(--font-micro); font-size: 11.5px; cursor: pointer; flex-shrink: 0; }
+    .gt.active { background: var(--ink-1); color: #fff; }
+    .gal-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .gal-card { border-radius: 20px; overflow: hidden; background: var(--bg-soft); cursor: pointer; border: 1px solid var(--border); }
+    .gal-card img { width: 100%; height: 120px; object-fit: cover; display: block; }
+    .gal-cap { padding: 9px 11px; }
+    .gal-cap b { display: block; font-size: 13px; }
+    .gal-cap span { font-family: var(--font-micro); font-size: 10.5px; color: var(--ink-3); }
+
+    /* L3 Artifact Slide Preview Stage */
+    .slide-stage {
+      border-radius: 22px; overflow: hidden; border: 1px solid var(--border);
+      background: #12151a; position: relative;
+    }
+    .slide-stage img { width: 100%; height: 196px; object-fit: cover; display: block; }
+    .slide-dots {
+      display: flex; justify-content: center; gap: 6px; padding: 10px; background: var(--bg-soft);
+    }
+    .s-dot { width: 7px; height: 7px; border-radius: 99px; background: #cfd2d8; cursor: pointer; transition: all 180ms; }
+    .s-dot.active { width: 22px; background: var(--ink-1); }
+
+    /* L4 Diff Box */
+    .diff-panel {
+      background: #fbfbfc; border: 1px solid var(--border); border-radius: 18px;
+      padding: 12px; font-family: var(--font-mono); font-size: 11px; line-height: 1.75; overflow-x: auto;
+    }
+    .dl { display: flex; gap: 10px; padding: 1px 6px; border-radius: 5px; }
+    .dl.add { background: rgba(14,159,118,0.11); color: #0b7a5a; }
+    .dl.del { background: rgba(220,76,65,0.10); color: #b9382f; }
+    .dl i { font-style: normal; opacity: 0.45; min-width: 18px; user-select: none; }
+
+    /* L4 Accessibility Node Tree */
+    .node-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 9px 12px; border-radius: 13px; background: var(--bg-soft);
+      font-family: var(--font-mono); font-size: 11px;
+    }
+    .node-row.hi { background: rgba(99,102,241,0.10); border: 1px solid rgba(99,102,241,0.30); color: #3730a3; }
+
+    /* ============================================================
+       SPECIAL FLOATING OVERLAY WINDOW SIMULATION (读屏悬浮窗系统!)
+       ============================================================ */
+    .floating-os {
+      position: absolute; inset: 0; z-index: 45;
+      background: #e9ecf1;
+      display: none; flex-direction: column;
+      animation: fadeIn 220ms ease;
+    }
+    .floating-os.open { display: flex; }
+    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+
+    /* Simulated Third-Party App Behind Floating Window (e.g. Mail / WeChat) */
+    .third-party-app {
+      flex: 1; padding: 44px 18px 24px; display: flex; flex-direction: column; gap: 12px;
+      position: relative;
+    }
+    .tp-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      font-family: var(--font-micro); font-size: 13px; font-weight: 600; color: #374151;
+      padding-bottom: 10px; border-bottom: 1px solid rgba(0,0,0,0.08);
+    }
+    .tp-field {
+      background: #fff; border-radius: 14px; padding: 12px 14px;
+      font-family: var(--font-micro); font-size: 12.5px; color: #4b5563;
+      border: 1px solid rgba(0,0,0,0.06); position: relative;
+    }
+    .tp-field.highlighted {
+      border: 2px solid #6366f1;
+      box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.16);
+    }
+    .node-tag-float {
+      position: absolute; right: 8px; top: -10px;
+      background: #4f46e5; color: #fff; font-family: var(--font-mono); font-size: 9px;
+      padding: 2px 7px; border-radius: 999px;
+    }
+
+    /* Special Floating Prism Edge Aura around the whole screen! */
+    .screen-edge-aura {
+      position: absolute; inset: 0; pointer-events: none;
+      box-shadow: inset 0 0 26px rgba(99, 102, 241, 0.34), inset 0 0 10px rgba(56, 189, 248, 0.30);
+      border-radius: 38px;
+      animation: orbitPulse 2.4s ease-in-out infinite;
+    }
+
+    /* Special Draggable-Style Floating Orb (Collapsed State) */
+    .float-orb-btn {
+      position: absolute; right: 16px; top: 170px; z-index: 48;
+      width: 54px; height: 54px; border-radius: 50%; border: none; cursor: pointer;
+      background:
+        radial-gradient(circle at 30% 30%, #ffffff, #eef2ff 55%, #dbeafe),
+        linear-gradient(115deg, #38bdf8, #818cf8, #e879f9, #34d399);
+      box-shadow: 0 12px 30px rgba(79, 70, 229, 0.35), 0 0 0 3px rgba(255,255,255,0.85);
+      display: none; place-items: center;
+    }
+    .float-orb-btn.show { display: grid; }
+    .float-orb-btn .prism-orb { width: 22px; height: 22px; }
+
+    /* Special Floating Glass Panel (Expanded State) */
+    .float-window {
+      position: absolute; left: 14px; right: 14px; bottom: 24px; z-index: 47;
+      border-radius: 26px; padding: 1.5px;
+      background: linear-gradient(115deg, #38bdf8, #818cf8, #e879f9, #fb923c, #34d399, #38bdf8);
+      background-size: 280% 280%; animation: gptFlow 3.2s ease infinite;
+      box-shadow: 0 22px 54px rgba(15, 23, 42, 0.34);
+    }
+    .float-window.minimized { display: none; }
+    .fw-inner {
+      background: rgba(18, 20, 26, 0.90); backdrop-filter: blur(18px);
+      border-radius: 24.5px; padding: 14px 16px; color: #f8fafc;
+      display: flex; flex-direction: column; gap: 11px;
+    }
+    .fw-top { display: flex; align-items: center; justify-content: space-between; font-family: var(--font-micro); font-size: 11.5px; }
+    .fw-live { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+    .fw-ctrl { display: flex; gap: 6px; }
+    .fw-mini {
+      padding: 4px 9px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.16);
+      background: rgba(255,255,255,0.08); color: #e2e8f0; font-family: var(--font-micro); font-size: 10.5px; cursor: pointer;
+    }
+    .fw-status {
+      font-size: 14px; line-height: 1.6;
+      background: linear-gradient(90deg, #f8fafc 20%, #7dd3fc 48%, #f0abfc 62%, #f8fafc 85%);
+      background-size: 240% auto; -webkit-background-clip: text; background-clip: text; color: transparent;
+      animation: textSweep 2.6s linear infinite;
+    }
+    .fw-actions { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; font-family: var(--font-micro); }
+    .fw-btn {
+      padding: 9px 10px; border-radius: 13px; border: none; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .fw-btn.ok { background: #fff; color: #0f172a; }
+    .fw-btn.tree { background: rgba(255,255,255,0.12); color: #f8fafc; }
+    .fw-btn.stop { background: #ef4444; color: #fff; padding: 9px 14px; }
+
+    /* ============================================================
+       COSMIC NEBULA REASONING EFFORT SLIDER POPOVER (GPT Ultra Style)
+       ============================================================ */
+    .effort-mask {
+      position: absolute; inset: 0;
+      background: rgba(15, 23, 42, 0.14); backdrop-filter: blur(2px);
+      display: none; flex-direction: column; align-items: center;
+      padding: 66px 18px 24px;
+      z-index: 42;
+      animation: fadeIn 160ms ease;
+    }
+    .effort-mask.open { display: flex; }
+    .effort-mask.anchor-bottom { justify-content: flex-end; padding-bottom: 118px; }
+
+    .effort-pop-wrap {
+      width: 100%; max-width: 344px;
+      display: flex; flex-direction: column; align-items: flex-end;
+      animation: popSlide 220ms cubic-bezier(.22,1,.36,1);
+    }
+    @keyframes popSlide {
+      from { opacity: 0; transform: translateY(-8px) scale(0.97); }
+      to   { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .effort-mask.anchor-bottom .effort-pop-wrap {
+      animation: popSlideUp 220ms cubic-bezier(.22,1,.36,1);
+    }
+    @keyframes popSlideUp {
+      from { opacity: 0; transform: translateY(10px) scale(0.97); }
+      to   { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .effort-card {
+      width: 100%;
+      background: rgba(255, 255, 255, 0.98);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      border-radius: 26px;
+      padding: 16px 18px 18px;
+      box-shadow: 0 16px 44px rgba(15, 23, 42, 0.14), 0 2px 10px rgba(15, 23, 42, 0.05);
+      display: flex; flex-direction: column; gap: 16px;
+    }
+
+    .ec-head {
+      display: grid; grid-template-columns: 32px 1fr 32px; align-items: start;
+    }
+    .ec-bolt {
+      width: 28px; height: 28px; display: grid; place-items: center;
+      color: #8b5cf6; transition: color 220ms, filter 220ms;
+    }
+    .ec-bolt svg { width: 20px; height: 20px; fill: currentColor; }
+
+    .ec-center {
+      display: flex; flex-direction: column; align-items: center; gap: 3px; text-align: center;
+    }
+    .ec-tier {
+      font-family: var(--font-micro); font-size: 18px; font-weight: 600;
+      letter-spacing: 0.01em; line-height: 1.2;
+      color: #8b5cf6; transition: color 220ms;
+    }
+    .ec-model-btn {
+      display: inline-flex; align-items: center; gap: 3px;
+      border: none; background: transparent; padding: 2px 8px; border-radius: 999px;
+      font-family: var(--font-micro); font-size: 13px; color: #6b7280; cursor: pointer;
+      transition: background 150ms, color 150ms;
+    }
+    .ec-model-btn:hover { background: var(--bg-soft); color: var(--ink-1); }
+
+    .ec-reset {
+      width: 28px; height: 28px; border-radius: 50%; border: none; background: transparent;
+      color: #71717a; display: grid; place-items: center; cursor: pointer; justify-self: end;
+      transition: background 140ms, color 140ms, transform 320ms;
+    }
+    .ec-reset:hover { background: var(--bg-soft); color: var(--ink-1); }
+    .ec-reset.spin { transform: rotate(-360deg); }
+    .ec-reset svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* Cosmic Nebula Slider Track */
+    .cosmic-track {
+      position: relative; width: 100%; height: 36px; border-radius: 999px;
+      background: #eef0f5;
+      box-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.07);
+      cursor: pointer; touch-action: none; user-select: none;
+    }
+    .cosmic-fill {
+      position: absolute; left: 0; top: 0; bottom: 0;
+      min-width: 36px; border-radius: 999px; overflow: hidden;
+      background: linear-gradient(90deg, #1346c9 0%, #3b52e6 28%, #735bf5 56%, #9f5ef8 78%, #7d4ef2 100%);
+      background-size: 200% 100%;
+      animation: cosmicDrift 5.5s ease-in-out infinite;
+      box-shadow: 0 2px 12px rgba(99, 102, 241, 0.28);
+      transition: filter 200ms;
+    }
+    @keyframes cosmicDrift {
+      0%   { background-position: 0% 50%; }
+      50%  { background-position: 100% 50%; }
+      100% { background-position: 0% 50%; }
+    }
+    .cosmic-fill canvas {
+      position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none;
+    }
+    .cosmic-thumb {
+      position: absolute; top: 1px;
+      width: 34px; height: 34px; border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.20), 0 0 0 1px rgba(15, 23, 42, 0.06);
+      pointer-events: none;
+      transition: transform 120ms ease, box-shadow 120ms ease;
+    }
+    .cosmic-track.dragging .cosmic-thumb {
+      transform: scale(1.06);
+      box-shadow: 0 4px 14px rgba(124, 58, 237, 0.30), 0 0 0 1px rgba(124, 58, 237, 0.16);
+    }
+
+    /* Subtle Step Ticks underneath slider (barely visible, ultra clean) */
+    .ec-ticks {
+      display: flex; justify-content: space-between; padding: 0 6px; margin-top: -8px;
+      font-family: var(--font-micro); font-size: 10.5px; color: #9ca3af;
+    }
+    .ec-ticks span { cursor: pointer; padding: 2px 4px; border-radius: 6px; transition: color 150ms; }
+    .ec-ticks span.active { color: #6d28d9; font-weight: 600; }
+
+    /* Matching Subtle Gray Hint Pill Underneath Popover ("选择推理强度") */
+    .effort-hint-pill {
+      margin-top: 10px;
+      padding: 6px 16px; border-radius: 999px;
+      background: rgba(242, 243, 246, 0.96);
+      border: 1px solid rgba(15, 23, 42, 0.05);
+      font-family: var(--font-micro); font-size: 12px; color: #64748b;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);
+    }
+
+    /* Compact Inline Cosmic Preview Bar on L3-3 Model Settings */
+    .inline-cosmic-preview {
+      height: 10px; border-radius: 999px; overflow: hidden; background: #eef0f5; margin-top: 4px;
+    }
+    .inline-cosmic-preview i {
+      display: block; height: 100%; border-radius: 999px;
+      background: linear-gradient(90deg, #1346c9, #4f46e5, #8b5cf6, #a855f7);
+      transition: width 240ms ease;
+    }
+
+    /* Fullscreen Lightbox (L4-4) */
+    .lightbox {
+      position: absolute; inset: 0; background: rgba(14,15,18,0.94); backdrop-filter: blur(12px);
+      display: none; flex-direction: column; justify-content: space-between; padding: 44px 18px 26px; z-index: 50; color: #fff;
+    }
+    .lightbox.open { display: flex; }
+    .lb-top { display: flex; justify-content: space-between; align-items: center; font-family: var(--font-micro); font-size: 12px; }
+    .lb-img-wrap { flex: 1; display: grid; place-items: center; }
+    .lb-img-wrap img { max-width: 100%; max-height: 460px; border-radius: 18px; }
+    .lb-bar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; font-family: var(--font-micro); }
+    .lb-btn { padding: 10px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.09); color: #fff; font-size: 12px; cursor: pointer; }
+
+    /* Right Panel: Interactive 4-Level Architecture Tree */
+    .map-panel {
+      background: rgba(255,255,255,0.92); backdrop-filter: blur(12px);
+      border: 1px solid var(--border); border-radius: 24px;
+      padding: 22px 24px; display: flex; flex-direction: column; gap: 16px;
+    }
+    .map-panel h2 { font-size: 21px; font-weight: 600; }
+    .map-sub { font-size: 13.5px; color: var(--ink-2); line-height: 1.7; }
+    .lvl-group { display: flex; flex-direction: column; gap: 7px; }
+    .lg-title {
+      font-family: var(--font-micro); font-size: 11px; font-weight: 700;
+      color: var(--ink-3); letter-spacing: 0.06em; text-transform: uppercase;
+    }
+    .node-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .map-node {
+      text-align: left; padding: 10px 12px; border-radius: 14px;
+      border: 1px solid var(--border); background: #fff; cursor: pointer;
+      transition: all 150ms; font-family: var(--font-micro);
+    }
+    .map-node:hover { border-color: var(--border-hi); transform: translateY(-1px); }
+    .map-node.current { background: var(--ink-1); color: #fff; border-color: var(--ink-1); }
+    .map-node b { display: block; font-size: 12.5px; margin-bottom: 2px; }
+    .map-node span { font-size: 11px; opacity: 0.72; }
+
+    .toast {
+      position: absolute; left: 50%; bottom: 114px; transform: translateX(-50%) translateY(8px);
+      background: var(--ink-1); color: #fff; padding: 7px 14px; border-radius: 999px;
+      font-family: var(--font-micro); font-size: 11.5px; opacity: 0; pointer-events: none; transition: all 180ms; z-index: 60; white-space: nowrap;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    @media (max-width: 920px) { .layout { grid-template-columns: 1fr; justify-items: center; } .map-panel { max-width: 520px; width: 100%; } }
+    @media (max-width: 460px) {
+      body { padding: 0; background: #fff; }
+      .studio-bar, .map-panel { display: none; }
+      .layout { display: block; }
+      .phone { width: 100vw; height: 100dvh; border: none; border-radius: 0; box-shadow: none; }
+    }
+    html.in-embed body { padding: 0; background: #fff; }
+    html.in-embed .studio-bar, html.in-embed .map-panel { display: none; }
+    html.in-embed .layout { display: block; width: 100%; max-width: none; }
+    html.in-embed .phone { width: 100%; height: 100vh; border: none; border-radius: 0; box-shadow: none; }
+  </style>
+</head>
+<body>
+  <!-- Bespoke Noema Vector Brand Marks (4 Concepts — switchable live or via logo-showcase.html) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <linearGradient id="nm-cosmic" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#1346c9"/>
+        <stop offset="48%" stop-color="#6366f1"/>
+        <stop offset="100%" stop-color="#9f5ef8"/>
+      </linearGradient>
+      <linearGradient id="nm-cosmic-h" x1="0%" y1="50%" x2="100%" y2="50%">
+        <stop offset="0%" stop-color="#1346c9"/>
+        <stop offset="52%" stop-color="#735bf5"/>
+        <stop offset="100%" stop-color="#a855f7"/>
+      </linearGradient>
+      <linearGradient id="nm-dark-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#151822"/>
+        <stop offset="100%" stop-color="#0b0d14"/>
+      </linearGradient>
+
+      <!-- Scheme A (Default): 星穹折页 · Noema Fold -->
+      <symbol id="noema-logo-a" viewBox="0 0 64 64">
+        <rect x="4" y="4" width="56" height="56" rx="16" fill="#0e0f14"/>
+        <rect x="16" y="16" width="8.5" height="32" rx="4.25" fill="#ffffff"/>
+        <rect x="39.5" y="16" width="8.5" height="32" rx="4.25" fill="#ffffff" fill-opacity="0.92"/>
+        <path d="M20.25 18.5 L43.75 45.5" stroke="url(#nm-cosmic)" stroke-width="8.5" stroke-linecap="round"/>
+        <path d="M47 13.5 L48.3 16.7 L51.5 18 L48.3 19.3 L47 22.5 L45.7 19.3 L42.5 18 L45.7 16.7 Z" fill="#c4b5fd"/>
+      </symbol>
+
+      <!-- Scheme B: 引力奇点 · Cosmic Orbit -->
+      <symbol id="noema-logo-b" viewBox="0 0 64 64">
+        <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#nm-dark-bg)"/>
+        <circle cx="32" cy="32" r="17.5" fill="none" stroke="url(#nm-cosmic-h)" stroke-width="6.5"/>
+        <path d="M18 46 L46 18" stroke="#0b0d14" stroke-width="8" stroke-linecap="round"/>
+        <path d="M20 44 L44 20" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round"/>
+        <circle cx="45" cy="19" r="3" fill="#c4b5fd"/>
+        <circle cx="21" cy="21" r="1.6" fill="#93c5fd"/>
+      </symbol>
+
+      <!-- Scheme C: 文楷印篆 · Ink Monogram -->
+      <symbol id="noema-logo-c" viewBox="0 0 64 64">
+        <rect x="4.5" y="4.5" width="55" height="55" rx="16" fill="#ffffff" stroke="#e4e5ec" stroke-width="1.5"/>
+        <path d="M20 46 V19 C20 17.5 21.6 17 22.6 18.2 L42 44.8 C42.9 46 44.5 45.5 44.5 44 V18" fill="none" stroke="#0e0f12" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="48.5" cy="15.5" r="4.5" fill="url(#nm-cosmic)"/>
+      </symbol>
+
+      <!-- Scheme D: 双生视窗 · Agent Lens -->
+      <symbol id="noema-logo-d" viewBox="0 0 64 64">
+        <rect x="4" y="4" width="56" height="56" rx="16" fill="#0e0f14"/>
+        <rect x="13" y="14" width="25" height="25" rx="8" fill="#ffffff" fill-opacity="0.92"/>
+        <rect x="26" y="25" width="25" height="25" rx="8" fill="url(#nm-cosmic)" fill-opacity="0.92"/>
+        <rect x="26" y="25" width="12" height="14" rx="4" fill="#ffffff"/>
+      </symbol>
+    </defs>
+  </svg>
+
+  <div class="studio-bar">
+    <div class="left">
+      <a class="back-a" href="./index.html">← 返回总览</a>
+      <a class="back-a" href="./logo-showcase.html" style="border-color:rgba(99,102,241,0.35);color:#4f46e5;font-weight:600">✦ Logo 设计方案 (4套)</a>
+      <span class="level-crumb" id="crumbBadge">当前：L1 · 主对话流</span>
+    </div>
+    <div class="bar-actions">
+      <button class="b-btn glow" onclick="openAndroidShade(true)">🔔 通知栏</button>
+      <button class="b-btn glow" onclick="launchFloatingOverlay()">📱 读屏悬浮窗</button>
+      <button class="b-btn" id="sizeBtn" onclick="togglePhoneSize(this)">396×836 标准</button>
+      <button class="b-btn active" onclick="setFont('wenkai', this)">全霞鹜文楷</button>
+      <button class="b-btn" onclick="setFont('wenkai-sans', this)">文楷＋无衬线</button>
+      <button class="b-btn" onclick="setFont('serif', this)">思源宋体</button>
+    </div>
+  </div>
+
+  <div class="layout">
+    <!-- ANDROID PHONE PROTOTYPE -->
+    <div class="phone" id="phoneFrame">
+      <div class="sys-bar">
+        <span>09:41</span>
+        <span class="cam-hole" aria-hidden="true"></span>
+        <div class="sys-right">
+          <button class="sys-notif-btn" onclick="openAndroidShade(true)" title="模拟下拉 Android 通知栏">常驻通知 ▾</button>
+          <span>5G · 94%</span>
+        </div>
+      </div>
+
+      <div class="screen-stack">
+        <!-- ================= L1: MAIN CHAT SCREEN ================= -->
+        <section class="screen active" id="scr-l1-chat">
+          <header class="top-nav">
+            <button class="brand-nav-btn" title="滑出左侧任务栏" onclick="toggleDrawer(true)">
+              <span class="menu-bars"><span></span><span></span></span>
+              <svg class="brand-mark-sm" data-logo-slot><use href="#noema-logo-a"/></svg>
+              <span class="brand-word">Noema</span>
+            </button>
+            <div class="top-acts">
+              <button class="top-act-btn" id="tempBtnChat" title="临时对话（不写入历史记录）" onclick="toggleTempChat()">
+                <svg viewBox="0 0 24 24"><path d="M6.8 18.6L3.6 20l1.1-3.3A7.8 7.8 0 1 1 19.8 12a7.8 7.8 0 0 1-13 6.6z" stroke-dasharray="3.2 2.4"/></svg>
+              </button>
+              <button class="top-act-btn" title="新对话" onclick="go('l1-home')">
+                <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="scroll" id="chatScroll">
+            <div class="u-pill">把 Q4 数据画成趋势图，配两张封面，做成可编辑 PPT。</div>
+
+            <!-- Collapsible CoT & MCP Trace Accordion (Click expands steps, NEVER opens effort slider!) -->
+            <div class="think-card is-shimmer" id="thinkCard">
+              <button class="thinking-pill" id="thinkPill" onclick="toggleThinkTrace()">
+                <span class="prism-orb"></span>
+                <span class="shimmer-txt" id="thinkTxt">已思考 9.8s · 调用 4 项本机工具</span>
+                <svg class="t-chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div class="think-trace-body">
+                <div class="tt-row"><span class="tt-idx">01</span><span><span class="tt-tool">read_saf</span>解析授权目录 Q4_sales.csv，计算 07–12 月同比增幅 +38.4%。</span></div>
+                <div class="tt-row"><span class="tt-idx">02</span><span><span class="tt-tool">gen_visual</span>生成双风格 16:9 封面配图（暖石建筑 &amp; 晨光摄影）并压入草稿箱。</span></div>
+                <div class="tt-row"><span class="tt-idx">03</span><span><span class="tt-tool">build_pptx</span>本机组装 8 页可编辑 OOXML 幻灯片，嵌入矢量图表与双封面。</span></div>
+                <div class="tt-row"><span class="tt-idx">04</span><span><span class="tt-tool">sha256_verify</span>写后回读校验一致（196 KB），等待你一键写回目录。</span></div>
+              </div>
+            </div>
+
+            <!-- 2-Up High-Res Image Gallery -->
+            <div class="img-2up">
+              <div class="img-tile" onclick="openLightbox('./assets/slide-cover.jpg', '封面方案 A · 暖石建筑')">
+                <img src="./assets/slide-cover.jpg" alt="封面 A" />
+                <span class="img-tag">封面 A</span>
+              </div>
+              <div class="img-tile" onclick="openLightbox('./assets/desk-photo.jpg', '封面方案 B · 晨光摄影')">
+                <img src="./assets/desk-photo.jpg" alt="封面 B" />
+                <span class="img-tag">封面 B</span>
+              </div>
+            </div>
+
+            <!-- SVG Graphical Bar Chart -->
+            <div class="chart-card" onclick="go('l3-artifact')">
+              <div class="ch-top">
+                <span class="ch-t">Q4 月度增长趋势</span>
+                <span class="ch-n">+38.4%</span>
+              </div>
+              <div class="ch-bars">
+                <div class="bar-c"><div class="bar-f" style="height:34%"></div><span class="bar-l">07</span></div>
+                <div class="bar-c"><div class="bar-f" style="height:48%"></div><span class="bar-l">08</span></div>
+                <div class="bar-c"><div class="bar-f" style="height:56%"></div><span class="bar-l">09</span></div>
+                <div class="bar-c"><div class="bar-f hi" style="height:70%"></div><span class="bar-l">10</span></div>
+                <div class="bar-c"><div class="bar-f hi" style="height:84%"></div><span class="bar-l">11</span></div>
+                <div class="bar-c"><div class="bar-f ok" style="height:100%"></div><span class="bar-l">12</span></div>
+              </div>
+            </div>
+
+            <!-- Compact File Delivery Card -> Tap into L3 Artifact Preview -->
+            <div class="file-card" onclick="go('l3-artifact')">
+              <div class="fc-l">
+                <div class="fc-ico">PPT</div>
+                <div>
+                  <div class="fc-n">Q4增长汇报.pptx</div>
+                  <div class="fc-s">8 页 · 196 KB · 点此进三级预览</div>
+                </div>
+              </div>
+              <div class="fc-acts" onclick="event.stopPropagation()">
+                <button class="c-mini" title="查看四级撤销审计" onclick="go('l4-undo')">
+                  <svg viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+                </button>
+                <button class="c-mini ok" title="一键写回" onclick="showToast('已原子写回 Documents/Q4汇报')">
+                  <svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <p class="ai-short">双封面与趋势图都已嵌入，点上方思考条可展开推理步骤，点底部「⚡ Ultra」可调节推理强度。</p>
+          </div>
+
+          <!-- Shimmering Bottom Dock (ONLY thumb-level entry for Cosmic Reasoning Effort Slider!) -->
+          <div class="comp-wrap">
+            <div class="comp-shell">
+              <div class="gpt-composer">
+                <div class="dock-chips" id="dockChips"></div>
+                <textarea id="mainInput" rows="1" placeholder="说一句，剩下的交给我…" oninput="autoResizeComposer(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();triggerShimmerDemo();}"></textarea>
+                <div class="comp-row">
+                  <div class="comp-left">
+                    <button class="c-ico" title="附加文件或照片" onclick="attachSampleFile()">
+                      <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    </button>
+                    <button class="c-ico" title="授权目录" onclick="go('l2-workspace')">
+                      <svg viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2Z"/></svg>
+                    </button>
+                    <button class="effort-pill" onclick="openEffortPop('bottom')" title="选择模型与推理强度">
+                      <svg class="bolt-ico" viewBox="0 0 24 24"><path d="M13 2L4.5 13.5h6L9.5 22 19.5 10.5h-6L13 2z"/></svg>
+                      <span id="effortChipTxt">Ultra</span>
+                    </button>
+                  </div>
+                  <button class="send-btn" id="sendBtn" onclick="triggerShimmerDemo()" aria-label="发送或停止">
+                    <svg id="sendBtnIco" viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= L1-C: EMPTY MINIMAL HOME (Centered Brand Lockup) ================= -->
+        <section class="screen" id="scr-l1-home">
+          <header class="top-nav">
+            <button class="brand-nav-btn" onclick="toggleDrawer(true)">
+              <span class="menu-bars"><span></span><span></span></span>
+              <svg class="brand-mark-sm" data-logo-slot><use href="#noema-logo-a"/></svg>
+              <span class="brand-word">Noema</span>
+            </button>
+            <div class="top-acts">
+              <button class="top-act-btn" id="tempBtnHome" title="临时对话" onclick="toggleTempChat()">
+                <svg viewBox="0 0 24 24"><path d="M6.8 18.6L3.6 20l1.1-3.3A7.8 7.8 0 1 1 19.8 12a7.8 7.8 0 0 1-13 6.6z" stroke-dasharray="3.2 2.4"/></svg>
+              </button>
+              <button class="top-act-btn" title="回到当前会话" onclick="go('l1-chat')">
+                <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
+            </div>
+          </header>
+          <div class="scroll" style="justify-content:center;align-items:center;gap:18px;padding-bottom:36px">
+            <svg width="64" height="64" data-logo-slot style="filter:drop-shadow(0 12px 24px rgba(99,102,241,0.18))"><use href="#noema-logo-a"/></svg>
+            <div style="font-size:22px;letter-spacing:0.06em;text-align:center">今天想完成什么？</div>
+            <div id="homeTempWhisper" style="display:none;font-family:var(--font-micro);font-size:11.5px;color:#6d28d9;background:rgba(139,92,246,0.10);border:1px dashed rgba(139,92,246,0.45);padding:4px 12px;border-radius:999px">◌ 临时对话 · 不写入历史记录</div>
+            <div class="gal-grid" style="width:100%;margin-top:8px">
+              <div class="gal-card" onclick="go('l1-chat')"><img src="./assets/slide-cover.jpg" alt="" /><div class="gal-cap"><b>做可编辑 PPT</b><span>本地 OOXML</span></div></div>
+              <div class="gal-card" onclick="go('l2-cua')"><img src="./assets/nocturnal-art.jpg" alt="" /><div class="gal-cap"><b>读屏与悬浮窗</b><span>独立功能页</span></div></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= L2-1: DEDICATED SCREEN READING PAGE (读屏独立页) ================= -->
+        <section class="screen" id="scr-l2-cua">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">读屏与操控 <span class="lvl-tag">L2</span></span>
+            <button class="ico-btn" onclick="go('l4-nodes')" title="节点树审计"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></button>
+          </header>
+          <div class="scroll">
+            <div class="cua-hero">
+              <div class="cua-orb-big"><span class="prism-orb" style="width:24px;height:24px"></span></div>
+              <div style="font-size:18px;font-weight:600">系统级读屏悬浮窗</div>
+              <div style="font-size:13px;color:var(--ink-2);max-width:260px">独立于工作区运行。开启后在任意第三方 App 上方浮现流光控制胶囊，随时一键急停。</div>
+            </div>
+
+            <div class="sec-lbl"><span>三项系统权限状态（点按切换）</span></div>
+            <div class="perm-grid">
+              <div class="perm-tile ok" onclick="togglePerm(this, '已授权')">
+                <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M9 12l2 2 4-4"/></svg>
+                <span>悬浮窗</span><small>已授权</small>
+              </div>
+              <div class="perm-tile ok" onclick="togglePerm(this, '已就绪')">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l3 2"/></svg>
+                <span>无障碍树</span><small>已就绪</small>
+              </div>
+              <div class="perm-tile ok" onclick="togglePerm(this, '按需截取')">
+                <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><circle cx="12" cy="12" r="3"/></svg>
+                <span>关键帧</span><small>按需截取</small>
+              </div>
+            </div>
+
+            <button class="big-btn prism" onclick="launchFloatingOverlay()">
+              <svg width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2"><rect x="6" y="2" width="12" height="20" rx="3"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+              <span>开启悬浮窗 · 立即体验读屏</span>
+            </button>
+
+            <div class="sec-lbl"><span>快捷读屏场景</span></div>
+            <div class="row-link" onclick="launchFloatingOverlay()">
+              <div class="rl-l">
+                <div class="rl-ico"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/><path d="m22 6-10 7L2 6"/></svg></div>
+                <div><div class="rl-t">把刚做的 PPT 发给同事</div><div class="rl-s">识别邮件 App 控件 · 发送前暂停确认</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+            <div class="row-link" onclick="go('l4-nodes')">
+              <div class="rl-l">
+                <div class="rl-ico"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg></div>
+                <div><div class="rl-t">安全护栏与 UI 节点树审计</div><div class="rl-s">支付 / 删除 / 发送强制 Ask 拦截</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= L2-2: VISUAL ARTIFACT GALLERY ================= -->
+        <section class="screen" id="scr-l2-gallery">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">图像与产物库 <span class="lvl-tag">L2</span></span>
+            <span style="width:38px"></span>
+          </header>
+          <div class="scroll">
+            <div class="gal-tabs">
+              <button class="gt active" onclick="filterGal(this, 'all')">全部 (4)</button>
+              <button class="gt" onclick="filterGal(this, 'pptx')">PPTX</button>
+              <button class="gt" onclick="filterGal(this, 'img')">图像</button>
+              <button class="gt" onclick="filterGal(this, 'code')">代码</button>
+            </div>
+            <div class="gal-grid" id="galGrid">
+              <div class="gal-card" data-cat="pptx" onclick="go('l3-artifact')">
+                <img src="./assets/slide-cover.jpg" alt="" />
+                <div class="gal-cap"><b>Q4增长汇报.pptx</b><span>8 页 · 点进三级预览</span></div>
+              </div>
+              <div class="gal-card" data-cat="img" onclick="openLightbox('./assets/nocturnal-art.jpg', '暗夜月光地平线 · 16:9')">
+                <img src="./assets/nocturnal-art.jpg" alt="" />
+                <div class="gal-cap"><b>暗夜月光封面.jpg</b><span>16:9 · 点看大图</span></div>
+              </div>
+              <div class="gal-card" data-cat="img" onclick="openLightbox('./assets/desk-photo.jpg', '晨光桌面参考图')">
+                <img src="./assets/desk-photo.jpg" alt="" />
+                <div class="gal-cap"><b>桌面草图参考.jpg</b><span>上传素材 · 4:3</span></div>
+              </div>
+              <div class="gal-card" data-cat="code" onclick="go('l3-ws-files')">
+                <div style="height:120px;background:#16181c;color:#7dd3c0;padding:12px;font-family:var(--font-mono);font-size:10px;line-height:1.5">fun commitRound() {<br/>+ checkSha256()<br/>+ atomicWrite()<br/>}</div>
+                <div class="gal-cap"><b>SafDraftSync.kt</b><span>代码改动 · +6 -2</span></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= L2-3: WORKSPACE MANAGER ================= -->
+        <section class="screen" id="scr-l2-workspace">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">授权工作区 <span class="lvl-tag">L2</span></span>
+            <button class="ico-btn" onclick="showToast('调用 Android SAF 选择新文件夹')"><svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+          </header>
+          <div class="scroll">
+            <div class="sec-lbl"><span>SAF 持久化授权目录（零重复弹窗）</span></div>
+            <div class="row-link" onclick="go('l3-ws-files')">
+              <div class="rl-l">
+                <div class="rl-ico"><svg viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2Z"/></svg></div>
+                <div><div class="rl-t">Documents / Q4汇报</div><div class="rl-s">12 个文件 · 2 份草稿待写回</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+            <div class="row-link" onclick="go('l3-ws-files')">
+              <div class="rl-l">
+                <div class="rl-ico"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></div>
+                <div><div class="rl-t">Projects / Noema-Android</div><div class="rl-s">48 个源码文件 · 哈希保护中</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= L2-4: MODELS & MCP PLUGINS ================= -->
+        <section class="screen" id="scr-l2-settings">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">模型与插件 <span class="lvl-tag">L2</span></span>
+            <span style="width:38px"></span>
+          </header>
+          <div class="scroll">
+            <div class="sec-lbl"><span>直连模型服务（不经中转）</span></div>
+            <div class="row-link" onclick="go('l3-model-detail')">
+              <div class="rl-l">
+                <div class="rl-ico"><span class="prism-orb"></span></div>
+                <div><div class="rl-t">GPT-6.2 Astra / DeepSeek 直连</div><div class="rl-s" id="settingsEffortDesc">当前推理强度 · Ultra (100%)</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+            <div class="sec-lbl"><span>远程 MCP 插件（Streamable HTTP）</span></div>
+            <div class="row-link" onclick="go('l3-model-detail')">
+              <div class="rl-l">
+                <div class="rl-ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20"/></svg></div>
+                <div><div class="rl-t">联网检索 &amp; Notion 知识库</div><div class="rl-s">2 个 MCP 在线 · 零本地 Node</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= L3-1: ARTIFACT DEEP PREVIEW ================= -->
+        <section class="screen" id="scr-l3-artifact">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">产物预览 <span class="lvl-tag">L3</span></span>
+            <button class="ico-btn" onclick="showToast('已调用系统分享 / WPS')"><svg viewBox="0 0 24 24"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg></button>
+          </header>
+          <div class="scroll">
+            <div class="slide-stage">
+              <img id="slideStageImg" src="./assets/slide-cover.jpg" alt="Slide Preview" onclick="openLightbox(this.src, 'PPT 全屏幻灯片预览')" />
+              <div class="slide-dots">
+                <span class="s-dot active" onclick="pickSlide(0, this)"></span>
+                <span class="s-dot" onclick="pickSlide(1, this)"></span>
+                <span class="s-dot" onclick="pickSlide(2, this)"></span>
+              </div>
+            </div>
+
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <b style="font-size:15.5px">Q4增长汇报.pptx</b>
+                <span style="font-family:var(--font-micro);font-size:11px;color:var(--ok);font-weight:600">SHA-256 已校验</span>
+              </div>
+              <div style="font-family:var(--font-micro);font-size:12px;color:var(--ink-2)">8 页可编辑 OOXML · 196 KB · 嵌入 2 张高清图与原生数据表</div>
+            </div>
+
+            <div class="row-link" onclick="go('l4-diff')">
+              <div class="rl-l">
+                <div class="rl-ico"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></div>
+                <div><div class="rl-t">查看关联代码与摘要 Diff</div><div class="rl-s">进入四级逐行差异对比</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+
+            <div class="row-link" onclick="go('l4-undo')">
+              <div class="rl-l">
+                <div class="rl-ico"><svg viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg></div>
+                <div><div class="rl-t">本轮交付审计与整轮撤销</div><div class="rl-s">进入四级安全回滚清单</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+
+            <button class="big-btn" onclick="showToast('已调用 WPS / Office 打开编辑')">用 WPS 打开编辑</button>
+          </div>
+        </section>
+
+        <!-- ================= L3-2: WORKSPACE FILE TREE ================= -->
+        <section class="screen" id="scr-l3-ws-files">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">Q4汇报 · 文件 <span class="lvl-tag">L3</span></span>
+            <span style="width:38px"></span>
+          </header>
+          <div class="scroll">
+            <div class="sec-lbl"><span>草稿箱待写回（2）</span></div>
+            <div class="row-link" onclick="go('l3-artifact')">
+              <div class="rl-l">
+                <div class="rl-ico" style="background:var(--ok-soft);color:var(--ok);border:none;font-weight:700;font-size:11px">新</div>
+                <div><div class="rl-t">Q4增长汇报.pptx</div><div class="rl-s">196 KB · 点击预览幻灯片</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+            <div class="row-link" onclick="go('l4-diff')">
+              <div class="rl-l">
+                <div class="rl-ico" style="background:var(--warn-soft);color:var(--warn);border:none;font-weight:700;font-size:11px">改</div>
+                <div><div class="rl-t">SafDraftSync.kt</div><div class="rl-s">+6 -2 行 · 点击看四级 Diff</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px">
+              <button class="big-btn soft" onclick="go('l4-undo')">安全撤销</button>
+              <button class="big-btn" onclick="showToast('已原子写回全部 2 项改动')">一键写回</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= L3-3: MODEL & MCP DETAIL ================= -->
+        <section class="screen" id="scr-l3-model-detail">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">模型与思考参数 <span class="lvl-tag">L3</span></span>
+            <span style="width:38px"></span>
+          </header>
+          <div class="scroll">
+            <div class="card">
+              <div style="font-size:14px;font-weight:600">API 端点（手机直连）</div>
+              <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-2)">https://api.deepseek.com/v1</div>
+              <div style="font-family:var(--font-micro);font-size:11px;color:var(--ok)">● Key 存于 Android Keystore 硬件加密</div>
+            </div>
+            <div class="row-link" onclick="openEffortPop('top')">
+              <div class="rl-l" style="flex:1">
+                <div class="rl-ico" style="color:#7c3aed"><svg viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><path d="M13 2L4.5 13.5h6L9.5 22 19.5 10.5h-6L13 2z"/></svg></div>
+                <div style="flex:1">
+                  <div class="rl-t">推理强度星尘滑块</div>
+                  <div class="rl-s" id="l3EffortSub">Ultra · GPT-6.2 Astra · 点此拖动调节</div>
+                  <div class="inline-cosmic-preview"><i id="l3EffortBar" style="width:100%"></i></div>
+                </div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+            <div class="row-link" onclick="go('l4-nodes')">
+              <div class="rl-l">
+                <div class="rl-ico"><svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></div>
+                <div><div class="rl-t">工具权限与护栏审计</div><div class="rl-s">查看 Allow / Ask / Deny 细则</div></div>
+              </div>
+              <span class="chev">›</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= L4-1: LINE-BY-LINE DIFF ================= -->
+        <section class="screen" id="scr-l4-diff">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">逐行差异 <span class="lvl-tag">L4</span></span>
+            <span style="width:38px"></span>
+          </header>
+          <div class="scroll">
+            <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-2)">SafDraftSync.kt · 基线 SHA 8a3f…91c2</div>
+            <div class="diff-panel">
+              <div class="dl"><i>41</i><span>fun commitRound(uri: Uri) {</span></div>
+              <div class="dl del"><i>42</i><span>- val out = docFile.findFile(name)</span></div>
+              <div class="dl add"><i>42</i><span>+ val liveHash = sha256(open(name))</span></div>
+              <div class="dl add"><i>43</i><span>+ if (liveHash != baseHash)</span></div>
+              <div class="dl add"><i>44</i><span>+   return Conflict(name)</span></div>
+              <div class="dl add"><i>45</i><span>+ writeAtomicAndJournal(draft)</span></div>
+              <div class="dl"><i>46</i><span>}</span></div>
+            </div>
+            <button class="big-btn" onclick="showToast('已确认此文件改动并准备写回')">确认此变更</button>
+          </div>
+        </section>
+
+        <!-- ================= L4-2: ROUND UNDO & AUDIT ================= -->
+        <section class="screen" id="scr-l4-undo">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">整轮审计与撤销 <span class="lvl-tag">L4</span></span>
+            <span style="width:38px"></span>
+          </header>
+          <div class="scroll">
+            <div class="card">
+              <b style="font-size:15px">冲突保护已就绪</b>
+              <p style="font-size:13px;color:var(--ink-2);line-height:1.65">撤销前会逐一核对文件 SHA-256；若你在外部手工修改过某文件，将自动保留你的版本，绝不误覆盖。</p>
+            </div>
+            <div class="node-row"><span>Q4增长汇报.pptx</span><span style="color:var(--ok)">新增 → 将移除</span></div>
+            <div class="node-row"><span>SafDraftSync.kt</span><span style="color:var(--warn)">修改 → 还原 8a3f</span></div>
+            <button class="big-btn danger" onclick="showToast('已按基线快照安全撤销本轮全部改动');goBack()">确认整轮安全撤销</button>
+          </div>
+        </section>
+
+        <!-- ================= L4-3: SCREEN-READER UI NODE TREE AUDIT ================= -->
+        <section class="screen" id="scr-l4-nodes">
+          <header class="top-nav sub">
+            <button class="ico-btn" onclick="goBack()"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+            <span class="nav-title">节点树与安全护栏 <span class="lvl-tag">L4</span></span>
+            <span style="width:38px"></span>
+          </header>
+          <div class="scroll">
+            <div class="sec-lbl"><span>最近一次屏幕抓取（Accessibility Node Tree）</span></div>
+            <div class="node-row"><span>#01 · TopAppBar</span><span>邮件撰写</span></div>
+            <div class="node-row"><span>#08 · EditText</span><span>收件人 · 已填</span></div>
+            <div class="node-row hi"><span>#14 · Button [目标]</span><span>添加附件 · Allow</span></div>
+            <div class="node-row" style="background:var(--err-soft);color:var(--err)"><span>#19 · SendBtn [拦截]</span><span>发送 · 强制 Ask</span></div>
+            <button class="big-btn prism" onclick="launchFloatingOverlay()">回到悬浮窗继续观察</button>
+          </div>
+        </section>
+      </div>
+
+      <!-- ================= L1-B: LEFT SIDEBAR DRAWER ================= -->
+      <div class="drawer-mask" id="drawerMask" onclick="toggleDrawer(false)"></div>
+      <aside class="drawer" id="drawer">
+        <div class="d-search">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" placeholder="搜索任务与文件" />
+        </div>
+
+        <div class="d-nav">
+          <div class="dn-item" onclick="toggleDrawer(false);go('l1-home')">
+            <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            <span>新任务</span>
+          </div>
+          <div class="dn-item special" onclick="toggleDrawer(false);go('l2-cua')">
+            <svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="3"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+            <span>读屏与悬浮窗</span>
+            <span class="dn-badge live">独立页 ›</span>
+          </div>
+          <div class="dn-item" onclick="toggleDrawer(false);go('l2-gallery')">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+            <span>图像与产物库</span><span class="dn-badge">14</span>
+          </div>
+          <div class="dn-item" onclick="toggleDrawer(false);go('l2-workspace')">
+            <svg viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2Z"/></svg>
+            <span>授权工作区</span><span class="dn-badge">2</span>
+          </div>
+        </div>
+
+        <div class="d-grp">今天</div>
+        <div class="d-hist">
+          <div class="dh-row active" onclick="toggleDrawer(false);go('l1-chat')">
+            <img class="dh-thumb" src="./assets/slide-cover.jpg" alt="" />
+            <span class="dh-t">Q4 增长趋势与双封面 PPT</span>
+          </div>
+          <div class="dh-row" onclick="toggleDrawer(false);go('l3-ws-files')">
+            <span class="dh-dot"></span>
+            <span class="dh-t">SAF 草稿同步补丁</span>
+          </div>
+          <div class="d-grp">昨天</div>
+          <div class="dh-row" onclick="toggleDrawer(false);openLightbox('./assets/nocturnal-art.jpg', '昨日生成 · 暗夜月光地平线')">
+            <img class="dh-thumb" src="./assets/nocturnal-art.jpg" alt="" />
+            <span class="dh-t">暗夜视觉提案封面</span>
+          </div>
+        </div>
+
+        <div class="d-foot">
+          <div class="d-user" onclick="toggleDrawer(false);go('l2-settings')">
+            <svg width="26" height="26" data-logo-slot><use href="#noema-logo-a"/></svg>
+            <span>Noema · 设置</span>
+          </div>
+          <button class="ico-btn" onclick="toggleDrawer(false);go('l2-settings')">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          </button>
+        </div>
+      </aside>
+
+      <!-- ================= COSMIC NEBULA REASONING EFFORT SLIDER POPOVER ================= -->
+      <div class="effort-mask" id="effortPopover" onclick="closeEffortPop(event)">
+        <div class="effort-pop-wrap" onclick="event.stopPropagation()">
+          <div class="effort-card">
+            <div class="ec-head">
+              <div class="ec-bolt" id="popBolt" title="推理强度">
+                <svg viewBox="0 0 24 24"><path d="M13 2L4.5 13.5h6L9.5 22 19.5 10.5h-6L13 2z"/></svg>
+              </div>
+              <div class="ec-center">
+                <div class="ec-tier" id="popTierName">Ultra</div>
+                <button class="ec-model-btn" id="popModelBtn" onclick="cycleActiveModel()" title="点此切换模型">
+                  <span id="popModelTxt">GPT-6.2 Astra</span>
+                  <span style="opacity:0.75">›</span>
+                </button>
+              </div>
+              <button class="ec-reset" id="popResetBtn" title="重置为默认推理强度" onclick="resetEffortSlider()">
+                <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              </button>
+            </div>
+
+            <!-- Interactive Starry Blue-to-Violet Cosmic Slider Track -->
+            <div class="cosmic-track" id="cosmicTrack">
+              <div class="cosmic-fill" id="cosmicFill" style="width:100%">
+                <canvas id="starCanvas"></canvas>
+              </div>
+              <div class="cosmic-thumb" id="cosmicThumb" style="left:calc(100% - 35px)"></div>
+            </div>
+
+            <div class="ec-ticks" id="ecTicks">
+              <span data-val="12" onclick="animateSliderTo(0.12)">Light</span>
+              <span data-val="42" onclick="animateSliderTo(0.42)">Standard</span>
+              <span data-val="72" onclick="animateSliderTo(0.72)">High</span>
+              <span data-val="100" class="active" onclick="animateSliderTo(1.0)">Ultra</span>
+            </div>
+          </div>
+
+          <div class="effort-hint-pill" id="popHintPill">选择推理强度</div>
+        </div>
+      </div>
+
+      <!-- ================= SPECIAL FLOATING OVERLAY WINDOW (系统悬浮窗模拟) ================= -->
+      <div class="floating-os" id="floatingOS">
+        <div class="screen-edge-aura"></div>
+
+        <!-- Simulated 3rd-party Android App Screen (Mail Compose) -->
+        <div class="third-party-app">
+          <div class="tp-bar">
+            <span>← 第三方邮件 App（外部屏幕）</span>
+            <span style="color:#6366f1">Noema 正在读屏</span>
+          </div>
+          <div class="tp-field">收件人：product-team@company.com</div>
+          <div class="tp-field">主题：Q4 增长复盘与双封面汇报</div>
+          <div class="tp-field highlighted" id="tpAttachBox">
+            <span class="node-tag-float" id="tpNodeBadge">NODE #14 · 目标定位</span>
+            <span id="tpAttachTxt">📎 添加附件：准备选取 <b>Q4增长汇报.pptx</b> (196 KB)</span>
+          </div>
+          <div class="tp-field" style="height:100px;color:#9ca3af">正文：各位好，附件是整理好的 Q4 汇报 PPT，请查收…</div>
+          <div class="tp-field" id="tpSendBox" style="text-align:center;font-weight:600;color:#475569;transition:all 220ms">
+            发送邮件
+          </div>
+        </div>
+
+        <!-- Minimized Floating Prism Orb -->
+        <button class="float-orb-btn" id="floatOrb" title="点击展开读屏悬浮窗" onclick="toggleFloatMin(false)">
+          <span class="prism-orb"></span>
+        </button>
+
+        <!-- Expanded Floating Prism Capsule Window (Draggable anywhere!) -->
+        <div class="float-window" id="floatWindow" style="cursor:grab;touch-action:none">
+          <div class="fw-inner">
+            <div class="fw-top">
+              <span class="fw-live"><span class="prism-orb" style="width:13px;height:13px"></span>Noema 悬浮窗 · 可拖动</span>
+              <div class="fw-ctrl">
+                <button class="fw-mini" onclick="toggleFloatMin(true)">缩成光球</button>
+                <button class="fw-mini" onclick="closeFloatingOverlay()">返回 App</button>
+              </div>
+            </div>
+            <div class="fw-status" id="fwStatus">已定位「添加附件」按钮 (#14)，准备挂载 Q4增长汇报.pptx…</div>
+            <div class="fw-actions">
+              <button class="fw-btn ok" onclick="stepFloatAction()">执行下一步</button>
+              <button class="fw-btn tree" onclick="closeFloatingOverlay();go('l4-nodes')">看节点树</button>
+              <button class="fw-btn stop" onclick="closeFloatingOverlay();showToast('已急停并释放屏幕控制权')">急停</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= ANDROID PULL-DOWN NOTIFICATION SHADE ================= -->
+      <div class="android-shade" id="androidShade">
+        <div class="sh-head">
+          <div>
+            <div class="sh-clock">09:41</div>
+            <div class="sh-date">11月29日 周日 · Android 通知与控制</div>
+          </div>
+          <button class="sh-close" onclick="openAndroidShade(false)">收起 ▴</button>
+        </div>
+        <div class="qs-row">
+          <button class="qs-btn on" onclick="this.classList.toggle('on')"><span>📶</span><span><b>Wi-Fi</b><small>Studio-5G</small></span></button>
+          <button class="qs-btn on" onclick="this.classList.toggle('on')"><span>🔵</span><span><b>蓝牙</b><small>已连接</small></span></button>
+        </div>
+        <div class="notif-card">
+          <div class="nc-top">
+            <svg width="16" height="16" data-logo-slot><use href="#noema-logo-a"/></svg>
+            <span>Noema 后台任务 · 刚刚</span>
+          </div>
+          <div class="nc-title">Q4 增长汇报 PPT 已生成并校验完成</div>
+          <div class="nc-sub">8 页 OOXML（196 KB）SHA-256 核验通过，可直接快捷追问或切回查看。</div>
+          <div class="nc-bar"><i></i></div>
+          <div style="display:flex;gap:12px;font-family:var(--font-micro);font-size:12px">
+            <button style="border:none;background:transparent;color:#a78bfa;font-weight:600;cursor:pointer" onclick="openAndroidShade(false);go('l3-artifact')">查看 PPT 预览</button>
+            <button style="border:none;background:transparent;color:#60a5fa;font-weight:600;cursor:pointer" onclick="openAndroidShade(false);launchFloatingOverlay()">唤起读屏悬浮窗</button>
+          </div>
+          <div class="nc-reply">
+            <input id="notifInput" type="text" placeholder="通知栏快捷下发新任务…" onkeydown="if(event.key==='Enter')sendNotifReply()" />
+            <button onclick="sendNotifReply()">发送</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= L4-4: FULLSCREEN IMAGE LIGHTBOX ================= -->
+      <div class="lightbox" id="lightbox">
+        <div class="lb-top">
+          <span id="lbCap">大图预览</span>
+          <button class="lb-btn" style="padding:5px 12px" onclick="document.getElementById('lightbox').classList.remove('open')">关闭</button>
+        </div>
+        <div class="lb-img-wrap"><img id="lbImg" src="" alt="" /></div>
+        <div class="lb-bar">
+          <button class="lb-btn" onclick="showToast('已保存到手机相册')">存相册</button>
+          <button class="lb-btn" onclick="showToast('已设为 PPT 第 1 页封面')">设为封面</button>
+          <button class="lb-btn" onclick="showToast('已引用到输入框做局部微调')">局部微调</button>
+        </div>
+      </div>
+
+      <div class="nav-gesture-bar" aria-hidden="true"><span></span></div>
+      <div class="toast" id="toast"></div>
+    </div>
+
+    <!-- RIGHT SIDE: LIVE 4-LEVEL INTERACTIVE ARCHITECTURE MAP -->
+    <aside class="map-panel">
+      <div>
+        <h2>完整四级页面导览（可点手机，也可点此直达）</h2>
+        <p class="map-sub">
+          基于你选定的<strong>新版 GPT 纯白极简版 + 霞鹜文楷</strong>，把 <strong>思考等级 GPT 流光动效</strong>、<strong>独立读屏页 + 特殊悬浮窗</strong>，以及完整的 <strong>一 / 二 / 三 / 四级页面</strong> 全部打通。
+        </p>
+      </div>
+
+      <div class="lvl-group">
+        <div class="lg-title">一级页面 (L1) · 核心主入口</div>
+        <div class="node-grid">
+          <button class="map-node current" data-node="l1-chat" onclick="go('l1-chat')"><b>L1-A 主对话与交付流</b><span>双图画廊 · 图表 · 思考流光</span></button>
+          <button class="map-node" data-node="l1-home" onclick="go('l1-home')"><b>L1-C 空白新任务首屏</b><span>极简流光球 · 图形快捷卡</span></button>
+        </div>
+      </div>
+
+      <div class="lvl-group">
+        <div class="lg-title">二级页面 (L2) · 独立功能模块</div>
+        <div class="node-grid">
+          <button class="map-node" data-node="l2-cua" onclick="go('l2-cua')"><b>L2-1 读屏与操控中心</b><span>权限卡 · 一键弹悬浮窗</span></button>
+          <button class="map-node" data-node="l2-gallery" onclick="go('l2-gallery')"><b>L2-2 图像与产物库</b><span>按格式筛选 · 网格缩略图</span></button>
+          <button class="map-node" data-node="l2-workspace" onclick="go('l2-workspace')"><b>L2-3 授权工作区</b><span>SAF 目录 · 草稿待写回数</span></button>
+          <button class="map-node" data-node="l2-settings" onclick="go('l2-settings')"><b>L2-4 模型与 MCP 插件</b><span>直连 API · 远程工具</span></button>
+        </div>
+      </div>
+
+      <div class="lvl-group">
+        <div class="lg-title">三级页面 (L3) · 深度预览与文件树</div>
+        <div class="node-grid">
+          <button class="map-node" data-node="l3-artifact" onclick="go('l3-artifact')"><b>L3-1 PPT 产物详情预览</b><span>滑动幻灯片 · WPS 打开</span></button>
+          <button class="map-node" data-node="l3-ws-files" onclick="go('l3-ws-files')"><b>L3-2 目录文件与草稿队列</b><span>新增/修改标 · 一键写回</span></button>
+          <button class="map-node" data-node="l3-model-detail" onclick="go('l3-model-detail')"><b>L3-3 模型与星尘推理参数</b><span>Ultra 滑块 · Keystore</span></button>
+          <button class="map-node" onclick="launchFloatingOverlay()"><b>L3-★ 特殊读屏悬浮窗</b><span>第三方 App 上方浮光胶囊</span></button>
+        </div>
+      </div>
+
+      <div class="lvl-group">
+        <div class="lg-title">四级页面 (L4) · 原子级 Diff / 审计 / 灯箱</div>
+        <div class="node-grid">
+          <button class="map-node" data-node="l4-diff" onclick="go('l4-diff')"><b>L4-1 逐行代码/文档 Diff</b><span>基线哈希 · 红绿行号对比</span></button>
+          <button class="map-node" data-node="l4-undo" onclick="go('l4-undo')"><b>L4-2 整轮审计与撤销</b><span>防误覆盖冲突保护确认</span></button>
+          <button class="map-node" data-node="l4-nodes" onclick="go('l4-nodes')"><b>L4-3 读屏 UI 节点树审计</b><span>无障碍节点 · 高危拦截</span></button>
+          <button class="map-node" onclick="openLightbox('./assets/slide-cover.jpg', 'L4-4 全屏大图灯箱与局部微调')"><b>L4-4 全屏大图灯箱</b><span>存相册 · 设封面 · 局部微调</span></button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    const names = {
+      'l1-chat': 'L1 · 主对话流', 'l1-home': 'L1 · 空白新任务',
+      'l2-cua': 'L2 · 读屏与操控独立页', 'l2-gallery': 'L2 · 图像与产物库',
+      'l2-workspace': 'L2 · 授权工作区', 'l2-settings': 'L2 · 模型与插件',
+      'l3-artifact': 'L3 · 产物详情预览', 'l3-ws-files': 'L3 · 目录文件与草稿',
+      'l3-model-detail': 'L3 · 模型与思考参数',
+      'l4-diff': 'L4 · 逐行代码 Diff', 'l4-undo': 'L4 · 整轮审计与撤销', 'l4-nodes': 'L4 · 读屏节点树审计'
+    };
+    const historyStack = ['l1-chat'];
+
+    function go(id) {
+      const prev = historyStack[historyStack.length - 1];
+      if (prev === id) return;
+      document.querySelectorAll('.screen').forEach(s => s.classList.remove('active', 'under'));
+      const prevEl = document.getElementById('scr-' + prev);
+      if (prevEl) prevEl.classList.add('under');
+      document.getElementById('scr-' + id).classList.add('active');
+      if (id.startsWith('l1-')) { historyStack.length = 0; }
+      historyStack.push(id);
+      syncMap(id);
+    }
+
+    function goBack() {
+      if (historyStack.length <= 1) { go('l1-chat'); return; }
+      historyStack.pop();
+      const target = historyStack[historyStack.length - 1];
+      document.querySelectorAll('.screen').forEach(s => s.classList.remove('active', 'under'));
+      document.getElementById('scr-' + target).classList.add('active');
+      syncMap(target);
+    }
+
+    function syncMap(id) {
+      document.getElementById('crumbBadge').textContent = '当前：' + (names[id] || id);
+      document.querySelectorAll('.map-node').forEach(n => n.classList.toggle('current', n.dataset.node === id));
+    }
+
+    function toggleDrawer(open) {
+      document.getElementById('drawer').classList.toggle('open', open);
+      document.getElementById('drawerMask').classList.toggle('open', open);
+    }
+
+    function setFont(mode, btn) {
+      document.documentElement.setAttribute('data-font', mode);
+      document.querySelectorAll('.bar-actions .b-btn:not(.glow)').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
+    /* ============================================================
+       COSMIC NEBULA REASONING EFFORT SLIDER + STARFIELD CANVAS
+       ============================================================ */
+    const modelList = ['GPT-6.2 Astra', 'GPT-6.2 Sol', 'DeepSeek-R1'];
+    let activeModelIdx = 0;
+    let effortVal = 1.0; // 0.0 .. 1.0 (default Ultra = 1.0)
+    let starRaf = null;
+    let starParticles = [];
+
+    function getEffortTier(v) {
+      if (v < 0.25) {
+        return {
+          key: 'light', name: 'Light', cn: '轻快直出', color: '#64748b', bg: 'rgba(100,116,139,0.12)',
+          grad: 'linear-gradient(90deg, #94a3b8 0%, #64748b 100%)',
+          think: 'Light 快速直出 · 1.1s', shimmer: false
+        };
+      }
+      if (v < 0.56) {
+        return {
+          key: 'standard', name: 'Standard', cn: '均衡推理', color: '#2563eb', bg: 'rgba(37,99,235,0.12)',
+          grad: 'linear-gradient(90deg, #1d4ed8 0%, #3b82f6 55%, #60a5fa 100%)',
+          think: 'Standard 均衡完成 · 4 步 · 3.2s', shimmer: false
+        };
+      }
+      if (v < 0.84) {
+        return {
+          key: 'high', name: 'High', cn: '深度思考', color: '#4f46e5', bg: 'rgba(79,70,229,0.12)',
+          grad: 'linear-gradient(90deg, #1744c4 0%, #3b55e6 42%, #6d55f3 78%, #8b5cf6 100%)',
+          think: 'High 深度推理已完成 · 8 步 · 6.4s', shimmer: true
+        };
+      }
+      return {
+        key: 'ultra', name: 'Ultra', cn: '极致推理', color: '#8b5cf6', bg: 'rgba(139,92,246,0.13)',
+        grad: 'linear-gradient(90deg, #1346c9 0%, #3b52e6 26%, #735bf5 54%, #9f5ef8 78%, #7d4ef2 100%)',
+        think: 'Ultra 深度推理已完成 · 12 步 · 9.8s', shimmer: true
+      };
+    }
+
+    function openEffortPop(anchor) {
+      const mask = document.getElementById('effortPopover');
+      mask.classList.toggle('anchor-bottom', anchor === 'bottom');
+      mask.classList.add('open');
+      initStars();
+      applyEffortVal(effortVal, false);
+      startStarLoop();
+    }
+
+    function closeEffortPop(e) {
+      if (e && e.target && e.target.id !== 'effortPopover') return;
+      document.getElementById('effortPopover').classList.remove('open');
+      stopStarLoop();
+    }
+
+    function cycleActiveModel() {
+      activeModelIdx = (activeModelIdx + 1) % modelList.length;
+      const name = modelList[activeModelIdx];
+      document.getElementById('popModelTxt').textContent = name;
+      applyEffortVal(effortVal, false);
+      showToast('已切换模型：' + name);
+    }
+
+    function resetEffortSlider() {
+      const btn = document.getElementById('popResetBtn');
+      btn.classList.remove('spin');
+      void btn.offsetWidth;
+      btn.classList.add('spin');
+      animateSliderTo(0.42);
+      showToast('已重置为默认推理强度 · Standard');
+    }
+
+    function applyEffortVal(v, silentToast) {
+      effortVal = Math.max(0, Math.min(1, v));
+      const tier = getEffortTier(effortVal);
+      const pct = Math.round(effortVal * 100);
+      const modelName = modelList[activeModelIdx];
+
+      document.documentElement.setAttribute('data-effort', tier.key);
+
+      // Update slider visual fill & white circular thumb
+      const track = document.getElementById('cosmicTrack');
+      const fill = document.getElementById('cosmicFill');
+      const thumb = document.getElementById('cosmicThumb');
+      if (track && fill && thumb) {
+        const w = track.clientWidth || 306;
+        const thumbW = 36;
+        const fillW = Math.round(thumbW + (w - thumbW) * effortVal);
+        fill.style.width = fillW + 'px';
+        fill.style.backgroundImage = tier.grad;
+        thumb.style.left = Math.max(1, fillW - 35) + 'px';
+      }
+
+      // Popover header visuals
+      const bolt = document.getElementById('popBolt');
+      const tierEl = document.getElementById('popTierName');
+      if (bolt) {
+        bolt.style.color = tier.color;
+        bolt.style.filter = tier.key === 'ultra' ? 'drop-shadow(0 0 6px rgba(139,92,246,0.45))' : 'none';
+      }
+      if (tierEl) {
+        tierEl.textContent = tier.name;
+        tierEl.style.color = tier.color;
+      }
+
+      // Active tick highlight
+      const ticks = document.querySelectorAll('#ecTicks span');
+      const tickOrder = ['light', 'standard', 'high', 'ultra'];
+      ticks.forEach((sp, i) => sp.classList.toggle('active', tickOrder[i] === tier.key));
+
+      // Hint pill
+      const hint = document.getElementById('popHintPill');
+      if (hint) hint.textContent = '选择推理强度 · ' + tier.cn;
+
+      // Sync across L1 bottom dock / L2 / L3 UI (Top bar stays clean, Thinking card stays trace-only!)
+      const chip = document.getElementById('effortChipTxt');
+      if (chip) chip.textContent = tier.name;
+      const sDesc = document.getElementById('settingsEffortDesc');
+      if (sDesc) sDesc.textContent = '当前推理强度 · ' + tier.name + ' (' + pct + '%)';
+      const l3Sub = document.getElementById('l3EffortSub');
+      if (l3Sub) l3Sub.textContent = tier.name + ' · ' + modelName + ' · 点此拖动调节';
+      const l3Bar = document.getElementById('l3EffortBar');
+      if (l3Bar) l3Bar.style.width = Math.max(12, pct) + '%';
+
+      const card = document.getElementById('thinkCard');
+      if (card) card.classList.toggle('is-shimmer', tier.shimmer);
+
+      if (silentToast === true) {
+        showToast('推理强度：' + tier.name + '（' + tier.cn + '）');
+      }
+    }
+
+    function animateSliderTo(target) {
+      const start = effortVal;
+      const t0 = performance.now();
+      const dur = 240;
+      function step(now) {
+        const p = Math.min(1, (now - t0) / dur);
+        const eased = 1 - Math.pow(1 - p, 3);
+        applyEffortVal(start + (target - start) * eased, false);
+        if (p < 1) requestAnimationFrame(step);
+      }
+      requestAnimationFrame(step);
+    }
+
+    function initStars() {
+      if (starParticles.length) return;
+      for (let i = 0; i < 44; i++) {
+        starParticles.push({
+          x: Math.random(),
+          y: 0.12 + Math.random() * 0.76,
+          r: 0.65 + Math.random() * 1.45,
+          phase: Math.random() * Math.PI * 2,
+          speed: 0.018 + Math.random() * 0.038,
+          vx: (Math.random() - 0.35) * 0.00055,
+          glint: Math.random() > 0.80
+        });
+      }
+    }
+
+    function drawStars(ts) {
+      const canvas = document.getElementById('starCanvas');
+      const fill = document.getElementById('cosmicFill');
+      if (!canvas || !fill) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = fill.clientWidth || 306;
+      const h = fill.clientHeight || 36;
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      // Subtle glowing nebula highlight sweep inside the bar
+      const sweepX = ((ts * 0.045) % (w + 140)) - 70;
+      const nebula = ctx.createRadialGradient(sweepX, h * 0.5, 2, sweepX, h * 0.5, 68);
+      nebula.addColorStop(0, 'rgba(255, 255, 255, ' + (0.10 + effortVal * 0.14) + ')');
+      nebula.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = nebula;
+      ctx.fillRect(0, 0, w, h);
+
+      // Visible star count scales with effort intensity
+      const activeCount = Math.max(8, Math.round(starParticles.length * (0.28 + effortVal * 0.72)));
+      for (let i = 0; i < activeCount; i++) {
+        const s = starParticles[i];
+        s.phase += s.speed;
+        s.x += s.vx;
+        if (s.x > 1.02) s.x = -0.02;
+        if (s.x < -0.02) s.x = 1.02;
+        const px = s.x * (w - 30) + 6;
+        const py = s.y * h;
+        const alpha = (0.28 + 0.68 * (0.5 + 0.5 * Math.sin(s.phase))) * (0.45 + effortVal * 0.55);
+
+        ctx.beginPath();
+        ctx.arc(px, py, s.r, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, ' + alpha.toFixed(3) + ')';
+        ctx.fill();
+
+        if (s.glint && alpha > 0.55) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, ' + (alpha * 0.65).toFixed(3) + ')';
+          ctx.lineWidth = 0.7;
+          const arm = s.r * 2.2;
+          ctx.beginPath();
+          ctx.moveTo(px - arm, py); ctx.lineTo(px + arm, py);
+          ctx.moveTo(px, py - arm); ctx.lineTo(px, py + arm);
+          ctx.stroke();
+        }
+      }
+      starRaf = requestAnimationFrame(drawStars);
+    }
+
+    function startStarLoop() {
+      stopStarLoop();
+      starRaf = requestAnimationFrame(drawStars);
+    }
+    function stopStarLoop() {
+      if (starRaf) { cancelAnimationFrame(starRaf); starRaf = null; }
+    }
+
+    // Bind interactive pointer drag on the cosmic track
+    (function bindCosmicSlider() {
+      const track = document.getElementById('cosmicTrack');
+      if (!track) return;
+      let dragging = false;
+
+      function updateFromClientX(clientX) {
+        const rect = track.getBoundingClientRect();
+        const usable = Math.max(1, rect.width - 36);
+        const rel = (clientX - rect.left - 18) / usable;
+        applyEffortVal(rel, false);
+      }
+
+      track.addEventListener('pointerdown', e => {
+        dragging = true;
+        track.classList.add('dragging');
+        track.setPointerCapture(e.pointerId);
+        updateFromClientX(e.clientX);
+      });
+      track.addEventListener('pointermove', e => {
+        if (!dragging) return;
+        updateFromClientX(e.clientX);
+      });
+      function endDrag() {
+        if (!dragging) return;
+        dragging = false;
+        track.classList.remove('dragging');
+        const tier = getEffortTier(effortVal);
+        showToast('推理强度：' + tier.name + '（' + tier.cn + '）');
+      }
+      track.addEventListener('pointerup', endDrag);
+      track.addEventListener('pointercancel', endDrag);
+      window.addEventListener('resize', () => applyEffortVal(effortVal, false));
+    })();
+
+    // Mobile UX Enhancements (PRISM Patterns: CoT Trace, Temp Chat, Attachments, Stop, Notification Shade, Draggable Float)
+    let isTempChat = false;
+    let attachedFiles = [];
+    let isGenerating = false;
+    let shimmerTimer = null;
+
+    function toggleThinkTrace() {
+      const card = document.getElementById('thinkCard');
+      if (card) card.classList.toggle('open');
+    }
+
+    function renderDockChips() {
+      const box = document.getElementById('dockChips');
+      if (!box) return;
+      const parts = [];
+      if (isTempChat) {
+        parts.push('<span class="d-chip temp">◌ 临时对话 · 不入历史 <button onclick="toggleTempChat()">×</button></span>');
+      }
+      attachedFiles.forEach((f, idx) => {
+        parts.push('<span class="d-chip">📎 ' + f + ' <button onclick="removeAttach(' + idx + ')">×</button></span>');
+      });
+      box.innerHTML = parts.join('');
+    }
+
+    function toggleTempChat() {
+      isTempChat = !isTempChat;
+      const b1 = document.getElementById('tempBtnChat');
+      const b2 = document.getElementById('tempBtnHome');
+      if (b1) b1.classList.toggle('temp-on', isTempChat);
+      if (b2) b2.classList.toggle('temp-on', isTempChat);
+      const hw = document.getElementById('homeTempWhisper');
+      if (hw) hw.style.display = isTempChat ? 'inline-block' : 'none';
+      const inp = document.getElementById('mainInput');
+      if (inp) inp.placeholder = isTempChat ? '临时对话模式，不会保存至历史…' : '说一句，剩下的交给我…';
+      renderDockChips();
+      showToast(isTempChat ? '已开启临时对话（不计入历史）' : '已退出临时对话');
+    }
+
+    const sampleFiles = ['Q4_sales.csv', '品牌配色参考.png', '产品复盘提纲.docx'];
+    function attachSampleFile() {
+      const next = sampleFiles[attachedFiles.length % sampleFiles.length];
+      if (!attachedFiles.includes(next)) {
+        attachedFiles.push(next);
+        renderDockChips();
+        showToast('已附加文件：' + next);
+      } else {
+        showToast('示例附件已全部添加');
+      }
+    }
+    function removeAttach(idx) {
+      attachedFiles.splice(idx, 1);
+      renderDockChips();
+    }
+
+    function autoResizeComposer(el) {
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight, 86) + 'px';
+    }
+
+    function setSendButtonState(busy) {
+      isGenerating = busy;
+      const btn = document.getElementById('sendBtn');
+      const ico = document.getElementById('sendBtnIco');
+      if (!btn || !ico) return;
+      btn.classList.toggle('is-stop', busy);
+      ico.innerHTML = busy
+        ? '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>'
+        : '<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>';
+    }
+
+    function triggerShimmerDemo() {
+      if (isGenerating) {
+        clearTimeout(shimmerTimer);
+        setSendButtonState(false);
+        document.getElementById('thinkTxt').textContent = '已手动中止推理（保留已完成步骤）';
+        showToast('已停止当前任务');
+        return;
+      }
+      go('l1-chat');
+      const inp = document.getElementById('mainInput');
+      const custom = inp && inp.value.trim();
+      if (custom) { inp.value = ''; autoResizeComposer(inp); }
+      attachedFiles = [];
+      renderDockChips();
+      const card = document.getElementById('thinkCard');
+      const txt = document.getElementById('thinkTxt');
+      const tier = getEffortTier(effortVal);
+      if (card) { card.classList.add('is-shimmer', 'open'); }
+      txt.textContent = custom ? (tier.name + ' 正在推理「' + custom.slice(0, 12) + '」…') : (tier.name + ' 正在推理并调用本机工具…');
+      setSendButtonState(true);
+      clearTimeout(shimmerTimer);
+      shimmerTimer = setTimeout(() => {
+        setSendButtonState(false);
+        txt.textContent = '已思考 9.8s · 调用 4 项本机工具';
+        showToast(isTempChat ? '临时对话交付完成（未入历史）' : (tier.name + ' 推理完成 · 草稿已更新'));
+      }, 2400);
+    }
+
+    function openAndroidShade(open) {
+      const sh = document.getElementById('androidShade');
+      if (sh) sh.classList.toggle('open', open);
+    }
+    function sendNotifReply() {
+      const el = document.getElementById('notifInput');
+      const v = el ? el.value.trim() : '';
+      if (!v) return;
+      el.value = '';
+      openAndroidShade(false);
+      document.getElementById('mainInput').value = v;
+      triggerShimmerDemo();
+    }
+
+    let compactPhone = false;
+    function togglePhoneSize(btn) {
+      compactPhone = !compactPhone;
+      document.documentElement.style.setProperty('--phone-w', compactPhone ? '360px' : '396px');
+      document.documentElement.style.setProperty('--phone-h', compactPhone ? '760px' : '836px');
+      btn.textContent = compactPhone ? '360×760 紧凑' : '396×836 标准';
+    }
+
+    // Draggable Floating Screen-Reader Window & Orb
+    (function setupFloatDrag() {
+      const host = document.getElementById('floatingOS');
+      const win = document.getElementById('floatWindow');
+      if (!host || !win) return;
+      let dragging = false, sx = 0, sy = 0, ol = 0, ot = 0;
+      win.addEventListener('pointerdown', e => {
+        if (e.target.closest('button')) return;
+        const hr = host.getBoundingClientRect();
+        const wr = win.getBoundingClientRect();
+        dragging = true;
+        sx = e.clientX; sy = e.clientY;
+        ol = wr.left - hr.left; ot = wr.top - hr.top;
+        win.style.left = ol + 'px'; win.style.top = ot + 'px';
+        win.style.right = 'auto'; win.style.bottom = 'auto';
+        win.style.width = wr.width + 'px';
+        win.style.cursor = 'grabbing';
+        win.setPointerCapture(e.pointerId);
+      });
+      win.addEventListener('pointermove', e => {
+        if (!dragging) return;
+        const maxL = host.clientWidth - win.offsetWidth - 8;
+        const maxT = host.clientHeight - win.offsetHeight - 10;
+        win.style.left = Math.max(8, Math.min(maxL, ol + (e.clientX - sx))) + 'px';
+        win.style.top = Math.max(44, Math.min(maxT, ot + (e.clientY - sy))) + 'px';
+      });
+      function endWinDrag() { dragging = false; win.style.cursor = 'grab'; }
+      win.addEventListener('pointerup', endWinDrag);
+      win.addEventListener('pointercancel', endWinDrag);
+    })();
+
+    // Sync chosen Logo variant from logo-showcase.html (a / b / c / d)
+    (function applySavedLogo() {
+      let chosen = 'a';
+      try {
+        const saved = localStorage.getItem('noema_logo');
+        if (saved && ['a', 'b', 'c', 'd'].includes(saved)) chosen = saved;
+      } catch (_) {}
+      document.querySelectorAll('[data-logo-slot] use').forEach(u => {
+        u.setAttribute('href', '#noema-logo-' + chosen);
+      });
+    })();
+
+    // Floating Overlay Window Logic
+    let floatStep = 0;
+    function launchFloatingOverlay() {
+      floatStep = 0;
+      document.getElementById('fwStatus').textContent = '已定位「添加附件」按钮 (#14)，准备挂载 Q4增长汇报.pptx…';
+      document.getElementById('tpAttachBox').classList.add('highlighted');
+      document.getElementById('tpNodeBadge').textContent = 'NODE #14 · 目标定位';
+      document.getElementById('tpAttachTxt').innerHTML = '📎 添加附件：准备选取 <b>Q4增长汇报.pptx</b> (196 KB)';
+      const sendBox = document.getElementById('tpSendBox');
+      sendBox.style.borderColor = '#e2e8f0';
+      sendBox.style.background = '#f8fafc';
+      sendBox.style.color = '#475569';
+      sendBox.textContent = '发送邮件';
+      document.getElementById('floatWindow').classList.remove('minimized');
+      document.getElementById('floatOrb').classList.remove('show');
+      document.getElementById('floatingOS').classList.add('open');
+    }
+    function closeFloatingOverlay() {
+      document.getElementById('floatingOS').classList.remove('open');
+    }
+    function toggleFloatMin(min) {
+      document.getElementById('floatWindow').classList.toggle('minimized', min);
+      document.getElementById('floatOrb').classList.toggle('show', min);
+    }
+    function stepFloatAction() {
+      floatStep++;
+      const el = document.getElementById('fwStatus');
+      const attachBox = document.getElementById('tpAttachBox');
+      const sendBox = document.getElementById('tpSendBox');
+      if (floatStep === 1) {
+        attachBox.classList.remove('highlighted');
+        document.getElementById('tpAttachTxt').innerHTML = '✓ 已挂载附件：<b>Q4增长汇报.pptx</b> (196 KB)';
+        sendBox.style.borderColor = '#ef4444';
+        sendBox.style.background = 'rgba(239, 68, 68, 0.08)';
+        sendBox.style.color = '#dc2626';
+        sendBox.textContent = '⚠ NODE #19 · 发送邮件（已触发高危 Ask 护栏）';
+        el.textContent = '✓ 已挂载 Q4增长汇报.pptx；检测到「发送」按钮 (#19)，触发 Ask 护栏等待你确认。';
+      } else {
+        sendBox.style.borderColor = '#0e9f76';
+        sendBox.style.background = 'rgba(14, 159, 118, 0.08)';
+        sendBox.style.color = '#0e9f76';
+        sendBox.textContent = '✓ 邮件已发送完成';
+        el.textContent = '✓ 用户已放行，邮件发送完成！点击「返回 App」查看任务记录。';
+      }
+    }
+
+    function togglePerm(tile, onText) {
+      tile.classList.toggle('ok');
+      const sm = tile.querySelector('small');
+      if (sm) sm.textContent = tile.classList.contains('ok') ? onText : '未开启';
+    }
+
+    // L3 Slide Switcher
+    const slides = ['./assets/slide-cover.jpg', './assets/nocturnal-art.jpg', './assets/desk-photo.jpg'];
+    function pickSlide(i, dot) {
+      document.getElementById('slideStageImg').src = slides[i];
+      document.querySelectorAll('.s-dot').forEach(d => d.classList.remove('active'));
+      dot.classList.add('active');
+    }
+
+    function filterGal(btn, cat) {
+      document.querySelectorAll('.gt').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.querySelectorAll('#galGrid .gal-card').forEach(card => {
+        card.style.display = (cat === 'all' || card.dataset.cat === cat) ? '' : 'none';
+      });
+    }
+
+    function openLightbox(src, cap) {
+      document.getElementById('lbImg').src = src;
+      document.getElementById('lbCap').textContent = cap;
+      document.getElementById('lightbox').classList.add('open');
+    }
+
+    let tt;
+    function showToast(m) {
+      const el = document.getElementById('toast');
+      el.textContent = m; el.classList.add('show');
+      clearTimeout(tt); tt = setTimeout(() => el.classList.remove('show'), 2200);
+    }
+  </script>
+</body>
+</html>

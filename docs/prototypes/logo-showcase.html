@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Noema 品牌 Logo 与 Android 图标设计方案（4 套原创矢量）</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Serif+SC:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-webfont@1.7.0/style.css" />
+  <style>
+    :root {
+      --bg: #eff1f5;
+      --card: #ffffff;
+      --soft: #f5f6fa;
+      --ink-1: #0e0f14;
+      --ink-2: #525663;
+      --ink-3: #8b90a0;
+      --border: rgba(14, 15, 20, 0.08);
+      --border-hi: rgba(14, 15, 20, 0.16);
+      --brand: #5b4cf5;
+      --font-main: 'LXGW WenKai', 'Noto Serif SC', serif;
+      --font-ui: 'Noto Sans SC', sans-serif;
+      --font-mono: 'JetBrains Mono', Consolas, monospace;
+      --icon-radius: 26%;
+    }
+
+    body[data-shape="squircle"] { --icon-radius: 26%; }
+    body[data-shape="circle"]   { --icon-radius: 50%; }
+    body[data-shape="rounded"]  { --icon-radius: 18%; }
+    body[data-shape="teardrop"] { --icon-radius: 50% 50% 14% 50%; }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 12% 6%, rgba(99, 102, 241, 0.09), transparent 40%),
+        radial-gradient(circle at 88% 85%, rgba(168, 85, 247, 0.08), transparent 42%),
+        var(--bg);
+      color: var(--ink-1);
+      font-family: var(--font-main);
+      padding: 22px 20px 64px;
+    }
+
+    .wrap { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 26px; }
+
+    /* Top Bar */
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 18px; border-radius: 20px;
+      background: rgba(255,255,255,0.92); backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      font-family: var(--font-ui); font-size: 12.5px;
+    }
+    .tb-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .nav-a {
+      text-decoration: none; color: var(--ink-2); padding: 6px 12px; border-radius: 10px;
+      border: 1px solid var(--border); background: #fff; font-weight: 500;
+    }
+    .nav-a:hover { color: var(--ink-1); border-color: var(--border-hi); }
+    .nav-a.hi { background: var(--ink-1); color: #fff; border-color: var(--ink-1); }
+
+    .shape-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .s-btn {
+      font-family: var(--font-ui); font-size: 11.5px; padding: 6px 12px; border-radius: 999px;
+      border: 1px solid var(--border); background: #fff; color: var(--ink-2); cursor: pointer; transition: all 140ms;
+    }
+    .s-btn.active { background: var(--ink-1); color: #fff; border-color: var(--ink-1); }
+
+    .hero { display: flex; flex-direction: column; gap: 8px; }
+    .kicker { font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.14em; color: var(--brand); font-weight: 600; }
+    .hero h1 { font-size: clamp(24px, 3.2vw, 34px); font-weight: 600; letter-spacing: 0.03em; }
+    .hero p { font-size: 14.5px; color: var(--ink-2); max-width: 780px; line-height: 1.75; }
+
+    /* 4 Concept Cards Grid */
+    .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+    .logo-card {
+      background: var(--card); border: 1.5px solid var(--border); border-radius: 28px;
+      padding: 22px 24px; display: flex; flex-direction: column; gap: 18px;
+      transition: transform 180ms, box-shadow 180ms, border-color 180ms;
+      position: relative;
+    }
+    .logo-card:hover { transform: translateY(-2px); box-shadow: 0 22px 54px rgba(15, 23, 42, 0.09); border-color: var(--border-hi); }
+    .logo-card.selected {
+      border-color: #6366f1;
+      box-shadow: 0 22px 58px rgba(99, 102, 241, 0.16), 0 0 0 3px rgba(99, 102, 241, 0.10);
+    }
+
+    .lc-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+    .lc-tag {
+      font-family: var(--font-ui); font-size: 11px; font-weight: 600;
+      padding: 3px 10px; border-radius: 999px; background: var(--soft); color: var(--ink-2);
+    }
+    .lc-tag.rec { background: rgba(99, 102, 241, 0.12); color: #4f46e5; }
+    .lc-title { font-size: 20px; font-weight: 600; margin-top: 6px; }
+    .lc-sub { font-family: var(--font-ui); font-size: 12px; color: var(--ink-3); margin-top: 2px; }
+
+    /* Specimen Stage: Large Adaptive Icon + Dark Variant + Monochrome + Wordmark */
+    .stage-row {
+      display: grid; grid-template-columns: auto 1fr; gap: 18px; align-items: center;
+      padding: 16px; border-radius: 22px; background: var(--soft); border: 1px solid var(--border);
+    }
+    .icon-frame {
+      width: 96px; height: 96px;
+      border-radius: var(--icon-radius); overflow: hidden;
+      box-shadow: 0 14px 32px rgba(14, 15, 20, 0.18), 0 2px 6px rgba(14, 15, 20, 0.08);
+      transition: border-radius 240ms cubic-bezier(.22,1,.36,1);
+      flex-shrink: 0;
+    }
+    .icon-frame svg { width: 100%; height: 100%; display: block; }
+
+    .spec-right { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .lockup-box {
+      display: inline-flex; align-items: center; gap: 10px;
+      padding: 8px 14px; border-radius: 14px; background: #fff; border: 1px solid var(--border);
+      align-self: flex-start;
+    }
+    .lockup-box svg { width: 26px; height: 26px; border-radius: 7px; flex-shrink: 0; }
+    .lockup-word { font-size: 19px; font-weight: 600; letter-spacing: 0.05em; }
+
+    .mini-specs { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-family: var(--font-ui); font-size: 11px; color: var(--ink-3); }
+    .mono-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 10px; background: #fff; border: 1px solid var(--border);
+      color: var(--ink-1);
+    }
+    .mono-chip.dark { background: #12141c; color: #fff; border-color: rgba(255,255,255,0.12); }
+    .mono-chip svg { width: 16px; height: 16px; display: block; }
+
+    .lc-desc { font-size: 13.5px; color: var(--ink-2); line-height: 1.72; }
+
+    .lc-actions { display: flex; gap: 8px; margin-top: auto; font-family: var(--font-ui); }
+    .btn {
+      flex: 1; padding: 10px 12px; border-radius: 13px; border: 1px solid var(--border);
+      background: #fff; color: var(--ink-1); font-size: 12.5px; font-weight: 600; cursor: pointer;
+      transition: all 150ms; text-align: center;
+    }
+    .btn:hover { border-color: var(--border-hi); background: var(--soft); }
+    .btn.primary { background: var(--ink-1); color: #fff; border-color: var(--ink-1); }
+    .btn.primary:hover { opacity: 0.9; }
+    .btn.cosmic {
+      background: linear-gradient(110deg, #1346c9, #6366f1, #8b5cf6); color: #fff; border: none;
+    }
+
+    /* Live Android Home-Screen & Splash Mockup Section */
+    .preview-grid { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 20px; }
+    .mock-panel {
+      background: var(--card); border: 1px solid var(--border); border-radius: 28px;
+      padding: 22px 24px; display: flex; flex-direction: column; gap: 16px;
+    }
+    .mp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .mp-head h2 { font-size: 18px; font-weight: 600; }
+
+    /* Android Launcher Wallpaper Mockup */
+    .launcher {
+      border-radius: 26px; padding: 22px 18px 18px;
+      background:
+        radial-gradient(circle at 20% 15%, rgba(99,102,241,0.34), transparent 45%),
+        radial-gradient(circle at 82% 80%, rgba(168,85,247,0.28), transparent 46%),
+        linear-gradient(160deg, #eef2ff 0%, #f8fafc 52%, #f3e8ff 100%);
+      border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 20px;
+      transition: background 240ms;
+    }
+    .launcher.dark {
+      background:
+        radial-gradient(circle at 22% 18%, rgba(59,130,246,0.30), transparent 46%),
+        radial-gradient(circle at 80% 82%, rgba(139,92,246,0.32), transparent 48%),
+        linear-gradient(160deg, #0d1018 0%, #141824 55%, #161224 100%);
+      color: #fff;
+    }
+    .l-status {
+      display: flex; justify-content: space-between; font-family: var(--font-ui); font-size: 11px; opacity: 0.72; font-weight: 600;
+    }
+    .app-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px 10px; justify-items: center; }
+    .app-cell { display: flex; flex-direction: column; align-items: center; gap: 6px; font-family: var(--font-ui); font-size: 11px; }
+    .app-ic {
+      width: 56px; height: 56px; border-radius: var(--icon-radius); overflow: hidden;
+      display: grid; place-items: center;
+      box-shadow: 0 8px 20px rgba(14,15,20,0.14);
+      transition: border-radius 240ms;
+    }
+    .app-ic svg { width: 100%; height: 100%; display: block; }
+    .app-ic.sys { background: rgba(255,255,255,0.88); color: #334155; }
+    .launcher.dark .app-ic.sys { background: rgba(255,255,255,0.12); color: #e2e8f0; }
+    .app-ic.sys svg { width: 24px; height: 24px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+
+    /* Splash Screen Mockup */
+    .splash-box {
+      flex: 1; min-height: 240px; border-radius: 26px;
+      background: #ffffff; border: 1px solid var(--border);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+      padding: 24px; text-align: center;
+    }
+    .splash-icon {
+      width: 78px; height: 78px; border-radius: var(--icon-radius); overflow: hidden;
+      box-shadow: 0 16px 38px rgba(99, 102, 241, 0.22);
+      transition: border-radius 240ms;
+    }
+    .splash-icon svg { width: 100%; height: 100%; display: block; }
+    .splash-name { font-size: 24px; font-weight: 600; letter-spacing: 0.08em; }
+    .splash-tag { font-size: 13px; color: var(--ink-3); letter-spacing: 0.05em; }
+
+    .toast {
+      position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(12px);
+      background: var(--ink-1); color: #fff; padding: 9px 18px; border-radius: 999px;
+      font-family: var(--font-ui); font-size: 12.5px; opacity: 0; pointer-events: none; transition: all 180ms; z-index: 50;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    @media (max-width: 900px) {
+      .grid, .preview-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body data-shape="squircle">
+  <!-- Shared Vector Definitions for all 4 Noema Logo Concepts -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <linearGradient id="g-cosmic" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#1346c9"/>
+        <stop offset="48%" stop-color="#6366f1"/>
+        <stop offset="100%" stop-color="#9f5ef8"/>
+      </linearGradient>
+      <linearGradient id="g-cosmic-h" x1="0%" y1="50%" x2="100%" y2="50%">
+        <stop offset="0%" stop-color="#1346c9"/>
+        <stop offset="52%" stop-color="#735bf5"/>
+        <stop offset="100%" stop-color="#a855f7"/>
+      </linearGradient>
+      <linearGradient id="g-dark-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#151822"/>
+        <stop offset="100%" stop-color="#0b0d14"/>
+      </linearGradient>
+
+      <!-- Scheme A: 星穹折页 · Noema Fold -->
+      <symbol id="logo-a" viewBox="0 0 120 120">
+        <rect width="120" height="120" fill="#0e0f14"/>
+        <radialGradient id="a-glow" cx="76%" cy="22%" r="55%">
+          <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.28"/>
+          <stop offset="100%" stop-color="#0e0f14" stop-opacity="0"/>
+        </radialGradient>
+        <rect width="120" height="120" fill="url(#a-glow)"/>
+        <rect x="28" y="28" width="16" height="64" rx="8" fill="#ffffff"/>
+        <rect x="76" y="28" width="16" height="64" rx="8" fill="#ffffff" fill-opacity="0.92"/>
+        <path d="M36 33 L84 87" stroke="url(#g-cosmic)" stroke-width="16" stroke-linecap="round"/>
+        <path d="M90 22 L92.6 28.4 L99 31 L92.6 33.6 L90 40 L87.4 33.6 L81 31 L87.4 28.4 Z" fill="#c4b5fd"/>
+        <circle cx="24" cy="92" r="2.2" fill="#93c5fd" opacity="0.75"/>
+      </symbol>
+      <symbol id="mono-a" viewBox="0 0 24 24">
+        <rect x="4" y="4" width="3.8" height="16" rx="1.9" fill="currentColor"/>
+        <rect x="16.2" y="4" width="3.8" height="16" rx="1.9" fill="currentColor"/>
+        <path d="M5.9 5.8 L18.1 18.2" stroke="currentColor" stroke-width="3.6" stroke-linecap="round"/>
+      </symbol>
+
+      <!-- Scheme B: 引力奇点 · Cosmic Orbit -->
+      <symbol id="logo-b" viewBox="0 0 120 120">
+        <rect width="120" height="120" fill="url(#g-dark-bg)"/>
+        <circle cx="60" cy="60" r="34" fill="none" stroke="url(#g-cosmic-h)" stroke-width="13"/>
+        <path d="M31 89 L89 31" stroke="#0c0e16" stroke-width="15" stroke-linecap="round"/>
+        <path d="M35 85 L85 35" stroke="#ffffff" stroke-width="7" stroke-linecap="round"/>
+        <circle cx="87" cy="33" r="5.5" fill="#c4b5fd"/>
+        <circle cx="38" cy="39" r="3" fill="#93c5fd"/>
+        <circle cx="81" cy="83" r="2.2" fill="#e9d5ff" opacity="0.8"/>
+      </symbol>
+      <symbol id="mono-b" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2.8"/>
+        <path d="M6.5 17.5 L17.5 6.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+      </symbol>
+
+      <!-- Scheme C: 文楷印篆 · Ink Monogram -->
+      <symbol id="logo-c" viewBox="0 0 120 120">
+        <rect width="120" height="120" fill="#ffffff"/>
+        <rect x="1.5" y="1.5" width="117" height="117" rx="28" fill="none" stroke="#e4e6ee" stroke-width="2"/>
+        <path d="M35 88 V34 C35 31 38.2 30 40 32.4 L80 86.4 C81.8 88.8 85 87.8 85 84.8 V32" fill="none" stroke="#0e0f14" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="92" cy="27" r="8.5" fill="url(#g-cosmic)"/>
+      </symbol>
+      <symbol id="mono-c" viewBox="0 0 24 24">
+        <path d="M6 19 V6 L17.5 18.5 V5.5" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="19.5" cy="4.5" r="1.8" fill="currentColor"/>
+      </symbol>
+
+      <!-- Scheme D: 双生视窗 · Agent Lens -->
+      <symbol id="logo-d" viewBox="0 0 120 120">
+        <rect width="120" height="120" fill="#0e0f14"/>
+        <rect x="22" y="24" width="49" height="49" rx="15" fill="#ffffff" fill-opacity="0.93"/>
+        <rect x="49" y="47" width="49" height="49" rx="15" fill="url(#g-cosmic)" fill-opacity="0.94"/>
+        <rect x="49" y="47" width="22" height="26" rx="7" fill="#ffffff"/>
+        <circle cx="88" cy="30" r="3" fill="#a78bfa"/>
+      </symbol>
+      <symbol id="mono-d" viewBox="0 0 24 24">
+        <rect x="3.5" y="4" width="10.5" height="10.5" rx="3" fill="currentColor" fill-opacity="0.45"/>
+        <rect x="10" y="9.5" width="10.5" height="10.5" rx="3" fill="currentColor"/>
+      </symbol>
+    </defs>
+  </svg>
+
+  <div class="wrap">
+    <div class="topbar">
+      <div class="tb-left">
+        <a class="nav-a" href="./index.html">← 返回总览</a>
+        <a class="nav-a hi" href="./noema-app-v2.html">打开四级手机原型 →</a>
+      </div>
+      <div class="shape-bar">
+        <span style="color:var(--ink-3);margin-right:4px">Android 图标裁切：</span>
+        <button class="s-btn active" onclick="setShape('squircle', this)">圆角矩形</button>
+        <button class="s-btn" onclick="setShape('circle', this)">Pixel 圆形</button>
+        <button class="s-btn" onclick="setShape('rounded', this)">微圆方</button>
+        <button class="s-btn" onclick="setShape('teardrop', this)">水滴形</button>
+      </div>
+    </div>
+
+    <header class="hero">
+      <div class="kicker">NOEMA BRAND IDENTITY · 4 ORIGINAL VECTOR CONCEPTS</div>
+      <h1>Noema 品牌 Logo 与 Android 应用图标方案</h1>
+      <p>
+        围绕你的最终视觉方向（<strong>纯白画布 × 霞鹜文楷 × 蓝紫星尘推理</strong>），设计了 4 套完全不同气质的纯矢量方案，均已同时验证 <strong>Android 自适应图标裁切</strong> 与 <strong>24dp 状态栏单色通知图标</strong>。点任意方案的「应用到原型预览」即可直接换进手机原型里实看效果。
+      </p>
+    </header>
+
+    <!-- 4 LOGO CARDS -->
+    <section class="grid">
+      <!-- Scheme A -->
+      <article class="logo-card selected" data-card="a">
+        <div class="lc-head">
+          <div>
+            <span class="lc-tag rec">方案 A · 主推首选</span>
+            <h2 class="lc-title">星穹折页 · Noema Fold</h2>
+            <div class="lc-sub">建筑几何 N × 蓝紫星尘斜桥 × 四芒微星</div>
+          </div>
+        </div>
+        <div class="stage-row">
+          <div class="icon-frame"><svg><use href="#logo-a"/></svg></div>
+          <div class="spec-right">
+            <div class="lockup-box">
+              <svg><use href="#logo-a"/></svg>
+              <span class="lockup-word">Noema</span>
+            </div>
+            <div class="mini-specs">
+              <span class="mono-chip"><svg><use href="#mono-a"/></svg>24dp 浅底单色</span>
+              <span class="mono-chip dark"><svg><use href="#mono-a"/></svg>通知栏纯白</span>
+            </div>
+          </div>
+        </div>
+        <p class="lc-desc">
+          两道纯白立柱象征稳固的本机文件结构，中间由一束<strong>蓝紫星尘光桥</strong>连通成字母 <code>N</code>，右上角点缀四芒星。无论在手机桌面、极小通知栏还是启动页，都一眼立住，且和你的 Ultra 星尘滑块语言严丝合缝。
+        </p>
+        <div class="lc-actions">
+          <button class="btn" onclick="selectPreview('a')">桌面实景试看</button>
+          <button class="btn" onclick="downloadSvg('a')">下载 SVG</button>
+          <button class="btn cosmic" onclick="applyToPrototype('a')">应用到原型预览 →</button>
+        </div>
+      </article>
+
+      <!-- Scheme B -->
+      <article class="logo-card" data-card="b">
+        <div class="lc-head">
+          <div>
+            <span class="lc-tag">方案 B · 极简科技范</span>
+            <h2 class="lc-title">引力奇点 · Cosmic Orbit</h2>
+            <div class="lc-sub">星尘轨道环 × 纯白斜切光刃 × 负空间</div>
+          </div>
+        </div>
+        <div class="stage-row">
+          <div class="icon-frame"><svg><use href="#logo-b"/></svg></div>
+          <div class="spec-right">
+            <div class="lockup-box">
+              <svg><use href="#logo-b"/></svg>
+              <span class="lockup-word">Noema</span>
+            </div>
+            <div class="mini-specs">
+              <span class="mono-chip"><svg><use href="#mono-b"/></svg>24dp 浅底单色</span>
+              <span class="mono-chip dark"><svg><use href="#mono-b"/></svg>通知栏纯白</span>
+            </div>
+          </div>
+        </div>
+        <p class="lc-desc">
+          不直接写字母，而是用一圈蓝紫渐变轨道配合斜向切割光刃，致敬 Grok / OpenAI 一线旗舰的抽象符号感。放在手机桌面第一屏极有辨识度，视觉重心非常稳。
+        </p>
+        <div class="lc-actions">
+          <button class="btn" onclick="selectPreview('b')">桌面实景试看</button>
+          <button class="btn" onclick="downloadSvg('b')">下载 SVG</button>
+          <button class="btn primary" onclick="applyToPrototype('b')">应用到原型预览 →</button>
+        </div>
+      </article>
+
+      <!-- Scheme C -->
+      <article class="logo-card" data-card="c">
+        <div class="lc-head">
+          <div>
+            <span class="lc-tag">方案 C · 纯白书卷气</span>
+            <h2 class="lc-title">文楷印篆 · Ink Monogram</h2>
+            <div class="lc-sub">纯白瓷面 × 一笔墨韵 N × 右上星点</div>
+          </div>
+        </div>
+        <div class="stage-row">
+          <div class="icon-frame"><svg><use href="#logo-c"/></svg></div>
+          <div class="spec-right">
+            <div class="lockup-box">
+              <svg><use href="#logo-c"/></svg>
+              <span class="lockup-word">Noema</span>
+            </div>
+            <div class="mini-specs">
+              <span class="mono-chip"><svg><use href="#mono-c"/></svg>24dp 浅底单色</span>
+              <span class="mono-chip dark"><svg><use href="#mono-c"/></svg>通知栏纯白</span>
+            </div>
+          </div>
+        </div>
+        <p class="lc-desc">
+          反其道采用<strong>纯白极简底色</strong>，一笔圆润墨色 <code>N</code> 呼应你喜欢的霞鹜文楷温润气质，右上角仅点一颗蓝紫星尘印点。在一堆黑底发光的 AI 图标中反而最出挑、最耐看。
+        </p>
+        <div class="lc-actions">
+          <button class="btn" onclick="selectPreview('c')">桌面实景试看</button>
+          <button class="btn" onclick="downloadSvg('c')">下载 SVG</button>
+          <button class="btn primary" onclick="applyToPrototype('c')">应用到原型预览 →</button>
+        </div>
+      </article>
+
+      <!-- Scheme D -->
+      <article class="logo-card" data-card="d">
+        <div class="lc-head">
+          <div>
+            <span class="lc-tag">方案 D · Agent 结构意象</span>
+            <h2 class="lc-title">双生视窗 · Agent Lens</h2>
+            <div class="lc-sub">对话层 × 悬浮读屏层 × 交叠高光</div>
+          </div>
+        </div>
+        <div class="stage-row">
+          <div class="icon-frame"><svg><use href="#logo-d"/></svg></div>
+          <div class="spec-right">
+            <div class="lockup-box">
+              <svg><use href="#logo-d"/></svg>
+              <span class="lockup-word">Noema</span>
+            </div>
+            <div class="mini-specs">
+              <span class="mono-chip"><svg><use href="#mono-d"/></svg>24dp 浅底单色</span>
+              <span class="mono-chip dark"><svg><use href="#mono-d"/></svg>通知栏纯白</span>
+            </div>
+          </div>
+        </div>
+        <p class="lc-desc">
+          纯白视窗代表「极简对话与想法」，蓝紫视窗代表「独立读屏悬浮窗与本机文件操控」，两者叠合中心折射出纯白焦点——直接把产品定位画进了图标里。
+        </p>
+        <div class="lc-actions">
+          <button class="btn" onclick="selectPreview('d')">桌面实景试看</button>
+          <button class="btn" onclick="downloadSvg('d')">下载 SVG</button>
+          <button class="btn primary" onclick="applyToPrototype('d')">应用到原型预览 →</button>
+        </div>
+      </article>
+    </section>
+
+    <!-- REAL ANDROID HOME SCREEN & SPLASH LIVE MOCKUP -->
+    <section class="preview-grid">
+      <div class="mock-panel">
+        <div class="mp-head">
+          <h2>Android 桌面实景对比（当前：<span id="curName">方案 A · 星穹折页</span>）</h2>
+          <button class="s-btn" id="wallBtn" onclick="toggleWallpaper(this)">切深色壁纸</button>
+        </div>
+        <div class="launcher" id="launcher">
+          <div class="l-status"><span>09:41</span><span>5G · 94%</span></div>
+          <div class="app-grid">
+            <div class="app-cell">
+              <div class="app-ic"><svg id="launcherNoema"><use href="#logo-a"/></svg></div>
+              <span style="font-weight:600">Noema</span>
+            </div>
+            <div class="app-cell">
+              <div class="app-ic sys"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m22 7-10 6L2 7"/></svg></div>
+              <span>邮件</span>
+            </div>
+            <div class="app-cell">
+              <div class="app-ic sys"><svg viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2Z"/></svg></div>
+              <span>文件管理</span>
+            </div>
+            <div class="app-cell">
+              <div class="app-ic sys"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg></div>
+              <span>日历</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="mock-panel">
+        <div class="mp-head">
+          <h2>Android 冷启动屏（Splash Screen）</h2>
+        </div>
+        <div class="splash-box">
+          <div class="splash-icon"><svg id="splashNoema"><use href="#logo-a"/></svg></div>
+          <div class="splash-name">Noema</div>
+          <div class="splash-tag">想法所至，落为实境</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const names = {
+      a: '方案 A · 星穹折页',
+      b: '方案 B · 引力奇点',
+      c: '方案 C · 文楷印篆',
+      d: '方案 D · 双生视窗'
+    };
+
+    function setShape(shape, btn) {
+      document.body.setAttribute('data-shape', shape);
+      document.querySelectorAll('.shape-bar .s-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
+    function selectPreview(key) {
+      document.querySelectorAll('.logo-card').forEach(c => c.classList.toggle('selected', c.dataset.card === key));
+      document.querySelector('#launcherNoema use').setAttribute('href', '#logo-' + key);
+      document.querySelector('#splashNoema use').setAttribute('href', '#logo-' + key);
+      document.getElementById('curName').textContent = names[key];
+      try { localStorage.setItem('noema_logo', key); } catch (_) {}
+      showToast('已切换预览：' + names[key]);
+    }
+
+    function applyToPrototype(key) {
+      selectPreview(key);
+      window.location.href = './noema-app-v2.html';
+    }
+
+    function toggleWallpaper(btn) {
+      const l = document.getElementById('launcher');
+      const isDark = l.classList.toggle('dark');
+      btn.textContent = isDark ? '切浅色壁纸' : '切深色壁纸';
+    }
+
+    function downloadSvg(key) {
+      const sym = document.getElementById('logo-' + key);
+      if (!sym) return;
+      const defs = document.querySelector('svg defs').innerHTML;
+      const standalone = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="512" height="512">\n  <defs>${defs}</defs>\n  ${sym.innerHTML}\n</svg>`;
+      const blob = new Blob([standalone], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'noema-logo-' + key + '.svg';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast('已下载矢量文件：noema-logo-' + key + '.svg');
+    }
+
+    let tt;
+    function showToast(m) {
+      const el = document.getElementById('toast');
+      el.textContent = m; el.classList.add('show');
+      clearTimeout(tt); tt = setTimeout(() => el.classList.remove('show'), 2200);
+    }
+
+    // Restore saved logo selection if any
+    (function initSaved() {
+      try {
+        const saved = localStorage.getItem('noema_logo');
+        if (saved && names[saved]) selectPreview(saved);
+      } catch (_) {}
+    })();
+  </script>
+</body>
+</html>
