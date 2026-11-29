@@ -1,12 +1,17 @@
 package dev.noema.app
 
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import dev.noema.agent.ReasoningEffort
 import dev.noema.design.NoemaTheme
+import dev.noema.skills.DeepLinkTarget
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -50,5 +55,37 @@ class ConversationEmptyStateTest {
         }
         welcome.assertDoesNotExist()
         compose.onNodeWithText("已有任务").assertIsDisplayed()
+    }
+
+    @Test fun quickIntentsPrefillForReviewAndModelSettingsStayInRegularChat() {
+        val state = mutableStateOf(ConversationSessionState(temporary = false))
+        val opened = mutableListOf<DeepLinkTarget>()
+        val sent = mutableListOf<String>()
+        compose.setContent {
+            NoemaTheme {
+                ConversationScreen(
+                    state = state.value, conversationId = null,
+                    onToggleTemporary = { state.value = ConversationSessionState(temporary = true) },
+                    onNewConversation = {}, onOpen = { opened += it }, onEffortChange = {},
+                    onSubmit = { sent += it }, onStop = {},
+                )
+            }
+        }
+
+        compose.onNodeWithContentDescription("模型设置").performClick()
+        compose.onNodeWithText("生成 Word / PPT").performClick()
+        compose.onNodeWithContentDescription("输入任务").assertTextContains("帮我生成一份可编辑的 Word 文档或 PPT。")
+        compose.runOnIdle {
+            assertEquals(listOf(DeepLinkTarget.Connections), opened)
+            assertEquals(emptyList<String>(), sent)
+        }
+
+        compose.onNodeWithContentDescription("新对话").performClick()
+        val resetDraft = compose.onNodeWithContentDescription("输入任务").fetchSemanticsNode().config[SemanticsProperties.EditableText]
+        assertEquals("", resetDraft.text)
+        compose.onNodeWithText("开启无痕临时对话").performClick()
+        compose.onNodeWithContentDescription("模型设置").assertDoesNotExist()
+        compose.onNodeWithText("生成 Word / PPT").assertDoesNotExist()
+        compose.onNodeWithText("临时对话 · 不写入历史").assertIsDisplayed()
     }
 }

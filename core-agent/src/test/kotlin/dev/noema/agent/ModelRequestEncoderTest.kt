@@ -80,6 +80,38 @@ class ModelRequestEncoderTest {
         assertThrows(IllegalArgumentException::class.java) { wire(resumed) }
     }
 
+    @Test fun deepSeekDoesNotRequireOrEncodeReasoningForCompletedAssistantText() {
+        val finished = ModelMessage.Assistant("Public answer", emptyList(), setOf("assistant"))
+        val messages = listOf(input, finished, input.copy(text = "Follow up"))
+        val draft = draft(LlmProtocol.DeepSeekChat, EffectiveReasoning.DeepSeekThinking(true, "high"), messages)
+
+        val reply = wire(draft).getValue("messages").jsonArray[1].jsonObject
+
+        assertEquals(JsonPrimitive("assistant"), reply["role"])
+        assertEquals(JsonPrimitive(finished.text), reply["content"])
+        assertFalse("reasoning_content" in reply)
+    }
+
+    @Test fun deepSeekSerializesOnlyTheActiveToolTurnReasoningFromItsBoundReference() {
+        val reasoning = EffectiveReasoning.DeepSeekThinking(true, "high")
+        val completed = ModelMessage.Assistant("Public answer", emptyList(), setOf("assistant"))
+        val firstRequest = listOf(input, completed, input.copy(text = "Use tool"))
+        val initial = draft(LlmProtocol.DeepSeekChat, reasoning, firstRequest)
+        val privateBlocks = JsonArray(listOf(JsonPrimitive("private continuation")))
+        val ref = requireNotNull(encoder.retainContinuation(initial.granted(), privateBlocks, listOf(call)))
+        val activeToolCall = ModelMessage.Assistant(null, listOf(call), setOf("assistant"))
+        val result = ModelMessage.ToolReply(call.callId, "result", setOf("tool-result"))
+
+        val continued = draft(LlmProtocol.DeepSeekChat, reasoning, firstRequest + activeToolCall + result, ref)
+        val messages = wire(continued).getValue("messages").jsonArray
+
+        assertFalse("reasoning_content" in messages[1].jsonObject)
+        assertEquals(JsonPrimitive("private continuation"), messages[3].jsonObject["reasoning_content"])
+        assertEquals(JsonPrimitive(call.callId), messages[4].jsonObject["tool_call_id"])
+        encoder.discardContinuations(scope, initial.protocolSessionId)
+        assertThrows(IllegalArgumentException::class.java) { wire(continued) }
+    }
+
     @Test fun draftSnapshotsNestedArgumentsAndSourceReferencesBeforeApproval() {
         val values = mutableMapOf("name" to JsonPrimitive("first"))
         val refs = mutableSetOf("original")

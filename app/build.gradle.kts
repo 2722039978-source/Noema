@@ -1,4 +1,5 @@
 import com.android.build.api.artifact.SingleArtifact
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
@@ -42,8 +43,8 @@ android {
         applicationId = "dev.noema.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "distribution"
@@ -102,6 +103,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     //noinspection GradleDependency
     implementation("androidx.navigation:navigation-compose:2.9.5")
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+    implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation(project(":core-skills"))
     implementation(project(":core-agent"))
     implementation(project(":core-storage"))
@@ -170,10 +173,13 @@ androidComponents.onVariants { variant ->
         if (mapping != null) inputs.file(mapping)
         doLast {
             for (classpath in classpaths) {
-                val includesCua = classpath.get().incoming.resolutionResult.allComponents.any {
-                    (it.id as? ProjectComponentIdentifier)?.projectPath == ":toolpack-cua"
-                }
-                check(includesCua == full) { "Unexpected CUA dependency in " + classpath.name }
+                val components = classpath.get().incoming.resolutionResult.allComponents.map { it.id }
+                val projects = components.filterIsInstance<ProjectComponentIdentifier>().map { it.projectPath }
+                check((":toolpack-cua" in projects) == full) { "Unexpected CUA dependency in " + classpath.name }
+                check((":toolpack-office" in projects) == officeEnabled) { "Unexpected Office dependency in " + classpath.name }
+                check(components.filterIsInstance<ModuleComponentIdentifier>().none {
+                    it.group == "androidx.compose.material" && it.module.startsWith("material-icons-extended")
+                }) { "Extended icon library in " + classpath.name }
             }
             val androidNs = "http://schemas.android.com/apk/res/android"
             val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
@@ -188,6 +194,9 @@ androidComponents.onVariants { variant ->
             }
             val permissions = manifestElements.filter { it.tagName.startsWith("uses-permission") }
                 .mapTo(mutableSetOf()) { it.getAttributeNS(androidNs, "name") }
+            check(permissions.none { it in setOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_EXTERNAL_STORAGE") }) {
+                "$name: media picker must use per-item URI grants"
+            }
             for (permission in cuaManifestPermissions) {
                 check((permission in permissions) == full) { "$name: unexpected $permission" }
             }
@@ -240,7 +249,8 @@ androidComponents.onVariants { variant ->
                     "$name: Play contains CUA classes in DEX or the R8 input mapping"
                 }
             }
-            logger.lifecycle("{} verified (SDK 26/36, allowBackup=false, CUA={})", apk.name, full)
+            logger.lifecycle("{} verified (SDK 26/36, allowBackup=false, CUA={}, Office={}, picker uses URI grants)",
+                apk.name, full, officeEnabled)
         }
     }
     (if (release) verifyReleaseFlavorIsolation else verifyFlavorIsolation).configure { dependsOn(checkVariant) }

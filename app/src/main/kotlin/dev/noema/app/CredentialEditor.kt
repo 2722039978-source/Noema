@@ -29,6 +29,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.noema.design.NoemaColors
 import dev.noema.design.NoemaSpacing
 import dev.noema.design.NoemaTypography
+import dev.noema.design.StatusPill
+import dev.noema.design.StatusTone
 import dev.noema.storage.AndroidCredentialStore
 import dev.noema.storage.CredentialBinding
 import dev.noema.storage.CredentialDebugConfirmation
@@ -50,13 +52,12 @@ internal fun CredentialEditor(
     CredentialEditorContent(binding, store, onCredentialChanged, modifier)
 }
 
-private sealed interface CredentialDialog {
+internal sealed interface CredentialDialog {
     data object Entry : CredentialDialog
     data class Choose(val offer: CredentialFallbackOffer) : CredentialDialog
     data class Debug(val approval: CredentialDebugConfirmation) : CredentialDialog
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CredentialEditorContent(
     binding: CredentialBinding,
@@ -77,11 +78,7 @@ private fun CredentialEditorContent(
     LaunchedEffect(Unit) { status = store.status(binding) }
 
     fun clearDialog() {
-        when (val current = dialog) {
-            is CredentialDialog.Choose -> store.cancel(current.offer)
-            is CredentialDialog.Debug -> store.cancel(current.approval)
-            else -> Unit
-        }
+        dialog.cancel(store)
         field.edit { replace(0, length, "") }
         field = TextFieldState()
         pendingSecret?.fill(0)
@@ -151,9 +148,8 @@ private fun CredentialEditorContent(
         storeSecret(write)
     }
 
-    when (val current = dialog) {
-        null -> Unit
-        CredentialDialog.Entry -> TrustedAlertDialog(
+    if (dialog == CredentialDialog.Entry) {
+        TrustedAlertDialog(
             challenge = CredentialDialog.Entry,
             onInvalidated = ::clearDialog,
             dismissEnabled = !saving,
@@ -161,14 +157,7 @@ private fun CredentialEditorContent(
             text = { confirmation ->
                 Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                     Text(binding.origin, style = NoemaTypography.Hash)
-                    OutlinedSecureTextField(
-                        state = field,
-                        enabled = !saving,
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("API Key") },
-                        textObfuscationMode = TextObfuscationMode.Hidden,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                    )
+                    SecureCredentialField(field, enabled = !saving)
                     val previous = (status as? CredentialStatus.Available)?.choice
                     if (previous is KeyStorageChoice.HardwareProtected || previous is KeyStorageChoice.DebugDegraded) {
                         Text("仅在内存使用会停用已保存的密钥，退出进程后需重新录入。", style = NoemaTypography.BodySmall)
@@ -191,32 +180,56 @@ private fun CredentialEditorContent(
                 TextButton(onClick = confirmation::invalidate, enabled = !saving) { Text("取消") }
             },
         )
+    }
+    CredentialFallbackDialogs(dialog, store, saving, onCancel = ::clearDialog, onChooseDebug = { approval ->
+        if (approval == null) {
+            error = CredentialWriteFailure.ApprovalExpired.label()
+            clearDialog()
+        } else {
+            dialog = CredentialDialog.Debug(approval)
+        }
+    }, onWrite = ::storeSecret)
+}
+
+internal fun CredentialDialog?.cancel(store: AndroidCredentialStore) {
+    when (this) {
+        is CredentialDialog.Choose -> store.cancel(offer)
+        is CredentialDialog.Debug -> store.cancel(approval)
+        else -> Unit
+    }
+}
+
+@Composable
+internal fun CredentialFallbackDialogs(
+    dialog: CredentialDialog?,
+    store: AndroidCredentialStore,
+    saving: Boolean,
+    onCancel: () -> Unit,
+    onChooseDebug: (CredentialDebugConfirmation?) -> Unit,
+    onWrite: (suspend (ByteArray) -> CredentialWrite) -> Unit,
+) {
+    when (dialog) {
+        null, CredentialDialog.Entry -> Unit
         is CredentialDialog.Choose -> TrustedAlertDialog(
-            challenge = current.offer,
-            onInvalidated = ::clearDialog,
+            challenge = dialog.offer,
+            onInvalidated = onCancel,
             dismissEnabled = !saving,
             title = { Text("无法证实硬件密钥保护") },
             text = { confirmation ->
                 Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                     Text(
-                        if (current.offer.debugAvailable) {
+                        if (dialog.offer.debugAvailable) {
                             "本次可仅在内存使用密钥。也可另行确认 Debug 降级，允许 Android Keystore 使用软件级保护。"
                         } else {
                             "Android Keystore 无法建立可用的降级密钥。本次可在内存中使用密钥。"
                         },
                     )
-                    if (current.offer.debugAvailable) {
+                    if (dialog.offer.debugAvailable) {
                         TextButton(
                             enabled = !saving,
                             onClick = {
                                 confirmation.approve {
-                                    val approval = store.requestDebugConfirmation(current.offer)
-                                    if (approval == null) {
-                                        error = CredentialWriteFailure.ApprovalExpired.label()
-                                        clearDialog()
-                                    } else {
-                                        dialog = CredentialDialog.Debug(approval)
-                                    }
+                                    onChooseDebug(store.requestDebugConfirmation(dialog.offer))
                                 }
                             },
                         ) { Text("选择 Debug 降级") }
@@ -225,7 +238,7 @@ private fun CredentialEditorContent(
             },
             confirmButton = { confirmation ->
                 TextButton(
-                    onClick = { confirmation.approve { storeSecret { store.chooseMemoryOnly(current.offer, it) } } },
+                    onClick = { confirmation.approve { onWrite { store.chooseMemoryOnly(dialog.offer, it) } } },
                     enabled = !saving,
                 ) { Text("仅本次内存") }
             },
@@ -234,14 +247,14 @@ private fun CredentialEditorContent(
             },
         )
         is CredentialDialog.Debug -> TrustedAlertDialog(
-            challenge = current.approval,
-            onInvalidated = ::clearDialog,
+            challenge = dialog.approval,
+            onInvalidated = onCancel,
             dismissEnabled = !saving,
             title = { Text("确认 Debug 降级存储") },
             text = { Text("软件级密钥保护弱于 TEE 或 StrongBox。确认后，Noema 会将加密后的 API Key 保存在本机，并显示降级状态。") },
             confirmButton = { confirmation ->
                 TextButton(
-                    onClick = { confirmation.approve { storeSecret { store.confirmDebug(current.approval, it) } } },
+                    onClick = { confirmation.approve { onWrite { store.confirmDebug(dialog.approval, it) } } },
                     enabled = !saving,
                 ) { Text("接受风险并保存") }
             },
@@ -250,6 +263,37 @@ private fun CredentialEditorContent(
             },
         )
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SecureCredentialField(field: TextFieldState, enabled: Boolean, label: String = "API Key") {
+    OutlinedSecureTextField(
+        state = field,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text(label) },
+        textObfuscationMode = TextObfuscationMode.Hidden,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+    )
+}
+
+@Composable
+internal fun CredentialStatusPill(status: CredentialStatus?) {
+    val (label, tone) = when (status) {
+        null -> "核验中" to StatusTone.Neutral
+        CredentialStatus.Missing -> "缺少密钥" to StatusTone.Pending
+        CredentialStatus.Invalidated -> "密钥失效" to StatusTone.Danger
+        is CredentialStatus.Available -> when (val choice = status.choice) {
+            KeyStorageChoice.MemoryOnly -> "仅内存" to StatusTone.Neutral
+            is KeyStorageChoice.DebugDegraded -> "软件加密" to StatusTone.Pending
+            is KeyStorageChoice.HardwareProtected -> when (choice.level) {
+                HardwareSecurity.Tee -> "TEE 硬件加密" to StatusTone.Ready
+                HardwareSecurity.StrongBox -> "StrongBox 硬件加密" to StatusTone.Ready
+            }
+        }
+    }
+    StatusPill(label, tone)
 }
 
 private fun CredentialStatus?.label(): String = when (this) {
@@ -266,7 +310,7 @@ private fun CredentialStatus?.label(): String = when (this) {
     }
 }
 
-private fun CredentialWriteFailure.label(): String = when (this) {
+internal fun CredentialWriteFailure.label(): String = when (this) {
     CredentialWriteFailure.InvalidKey -> "API Key 为空、过长或包含无效字符"
     CredentialWriteFailure.ApprovalExpired -> "确认已失效，请重新录入密钥"
     CredentialWriteFailure.StorageUnavailable -> "无法从本机存储核验密钥，请检查设备空间"

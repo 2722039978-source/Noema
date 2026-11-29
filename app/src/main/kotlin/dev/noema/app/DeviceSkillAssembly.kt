@@ -4,12 +4,7 @@ import android.Manifest
 import android.app.KeyguardManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -21,9 +16,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
-import dev.noema.design.NoemaColors
+import dev.noema.design.NoemaAction
+import dev.noema.design.NoemaActionVariant
+import dev.noema.design.NoemaIcon
+import dev.noema.design.NoemaSettingsDivider
+import dev.noema.design.NoemaSettingsGroup
+import dev.noema.design.NoemaSettingsRow
 import dev.noema.design.NoemaSpacing
-import dev.noema.design.NoemaTypography
+import dev.noema.design.StatusPill
+import dev.noema.design.StatusTone
 import dev.noema.device.AndroidCalendarPort
 import dev.noema.device.AndroidForegroundDevicePort
 import dev.noema.device.DeviceCalendar
@@ -116,24 +117,36 @@ internal fun DeviceSettingsContent(calendar: AndroidCalendarPort, modifier: Modi
         visibleCalendars = calendar.calendars()
         selected = calendar.selectedCalendar?.takeIf { current -> visibleCalendars.any { it.ref == current.ref } }
     }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-        Text("系统日历", style = NoemaTypography.Title)
-        if (!calendar.hasReadPermission() || !calendar.hasWritePermission()) {
-            Button(onClick = {
-                permissions.launch(arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR))
-            }) { Text("授权日历") }
+    val needsPermission = !calendar.hasReadPermission() || !calendar.hasWritePermission()
+    NoemaSettingsGroup("系统日历", modifier) {
+        if (needsPermission) {
+            NoemaSettingsRow("日历访问", icon = NoemaIcon.Calendar) {
+                StatusPill("待授权", StatusTone.Pending)
+            }
+            NoemaAction(
+                "授权日历",
+                { permissions.launch(arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)) },
+                NoemaActionVariant.Primary,
+                modifier = Modifier.padding(horizontal = NoemaSpacing.Content, vertical = NoemaSpacing.ExtraSmall),
+            )
+        } else if (visibleCalendars.isEmpty()) {
+            NoemaSettingsRow("暂无可选日历", icon = NoemaIcon.Calendar)
         }
-        selected?.let { Text("已选 ${it.title}", style = NoemaTypography.Micro, color = NoemaColors.InkMuted) }
-        visibleCalendars.forEach { account ->
-            OutlinedButton(
+        visibleCalendars.forEachIndexed { index, account ->
+            if (index > 0 || needsPermission) NoemaSettingsDivider()
+            NoemaSettingsRow(
+                account.title,
+                account.accountLabel + if (account.writable) "" else " · 只读",
+                NoemaIcon.Calendar,
                 onClick = {
                     scope.launch {
                         if (calendar.select(account.ref)) selected = account
                         generation++
                     }
                 },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("${account.title} · ${account.accountLabel}" + if (account.writable) "" else " · 只读") }
+            ) {
+                if (selected?.ref == account.ref) StatusPill("已选", StatusTone.Active)
+            }
         }
     }
 }

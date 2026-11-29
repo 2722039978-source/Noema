@@ -114,6 +114,22 @@ class RunCoordinatorTest {
     }
 
     @Test
+    fun deepSeekThinkingPausesBeforeToolDispatchWhenTheSealedResponseHasNoContinuation() = runBlocking {
+        val deepSeek = profile.copy(endpoint = URI("https://api.deepseek.com/chat/completions"), protocol = LlmProtocol.DeepSeekChat)
+        val fixture = Fixture(deepSeek, EffectiveReasoning.DeepSeekThinking(true, "high")) {
+            flowOf(LlmStreamEvent.Completed(listOf(call)))
+        }
+        val run = fixture.coordinator(this)
+
+        requireNotNull(run.start(input)).join()
+
+        assertEquals(AgentTurnState.Paused(PauseReason.ModelContinuationUnavailable, ResumeStage.Reasoning, null), run.status.value.state)
+        assertEquals(1, fixture.requestCount)
+        assertEquals(0, fixture.resolveCount)
+        assertEquals(0, fixture.dispatchCount)
+    }
+
+    @Test
     fun eventsAfterASealedResponsePreventToolDispatch() = runBlocking {
         val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call)), LlmStreamEvent.TextDelta("too late")) }
         val run = fixture.coordinator(this)
@@ -151,6 +167,28 @@ class RunCoordinatorTest {
         assertEquals(0, fixture.dispatchCount)
         assertEquals(2, fixture.requestCount)
         assertTrue(fixture.journal.entries.any { (it.event as? AgentEvent.ToolFailed)?.failure?.code == SkillFailureCode.Denied })
+    }
+
+    @Test
+    fun modelPreparationPauseIsPreservedWhenTheRequestIsRebuiltAfterApproval() = runBlocking {
+        val fixture = Fixture { error("Paused preparation must never reach the network") }
+        fixture.prepareModel = { prompt, approvalId ->
+            if (approvalId == null) {
+                val request = modelEgressPermission(scope, profile, "request-1", setOf("input"), "a".repeat(64), prompt.epoch)
+                ModelPreparation.Ask(ApprovalChallenge("model-approval", request, "Review request", 30_000L))
+            } else ModelPreparation.Pause(PauseReason.Budget)
+        }
+        val coordinator = fixture.coordinator(this)
+        val job = requireNotNull(coordinator.start(input))
+        withTimeout(5_000) { coordinator.status.first { it.state is AgentTurnState.AwaitingApproval } }
+
+        assertTrue(coordinator.resolveLocalApproval("model-approval", true))
+        job.join()
+
+        val paused = AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Reasoning, null)
+        assertEquals(paused, coordinator.status.value.state)
+        assertEquals(paused, fixture.journal.checkpoint(scope)?.state)
+        assertEquals(0, fixture.requestCount)
     }
 
     @Test
@@ -337,7 +375,11 @@ class RunCoordinatorTest {
         ExecutionGrantRef("tool-grant", (request.subject as PermissionSubject.Tool).callId, request.epoch)
     )
 
-    private inner class Fixture(private val response: (LlmRequest) -> Flow<LlmStreamEvent>) {
+    private inner class Fixture(
+        private val requestProfile: ModelProfile = profile,
+        private val effectiveReasoning: EffectiveReasoning = EffectiveReasoning.EndpointDefault,
+        private val response: (LlmRequest) -> Flow<LlmStreamEvent>,
+    ) {
         val journal = TestJournal()
         var requestCount = 0
         var resolveCount = 0
@@ -349,13 +391,14 @@ class RunCoordinatorTest {
         var deliveryIds: List<String> = emptyList()
         var finishDelivery: suspend () -> TurnDelivery = { TurnDelivery.Verified(DeliveryOutcome.Completed, emptyList()) }
         var decide: (PermissionRequest, String?) -> PermissionDecision = { request, _ -> grant(request) }
+        var prepareModel: ((TurnPrompt<SessionScope.Persistent>, String?) -> ModelPreparation)? = null
         private val card = SkillUiPayload.CalendarReceipt(CalendarOperation.Query, emptyList(), 0, null, CalendarOutcome.Observed, "receipt")
         var result: SkillResult = SkillResult.Success(ModelResult("No events", listOf("tool-source")),
             listOf(CardEnvelope(1, 0, card.kind, "card", 1, scope.turn.turnId, scope.turn.runId, call.callId, tool.key.skillId, card)), "receipt")
 
         fun coordinator(parent: kotlinx.coroutines.CoroutineScope): RunCoordinator<SessionScope.Persistent> = RunCoordinator(
             scope, parent, journal, object : LlmProviderClient {
-                override val protocol = profile.protocol
+                override val protocol = requestProfile.protocol
                 override fun stream(request: LlmRequest): Flow<LlmStreamEvent> {
                     requestCount++
                     return response(request)
@@ -372,10 +415,11 @@ class RunCoordinatorTest {
                 override fun invalidateRun(scope: SessionScope) { invalidations++ }
             }, object : TurnDriver<SessionScope.Persistent> {
                 override suspend fun prepare(prompt: TurnPrompt<SessionScope.Persistent>, approvalId: String?): ModelPreparation {
+                    prepareModel?.let { return it(prompt, approvalId) }
                     val requestId = "request-${prompt.attempt}"
                     val refs = prompt.messages.flatMap { it.sourceRefs }.toSet() + tool.sourceRefs
-                    return ModelPreparation.Ready(LlmRequest(requestId, scope, profile, prompt.effort, EffectiveReasoning.EndpointDefault,
-                        2048, prompt.messages, listOf(tool), EgressGrantRef("grant", requestId, profile.endpoint, refs, "a".repeat(64)),
+                    return ModelPreparation.Ready(LlmRequest(requestId, scope, requestProfile, prompt.effort, effectiveReasoning,
+                        2048, prompt.messages, listOf(tool), EgressGrantRef("grant", requestId, requestProfile.endpoint, refs, "a".repeat(64)),
                         "session", prompt.continuation))
                 }
 

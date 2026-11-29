@@ -225,7 +225,7 @@ private class ChatStream(
                 calls.values.map { call ->
                     makeCall(call.id ?: malformed(), call.alias.toString(), parseProviderArguments(call.arguments.toString()))
                 },
-                if (reasoning.hasContent()) listOf(JsonPrimitive(reasoning.toString())) else emptyList(),
+                if (calls.isNotEmpty() && reasoning.hasContent()) listOf(JsonPrimitive(reasoning.toString())) else emptyList(),
             )
         }
         else -> LlmStreamEvent.Failed(StreamFailure.Provider)

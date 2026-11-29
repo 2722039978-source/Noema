@@ -10,6 +10,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
@@ -32,6 +33,7 @@ import java.net.ProxySelector
 import java.net.SocketAddress
 import java.net.SocketException
 import java.net.URI
+import java.util.Base64
 import javax.net.ssl.SSLSocketFactory
 import java.util.concurrent.TimeUnit
 
@@ -71,6 +73,60 @@ class OkHttpModelTransportTest {
             assertEquals("true", decoded.getValue("stream").jsonPrimitive.content)
             assertEquals("Bearer test-token", request.getHeader("Authorization"))
             assertNull(request.getHeader("Cookie"))
+        }
+    }
+
+    @Test fun confirmedMultimodalRequestSendsOnlyTheApprovedBytesFromItsOwnScope() = runBlocking {
+        server().use { server ->
+            server.enqueue(sse("""{"type":"response.completed","response":{"status":"completed","output":[]}}"""))
+            val draft = draft(server.url("/v1/responses").toUri())
+            val profile = draft.profile
+            val owner = draft.scope
+            val image = ModelAttachment("artifact-owned-by-this-run", "image/png", setOf("photo-source"))
+            val png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK9sAAAAASUVORK5CYII="
+            val approvedBytes = Base64.getDecoder().decode(png)
+            var bytes = approvedBytes
+            val encoder = ModelRequestEncoder(ModelAttachmentReader { scope, attachment ->
+                bytes.takeIf { scope == owner && attachment == image }
+            })
+            val disclosure = ModelDisclosureScope(owner, profile) { 0L }
+            disclosure.register("user-input", ModelDisclosure.AlreadyAuthorized)
+            disclosure.register("photo-source", ModelDisclosure.ConfirmForRequest)
+            val permission = LocalPermissionEngine(disclosure)
+            val destination = ModelDestinationPolicy(setOf(profile))
+            val preparer = ModelTurnPreparer(ModelCapabilities(profile, 8192, 2048, supportsTools = false),
+                encoder, destination, permission, "image-session", attachmentTokens = { _, _ -> 64L },
+                revalidateSources = disclosure::revalidateSources)
+            val input = ModelMessage.User("查看这张图", setOf("user-input"), listOf(image))
+            val prompt = TurnPrompt(owner, 0, 1, ReasoningEffort(), listOf(input), null)
+            val client = OkHttpLlmProviderClient(profile.protocol, encoder, permission,
+                ModelCredentialProvider { "test-token" }, destination, network)
+
+            val challenge = (preparer.prepare(prompt, null) as ModelPreparation.Ask).challenge
+            val egress = challenge.request.subject as PermissionSubject.Egress
+            assertEquals(listOf("photo-source", "user-input"), egress.orderedSourceRefs)
+            assertEquals(ModelPreparation.Pause(PauseReason.MissingGrant), preparer.prepare(prompt, challenge.id))
+            assertEquals(0, server.requestCount)
+            assertTrue(permission.approveFromTrustedUi(challenge.id, owner, 0))
+            val request = (preparer.prepare(prompt, challenge.id) as ModelPreparation.Ready).request
+            val other = SessionScope.Persistent(TurnRef("other-conversation", "other-turn", "other-run"))
+            assertEquals(LlmStreamEvent.Failed(StreamFailure.Malformed), client.stream(request.copy(scope = other)).toList().single())
+            bytes = byteArrayOf(1, 2, 3)
+            assertEquals(LlmStreamEvent.Failed(StreamFailure.Provider), client.stream(request).toList().single())
+            assertEquals(0, server.requestCount)
+
+            bytes = approvedBytes
+            assertEquals(LlmStreamEvent.Completed(emptyList()), client.stream(request).toList().single())
+            val received = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+            val body = received.body.readByteArray()
+            assertEquals(egress.bodyDigest, hashModelBody(body))
+            val items = Json.parseToJsonElement(body.decodeToString()).jsonObject.getValue("input").jsonArray
+            val content = items.last().jsonObject.getValue("content").jsonArray.map { it.jsonObject }
+            assertEquals("查看这张图", content[0].getValue("text").jsonPrimitive.content)
+            assertEquals("input_image", content[1].getValue("type").jsonPrimitive.content)
+            assertEquals("data:image/png;base64,$png", content[1].getValue("image_url").jsonPrimitive.content)
+            assertEquals(LlmStreamEvent.Failed(StreamFailure.Provider), client.stream(request).toList().single())
+            assertEquals(1, server.requestCount)
         }
     }
 

@@ -9,13 +9,17 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.withInfiniteAnimationFrameNanos
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.LongState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -47,35 +51,35 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.noema.design.NoemaColors
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.random.Random
 
 @Composable
-internal fun rememberStardustFrameTime(): LongState {
+internal fun rememberStardustFrameTime(): LongState? {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val view = LocalView.current
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val motionEnabled = rememberSystemAnimationEnabled(lifecycle)
+    val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+    val animate = windowFocused && motionEnabled && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     val time = remember { mutableLongStateOf(0L) }
-    LaunchedEffect(lifecycle, windowFocused, motionEnabled, view) {
+    LaunchedEffect(lifecycle, animate, view) {
         time.longValue = 0L
-        if (!windowFocused || !motionEnabled) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+        if (!animate) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             var start: Long? = null
             while (isActive && view.isShown && ValueAnimator.areAnimatorsEnabled()) {
                 withInfiniteAnimationFrameNanos { frame ->
                     val origin = start ?: frame.also { start = it }
                     time.longValue = frame - origin
                 }
-                delay(34L)
             }
             time.longValue = 0L
         }
     }
-    return time
+    return time.takeIf { animate }
 }
 
 @Composable
@@ -104,11 +108,18 @@ private fun rememberSystemAnimationEnabled(lifecycle: Lifecycle): Boolean {
 }
 
 @Composable
-internal fun StardustTrack(progress: () -> Float, frameTime: LongState, height: Dp) {
+internal fun StardustTrack(progress: () -> Float, frameTime: LongState?, height: Dp) {
+    val rail = Modifier.fillMaxWidth().height(height).testTag("StardustTrack")
+    if (frameTime == null) {
+        Box(rail.background(NoemaColors.Focus.copy(alpha = .15f), CircleShape)) {
+            Box(Modifier.fillMaxWidth(progress().coerceIn(0f, 1f)).fillMaxHeight().background(NoemaColors.Focus, CircleShape))
+        }
+        return
+    }
     val view = LocalView.current
     val stars = remember { createStars() }
     Box(
-        Modifier.fillMaxWidth().height(height).testTag("StardustTrack").drawWithCache {
+        rail.drawWithCache {
             val radius = CornerRadius(size.height / 2f)
             val railOutline = Path().apply {
                 addRoundRect(RoundRect(0f, 0f, size.width, size.height, radius))

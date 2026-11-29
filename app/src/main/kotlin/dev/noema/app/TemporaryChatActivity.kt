@@ -26,6 +26,7 @@ import kotlinx.coroutines.launch
 class TemporaryChatActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(null)
+        preferHighestRefreshRate()
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         if (Build.VERSION.SDK_INT >= 29) {
@@ -42,6 +43,7 @@ class TemporaryChatActivity : ComponentActivity() {
         setContent {
             val state by runtime.state.collectAsStateWithLifecycle()
             val scope = rememberCoroutineScope()
+            val images = remember(runtime) { runtime.imageLoader() }
             val page = remember {
                 VisibleConversationPage("temporary", null) {
                     lifecycle.currentState == Lifecycle.State.RESUMED && hasWindowFocus()
@@ -62,6 +64,13 @@ class TemporaryChatActivity : ComponentActivity() {
                         onOpen = { if (it == DeepLinkTarget.Home) runtime.reset() },
                         onEffortChange = { runtime.setEffort(null, it) },
                         onSubmit = { text -> scope.launch { runtime.submit(null, text, page) } },
+                        onSubmitWithImages = { text, photos ->
+                            this@TemporaryChatActivity.showSubmission(runtime.submitWithImages(null, text, photos, page))
+                        },
+                        onConversationImage = images,
+                        onRetryTurn = { turnId -> scope.launch {
+                            this@TemporaryChatActivity.showSubmission(runtime.retryVisible(null, turnId, page))
+                        } },
                         onStop = { runtime.stop(null) },
                         onResumeTurn = { turnId -> scope.launch { runtime.resumeVisible(null, turnId, page) } },
                         onSelectModel = runtime::selectTemporaryModel,
@@ -74,6 +83,11 @@ class TemporaryChatActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.clear()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        preferHighestRefreshRate()
     }
 }
 

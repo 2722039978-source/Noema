@@ -18,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -80,8 +81,14 @@ internal fun TrustedAlertDialog(
                     confirmation.invalidate()
                     onDispose { }
                 } else {
-                    val detach = installTrustedWindow(confirmation, host, lifecycle, window, delegate)
-                    onDispose(detach)
+                    confirmation.isTrusted = { trustedWindow(host, lifecycle, window) }
+                    val detach = installTrustedWindow(host, lifecycle, window, delegate,
+                        onUntrusted = confirmation::invalidate, onFocusLost = confirmation::invalidate)
+                    onDispose {
+                        detach()
+                        confirmation.isTrusted = null
+                        confirmation.invalidate()
+                    }
                 }
             }
             text(confirmation)
@@ -96,32 +103,72 @@ internal fun TrustedAlertDialog(
     )
 }
 
+/** A secure settings surface can regain focus after its own confirmation dialogs close. */
+@Composable
+internal fun TrustedSettingsDialog(
+    onDismiss: () -> Unit,
+    onUntrusted: () -> Unit,
+    busy: Boolean,
+    content: @Composable (isTrusted: () -> Boolean) -> Unit,
+) {
+    val host = LocalContext.current.activity()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val latestUntrusted by rememberUpdatedState(onUntrusted)
+    Dialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        properties = DialogProperties(
+            securePolicy = SecureFlagPolicy.SecureOn,
+            dismissOnBackPress = !busy,
+            dismissOnClickOutside = false,
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        val view = LocalView.current
+        val window = (view.parent as? DialogWindowProvider)?.window
+        DisposableEffect(window, host, lifecycle) {
+            val delegate = window?.callback
+            if (window == null || delegate == null || host == null) {
+                latestUntrusted()
+                onDispose { }
+            } else {
+                val detach = installTrustedWindow(host, lifecycle, window, delegate, onUntrusted = { latestUntrusted() })
+                onDispose(detach)
+            }
+        }
+        content { host != null && window != null && trustedWindow(host, lifecycle, window) }
+    }
+}
+
+private fun trustedWindow(host: Activity, lifecycle: Lifecycle, window: Window): Boolean {
+    val decor = window.decorView
+    return lifecycle.currentState == Lifecycle.State.RESUMED &&
+        host.isTrustedApprovalHost() && decor.isAttachedToWindow && decor.isShown && decor.hasWindowFocus()
+}
+
 private fun installTrustedWindow(
-    confirmation: TrustedConfirmation,
     host: Activity,
     lifecycle: Lifecycle,
     window: Window,
     delegate: Window.Callback,
+    onUntrusted: () -> Unit,
+    onFocusLost: () -> Unit = {},
 ): () -> Unit {
     val decor = window.decorView
-    confirmation.isTrusted = {
-        lifecycle.currentState == Lifecycle.State.RESUMED &&
-            host.isTrustedApprovalHost() && decor.isAttachedToWindow && decor.isShown && decor.hasWindowFocus()
-    }
     val callback = object : Window.Callback by delegate {
         private var seenFocus = decor.hasWindowFocus()
 
         override fun onWindowFocusChanged(hasFocus: Boolean) {
             delegate.onWindowFocusChanged(hasFocus)
             if (hasFocus) seenFocus = true
-            else if (seenFocus) confirmation.invalidate()
+            else if (seenFocus) onFocusLost()
         }
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             if (event.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0 ||
                 Build.VERSION.SDK_INT >= 29 && event.flags and MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED != 0
             ) {
-                confirmation.invalidate()
+                onUntrusted()
                 return true
             }
             return delegate.dispatchTouchEvent(event)
@@ -130,20 +177,18 @@ private fun installTrustedWindow(
     window.callback = callback
     val observer = LifecycleEventObserver { _, event ->
         if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_DESTROY) {
-            confirmation.invalidate()
+            onUntrusted()
         }
     }
     val lifecycles = setOfNotNull(lifecycle, (host as? LifecycleOwner)?.lifecycle)
     lifecycles.forEach { it.addObserver(observer) }
     val screenOff = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) { confirmation.invalidate() }
+        override fun onReceive(context: Context, intent: Intent) { onUntrusted() }
     }
     ContextCompat.registerReceiver(host, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
     return {
         if (window.callback === callback) window.callback = delegate
         lifecycles.forEach { it.removeObserver(observer) }
         host.unregisterReceiver(screenOff)
-        confirmation.isTrusted = null
-        confirmation.invalidate()
     }
 }

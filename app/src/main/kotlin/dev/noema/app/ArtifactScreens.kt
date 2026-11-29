@@ -1,37 +1,33 @@
 package dev.noema.app
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -41,14 +37,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.noema.design.IconGlyph
+import dev.noema.design.NoemaAction
+import dev.noema.design.NoemaActionVariant
 import dev.noema.design.NoemaColors
+import dev.noema.design.NoemaIcon
+import dev.noema.design.NoemaSettingsGroup
+import dev.noema.design.NoemaSettingsRow
 import dev.noema.design.NoemaShapes
 import dev.noema.design.NoemaSpacing
 import dev.noema.design.NoemaTypography
+import dev.noema.design.StatusPill
+import dev.noema.design.StatusTone
 import dev.noema.design.VectorChartDisplay
 import dev.noema.design.fileKind
 import dev.noema.design.fileSize
@@ -103,38 +105,11 @@ internal fun ArtifactLibraryScreen(
     val visible = supported.filter { item ->
         (category == LibraryCategory.All || item.payload.category() == category) && (task == null || item.taskLabel == task)
     }
-    ArtifactPage("图像与产物库", onBack) {
+    DestinationPage("图像与产物库", onBack) {
         if (supported.isEmpty()) {
-            ArtifactHint("暂无图像或产物", Modifier.padding(NoemaSpacing.Content))
-            return@ArtifactPage
+            ArtifactMessage("暂无图像或产物", Modifier.padding(NoemaSpacing.Content))
+            return@DestinationPage
         }
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = NoemaSpacing.Content),
-            horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
-        ) {
-            LibraryCategory.entries.forEach { entry ->
-                if (entry == LibraryCategory.All || supported.any { it.payload.category() == entry }) {
-                    FilterChip(selected = entry == category, onClick = { category = entry }, label = { Text(entry.label) })
-                }
-            }
-        }
-        if (availableTasks.size > 1) {
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = NoemaSpacing.Content),
-                horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
-            ) {
-                FilterChip(selected = task == null, onClick = { task = null }, label = { Text("全部任务") })
-                availableTasks.forEach { label ->
-                    FilterChip(
-                        selected = label == task,
-                        onClick = { task = if (task == label) null else label },
-                        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        modifier = Modifier.widthIn(max = 172.dp),
-                    )
-                }
-            }
-        }
-        if (visible.isEmpty()) ArtifactHint("没有符合筛选条件的产物", Modifier.padding(NoemaSpacing.Content))
         LazyVerticalGrid(
             columns = GridCells.Adaptive(144.dp),
             modifier = Modifier.fillMaxWidth().weight(1f),
@@ -142,10 +117,45 @@ internal fun ArtifactLibraryScreen(
             verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium),
             horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium),
         ) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                NoemaSettingsGroup("格式") {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = NoemaSpacing.Medium),
+                        horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
+                    ) {
+                        LibraryCategory.entries.forEach { entry ->
+                            if (entry == LibraryCategory.All || supported.any { it.payload.category() == entry }) {
+                                ArtifactFilter(entry.label, entry == category, { category = entry })
+                            }
+                        }
+                    }
+                }
+            }
+            if (availableTasks.size > 1) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    NoemaSettingsGroup("所属任务") {
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = NoemaSpacing.Medium),
+                            horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
+                        ) {
+                            ArtifactFilter("全部任务", task == null, { task = null })
+                            availableTasks.forEach { label ->
+                                ArtifactFilter(label, label == task, { task = if (task == label) null else label })
+                            }
+                        }
+                    }
+                }
+            }
+            if (visible.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                ArtifactMessage("没有符合筛选条件的产物")
+            }
             items(visible, key = LibraryCardItem::id) { entry ->
                 val target = artifactTarget(entry.payload)
                 if (target != null) {
-                    Surface(onClick = { onOpen(target) }, color = NoemaColors.Surface, shape = NoemaShapes.Card) {
+                    Surface(
+                        onClick = { onOpen(target) }, color = NoemaColors.Canvas, shape = NoemaShapes.Card,
+                        border = BorderStroke(NoemaSpacing.Hairline, NoemaColors.Hairline),
+                    ) {
                         Column {
                             val gallery = entry.payload as? SkillUiPayload.ImageGallery
                             val image = gallery?.items?.firstOrNull()
@@ -153,10 +163,17 @@ internal fun ArtifactLibraryScreen(
                                 ArtifactThumbnail(gallery.galleryId, image, Modifier.fillMaxWidth().aspectRatio(1.45f), onImage)
                             } else {
                                 Box(
-                                    Modifier.fillMaxWidth().aspectRatio(1.65f).background(NoemaColors.Ink),
+                                    Modifier.fillMaxWidth().aspectRatio(1.45f).background(StatusTone.Active.background),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(entry.payload.category().label, style = NoemaTypography.Title, color = NoemaColors.Canvas)
+                                    val format = entry.payload.category()
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(NoemaSpacing.ExtraSmall),
+                                    ) {
+                                        IconGlyph(format.icon, Modifier.size(28.dp), color = StatusTone.Active.foreground)
+                                        Text(format.label, style = NoemaTypography.Micro, color = StatusTone.Active.foreground)
+                                    }
                                 }
                             }
                             Column(
@@ -183,10 +200,10 @@ internal fun ArtifactPreviewScreen(
     onImage: ArtifactImageLoader,
     feedback: String? = null,
 ) {
-    ArtifactPage("产物预览", onBack) {
+    DestinationPage("产物预览", onBack) {
         if (model == null) {
-            ArtifactHint("产物已删除或当前会话无权查看", Modifier.padding(NoemaSpacing.Content))
-            return@ArtifactPage
+            ArtifactMessage("产物已删除或当前会话无权查看", Modifier.padding(NoemaSpacing.Content))
+            return@DestinationPage
         }
         LazyColumn(
             modifier = Modifier.fillMaxWidth().weight(1f),
@@ -194,41 +211,81 @@ internal fun ArtifactPreviewScreen(
             verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Large),
         ) {
             item {
-                Text(model.title, style = NoemaTypography.Title, color = NoemaColors.Ink)
                 val file = model.file
-                if (file != null) {
-                    ArtifactHint("${fileKind(file.previewKind)} · ${fileSize(file.byteCount)} · ${verificationLabel(file.verification)}")
-                    Text(file.sha256, style = NoemaTypography.Hash, color = NoemaColors.InkMuted)
-                }
-                feedback?.let { ArtifactHint(it) }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                    if (model.canOpenExternally && file?.verification == Verification.Verified) {
-                        Button(onClick = onExternalOpen) { Text("在系统应用中打开") }
+                val details = file?.let { "${fileKind(it.previewKind)} · ${fileSize(it.byteCount)}" }
+                val icon = file?.category()?.icon ?: NoemaIcon.Image
+                val openExternal = model.canOpenExternally && file?.verification == Verification.Verified
+                NoemaSettingsGroup("产物信息") {
+                    NoemaSettingsRow(model.title, details, icon) {
+                        file?.let { StatusPill(verificationLabel(it.verification), it.verification.tone()) }
                     }
-                    model.opId?.let { id -> TextButton(onClick = { onOpen(DeepLinkTarget.Diff(id)) }) { Text("查看文件差异") } }
-                    model.audit?.let { target -> TextButton(onClick = { onOpen(target) }) { Text("本轮审计") } }
+                    file?.let {
+                        Text(
+                            it.sha256,
+                            Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Medium),
+                            style = NoemaTypography.Hash,
+                            color = NoemaColors.InkMuted,
+                        )
+                    }
+                    feedback?.let { ArtifactHint(it, Modifier.padding(horizontal = NoemaSpacing.Content)) }
+                    if (openExternal || model.opId != null || model.audit != null) {
+                        FlowRow(
+                            Modifier.padding(NoemaSpacing.Medium),
+                            horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
+                            verticalArrangement = Arrangement.spacedBy(NoemaSpacing.ExtraSmall),
+                        ) {
+                            if (openExternal) NoemaAction("在系统应用中打开", onExternalOpen, NoemaActionVariant.Primary)
+                            model.opId?.let { id -> NoemaAction("查看文件差异", { onOpen(DeepLinkTarget.Diff(id)) }) }
+                            model.audit?.let { target -> NoemaAction("本轮审计", { onOpen(target) }) }
+                        }
+                    }
                 }
             }
             when (val content = model.content) {
                 is ArtifactPreviewContent.Chart -> {
-                    item { VectorChartDisplay(content.value) }
+                    item {
+                        NoemaSettingsGroup("图表") {
+                            Box(Modifier.padding(NoemaSpacing.Content)) { VectorChartDisplay(content.value) }
+                        }
+                    }
                     items(content.value.series) { series ->
-                        Text(series.label, style = NoemaTypography.BodySmall, color = NoemaColors.Ink)
-                        ValueTable(
-                            listOf(listOf(content.value.xAxis.label, content.value.yAxis.label)) +
-                                series.points.map { point -> listOf(content.value.xAxis.value(point.x), content.value.yAxis.value(point.y)) },
-                        )
+                        NoemaSettingsGroup(series.label) {
+                            ValueTable(
+                                listOf(listOf(content.value.xAxis.label, content.value.yAxis.label)) +
+                                    series.points.map { point -> listOf(content.value.xAxis.value(point.x), content.value.yAxis.value(point.y)) },
+                            )
+                        }
                     }
                 }
-                is ArtifactPreviewContent.Slides -> item { SlidesPreview(content.pages) }
-                is ArtifactPreviewContent.Document -> {
-                    items(content.paragraphs) { Text(it, style = NoemaTypography.Body, color = NoemaColors.Ink) }
-                    items(content.tables) { rows -> ValueTable(rows) }
-                    if (content.paragraphs.isEmpty() && content.tables.isEmpty()) item { ArtifactHint("文档没有可显示的段落或表格") }
+                is ArtifactPreviewContent.Slides -> item {
+                    NoemaSettingsGroup("幻灯片") { SlidesPreview(content.pages) }
                 }
-                is ArtifactPreviewContent.Workbook -> item { WorkbookPreview(content.sheets) }
+                is ArtifactPreviewContent.Document -> item {
+                    NoemaSettingsGroup("文档预览") {
+                        Column(
+                            Modifier.padding(NoemaSpacing.Content),
+                            verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium),
+                        ) {
+                            content.paragraphs.forEach { Text(it, style = NoemaTypography.Body, color = NoemaColors.Ink) }
+                            content.tables.forEach { rows -> ValueTable(rows) }
+                            if (content.paragraphs.isEmpty() && content.tables.isEmpty()) {
+                                ArtifactHint("文档没有可显示的段落或表格")
+                            }
+                        }
+                    }
+                }
+                is ArtifactPreviewContent.Workbook -> item {
+                    NoemaSettingsGroup("工作表") { WorkbookPreview(content.sheets) }
+                }
                 is ArtifactPreviewContent.Text -> item {
-                    Text(content.text.ifEmpty { "空文件" }, style = NoemaTypography.Code, color = NoemaColors.Ink)
+                    NoemaSettingsGroup("文件预览") {
+                        Text(
+                            content.text.ifEmpty { "空文件" },
+                            Modifier.padding(NoemaSpacing.Content),
+                            style = NoemaTypography.Code,
+                            color = NoemaColors.Ink,
+                        )
+                    }
                 }
                 is ArtifactPreviewContent.Image -> item {
                     ArtifactImage(
@@ -236,7 +293,7 @@ internal fun ArtifactPreviewScreen(
                         Modifier.fillMaxWidth().aspectRatio(1.2f).clip(NoemaShapes.Card), onImage,
                     )
                 }
-                ArtifactPreviewContent.Binary -> item { ArtifactHint("此文件没有内置预览") }
+                ArtifactPreviewContent.Binary -> item { ArtifactMessage("此文件没有内置预览") }
             }
         }
     }
@@ -245,92 +302,94 @@ internal fun ArtifactPreviewScreen(
 @Composable
 private fun SlidesPreview(pages: List<List<String>>) {
     if (pages.isEmpty()) {
-        ArtifactHint("没有可显示的幻灯片")
+        ArtifactHint("没有可显示的幻灯片", Modifier.padding(NoemaSpacing.Content))
         return
     }
     var page by remember(pages) { mutableIntStateOf(0) }
-    Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
+    Column(Modifier.padding(NoemaSpacing.Content), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         Surface(
             Modifier.fillMaxWidth().heightIn(min = 172.dp),
-            color = NoemaColors.Ink,
+            color = NoemaColors.Surface,
             shape = NoemaShapes.Card,
+            border = BorderStroke(NoemaSpacing.Hairline, NoemaColors.Hairline),
         ) {
             Column(
                 Modifier.padding(NoemaSpacing.Large),
                 verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
             ) {
                 pages[page].forEachIndexed { index, line ->
-                    Text(line, style = if (index == 0) NoemaTypography.Title else NoemaTypography.BodySmall, color = NoemaColors.Canvas)
+                    Text(line, style = if (index == 0) NoemaTypography.Title else NoemaTypography.BodySmall, color = NoemaColors.Ink)
                 }
-                if (pages[page].isEmpty()) Text("空白幻灯片", style = NoemaTypography.Micro, color = NoemaColors.Canvas)
+                if (pages[page].isEmpty()) ArtifactHint("空白幻灯片")
             }
         }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = { page-- }, enabled = page > 0) { Text("上一页") }
-            ArtifactHint("${page + 1} / ${pages.size}")
-            TextButton(onClick = { page++ }, enabled = page < pages.lastIndex) { Text("下一页") }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
+            NoemaAction("上一页", { page-- }, enabled = page > 0)
+            NoemaAction("下一页", { page++ }, enabled = page < pages.lastIndex)
         }
+        ArtifactHint("${page + 1} / ${pages.size}")
     }
 }
 
 @Composable
 private fun WorkbookPreview(sheets: List<ArtifactSheet>) {
     if (sheets.isEmpty()) {
-        ArtifactHint("没有可显示的工作表")
+        ArtifactHint("没有可显示的工作表", Modifier.padding(NoemaSpacing.Content))
         return
     }
     var sheet by remember(sheets) { mutableIntStateOf(0) }
     var rowsShown by remember(sheet) { mutableIntStateOf(30) }
     val page = sheets[sheet]
-    Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
+    Column(Modifier.padding(NoemaSpacing.Content), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
             sheets.forEachIndexed { index, item ->
-                FilterChip(selected = sheet == index, onClick = { sheet = index }, label = { Text(item.name) })
+                ArtifactFilter(item.name, sheet == index, { sheet = index })
             }
         }
         if (page.rows.isEmpty()) ArtifactHint("此工作表没有单元格内容")
         ValueTable(page.rows.take(rowsShown))
-        if (page.rows.size > rowsShown) TextButton(onClick = { rowsShown += 30 }) { Text("显示更多行") }
+        if (page.rows.size > rowsShown) NoemaAction("显示更多行", { rowsShown += 30 })
     }
 }
 
 @Composable
 private fun ValueTable(rows: List<List<String>>) {
     Column(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).clip(NoemaShapes.Control).background(NoemaColors.Surface),
-        verticalArrangement = Arrangement.spacedBy(NoemaSpacing.ExtraSmall),
+        Modifier.fillMaxWidth().clip(NoemaShapes.Control).background(NoemaColors.Canvas)
+            .horizontalScroll(rememberScrollState()),
     ) {
-        rows.forEach { row ->
-            Row {
+        rows.forEachIndexed { index, row ->
+            Row(Modifier.background(if (index == 0) NoemaColors.Surface else NoemaColors.Canvas)) {
                 row.forEach { value ->
                     Text(value, Modifier.width(132.dp).padding(NoemaSpacing.Small), style = NoemaTypography.Hash, color = NoemaColors.Ink)
                 }
             }
-            HorizontalDivider(color = NoemaColors.Hairline)
+            if (index < rows.lastIndex) HorizontalDivider(color = NoemaColors.Hairline)
         }
     }
 }
 
 @Composable
-private fun ArtifactPage(title: String, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    Column(
-        Modifier.fillMaxSize().background(NoemaColors.Canvas).windowInsetsPadding(WindowInsets.safeDrawing),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Column(Modifier.widthIn(max = NoemaSpacing.ReadingWidth).fillMaxWidth().weight(1f)) {
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = NoemaSpacing.Small),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = "返回" }) {
-                    NavIcon(NavShape.Back)
-                }
-                Text(title, style = NoemaTypography.Title, color = NoemaColors.Ink)
-            }
-            HorizontalDivider(color = NoemaColors.Hairline)
-            content()
-        }
+private fun ArtifactMessage(text: String, modifier: Modifier = Modifier) {
+    NoemaSettingsGroup(modifier = modifier) {
+        NoemaSettingsRow(text, icon = NoemaIcon.Image)
     }
+}
+
+@Composable
+private fun ArtifactFilter(label: String, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        modifier = Modifier.widthIn(max = 172.dp),
+        shape = NoemaShapes.Pill,
+        colors = FilterChipDefaults.filterChipColors(
+            labelColor = NoemaColors.InkMuted,
+            selectedContainerColor = StatusTone.Active.background,
+            selectedLabelColor = StatusTone.Active.foreground,
+        ),
+    )
 }
 
 @Composable
@@ -338,8 +397,20 @@ private fun ArtifactHint(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier, style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
 }
 
-private enum class LibraryCategory(val label: String) {
-    All("全部"), Images("图像"), Slides("PPTX"), Document("DOCX"), Workbook("XLSX"), Chart("图表"), Other("文件"),
+private enum class LibraryCategory(val label: String, val icon: NoemaIcon) {
+    All("全部", NoemaIcon.Folder),
+    Images("图像", NoemaIcon.Image),
+    Slides("PPTX", NoemaIcon.Document),
+    Document("DOCX", NoemaIcon.Document),
+    Workbook("XLSX", NoemaIcon.Document),
+    Chart("图表", NoemaIcon.Image),
+    Other("文件", NoemaIcon.Document),
+}
+
+private fun Verification.tone(): StatusTone = when (this) {
+    Verification.Pending -> StatusTone.Pending
+    Verification.Verified -> StatusTone.Ready
+    Verification.Failed -> StatusTone.Danger
 }
 
 private fun SkillUiPayload.category(): LibraryCategory = when (this) {

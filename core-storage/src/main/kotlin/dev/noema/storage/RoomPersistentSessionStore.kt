@@ -8,6 +8,7 @@ import dev.noema.agent.DeliveryOutcome
 import dev.noema.agent.ExecutionStep
 import dev.noema.agent.JournalEntry
 import dev.noema.agent.JournalUpdate
+import dev.noema.agent.ModelAttachment
 import dev.noema.agent.ModelProfile
 import dev.noema.agent.PauseReason
 import dev.noema.agent.PermissionSubject
@@ -35,10 +36,13 @@ data class PersistentTurnInput(
     val input: String,
     val effort: ReasoningEffort,
     val modelProfile: ModelProfile?,
+    val images: List<TurnImageInput> = emptyList(),
+    val toolsDisabled: Boolean = false,
 ) {
     init {
         require(title.isNotBlank() && title.length <= 160 && input.length <= 32_768)
         require(modelProfile == null || modelProfile.endpoint.rawQuery == null)
+        require(images.size <= MaxTurnImages && images.distinctBy(TurnImageInput::attachmentId).size == images.size)
     }
 }
 
@@ -52,6 +56,8 @@ data class StoredTurn(
     val checkpoint: RunCheckpoint<SessionScope.Persistent>,
     val events: List<StoredJournalEntry>,
     val cards: List<CardReadResult>,
+    val attachments: List<ModelAttachment> = emptyList(),
+    val toolsDisabled: Boolean = false,
 )
 
 data class StoredConversation(
@@ -90,13 +96,36 @@ class RoomPersistentSessionStore(
         val ordinal = dao.lastOrdinal(conversationId) + 1
         val profile = input.modelProfile
         dao.insert(TurnEntity(ref.turnId, conversationId, ordinal, now, intent, profile?.profileId, profile?.revision,
-            profile?.let { SessionJournalCodec.model(it) }, input.effort.permille))
+            profile?.let { SessionJournalCodec.model(it) }, input.effort.permille, input.toolsDisabled))
         dao.insert(MessageEntity(intent, ref.turnId, 0, "User", input.input, "Complete"))
+        if (input.images.isNotEmpty()) dao.insertImages(input.images.mapIndexed { ordinal, image ->
+            TurnImageEntity(image.attachmentId, ref.turnId, ordinal, image.mime, image.bytes)
+        })
         dao.insert(RunEntity(ref.runId, ref.turnId, "Input", null, null, 0, 0, 0,
             SessionJournalCodec.state(AgentTurnState.Input), null, now, null))
         dao.touch(conversationId, now)
         SessionScope.Persistent(ref)
     }
+
+    suspend fun readTurnImage(scope: SessionScope.Persistent, attachment: ModelAttachment): ByteArray? =
+        database.withTransaction {
+            if (!owns(scope)) return@withTransaction null
+            val turnId = scope.turn.turnId
+            val image = dao.images(turnId).singleOrNull { it.attachmentId == attachment.artifactId }
+                ?: return@withTransaction null
+            if (attachment != turnImageAttachment(image.attachmentId, image.mime) || image.byteCount !in 1..MaxTurnImageBytes) {
+                return@withTransaction null
+            }
+            // CursorWindow can be smaller than an allowed image on Android API 26.
+            val bytes = ByteArray(image.byteCount)
+            for (offset in bytes.indices step 512 * 1024) {
+                val count = minOf(512 * 1024, bytes.size - offset)
+                val slice = dao.imageSlice(turnId, image.attachmentId, offset + 1, count)
+                if (slice?.size != count) return@withTransaction null
+                slice.copyInto(bytes, offset)
+            }
+            bytes
+        }
 
     override suspend fun resume(turn: TurnRef): SessionScope.Persistent? =
         SessionScope.Persistent(turn).takeIf { owns(it) }
@@ -394,8 +423,9 @@ class RoomPersistentSessionStore(
             SessionJournalCodec.card(card.payloadJson, CardIdentity(card.cardId, card.turnId, run.runId, card.callId))
         }
         val profile = entity.modelProfileJson?.let { stored -> runCatching { SessionJournalCodec.model(stored) }.getOrNull() }
+        val attachments = dao.images(entity.turnId).map { turnImageAttachment(it.attachmentId, it.mime) }
         return StoredTurn(scope, input, ReasoningEffort(entity.effortPermille / 1000f), profile,
-            decodeCheckpoint(run, scope), events, cards)
+            decodeCheckpoint(run, scope), events, cards, attachments, entity.toolsDisabled)
     }
 
     private companion object {

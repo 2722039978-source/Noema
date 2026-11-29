@@ -39,6 +39,7 @@ class ReadOnlyModelProfiles(context: Context, databaseName: String = NoemaDataba
         fun text(name: String) = getString(getColumnIndexOrThrow(name))
         val window = getColumnIndexOrThrow("windowTokens")
         val approval = getColumnIndex("temporaryApproval")
+        val images = getColumnIndex("supportsImages")
         return ModelProfileEntity(
             profileId = text("profileId"), title = text("title"), provider = text("provider"), modelId = text("modelId"),
             endpoint = text("endpoint"), origin = text("origin"), revision = text("revision"),
@@ -47,6 +48,7 @@ class ReadOnlyModelProfiles(context: Context, databaseName: String = NoemaDataba
             supportsTools = number("supportsTools") == 1, enabled = number("enabled") == 1,
             selected = number("selected") == 1, updatedAt = getLong(getColumnIndexOrThrow("updatedAt")),
             temporaryApproval = if (approval >= 0 && !isNull(approval)) getString(approval) else null,
+            supportsImages = images >= 0 && getInt(images) == 1,
         )
     }
 }

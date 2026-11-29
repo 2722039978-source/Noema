@@ -9,12 +9,12 @@
   <img alt="Kotlin + Compose" src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-735BF5">
   <img alt="Apache-2.0" src="https://img.shields.io/badge/License-Apache%202.0-1346C9">
   <img alt="Android 8.0–16" src="https://img.shields.io/badge/Android-8.0%E2%80%9316-22814B">
-  <img alt="Full 6.23 MiB, Play 6.16 MiB" src="https://img.shields.io/badge/APK-Full%206.23%20MiB%20%7C%20Play%206.16%20MiB-735BF5">
+  <img alt="Full 6.34 MiB, Play 6.27 MiB" src="https://img.shields.io/badge/APK-Full%206.34%20MiB%20%7C%20Play%206.27%20MiB-735BF5">
 </p>
 
-Noema 用 Kotlin 和 Compose 做了一个原生 Android Agent。带上自己的 API Key，用一根手指调推理强度，把结果做成手机上的可编辑 Office 文件。两个正式签名包都不到 10 MiB。Full 版还提供能随时急停的读屏和滚动。
+Noema 用 Kotlin 和 Compose 做了一个原生 Android Agent。带上自己的 API Key，用一根手指调推理强度，把结果做成手机上的可编辑 Office 文件。两个正式签名包都不到 8 MiB。Full 版还提供能随时急停的读屏和滚动。
 
-**[下载 v0.1.0 公测 APK](https://github.com/2722039978-source/Noema/releases/tag/v0.1.0)** · [发布与校验说明](docs/releases/v0.1.0.md)
+**[下载 v0.1.1 公测 APK](https://github.com/2722039978-source/Noema/releases/tag/v0.1.1)** · [发布与校验说明](docs/releases/v0.1.1.md)
 
 ## 为什么是 Noema | Why Noema
 
@@ -28,19 +28,19 @@ Noema 用 Kotlin 和 Compose 做了一个原生 Android Agent。带上自己的 
 
 | 下载哪个 | 两版都有 | 适合你在做什么 |
 | --- | --- | --- |
-| [Play · 6.16 MiB](https://github.com/2722039978-source/Noema/releases/download/v0.1.0/Noema-0.1.0-play-release.apk) | BYOK、临时对话、工作区、Office、远程 MCP | 先试对话和文件产出，也能查看已有脱敏回执 |
-| [Full · 6.23 MiB](https://github.com/2722039978-source/Noema/releases/download/v0.1.0/Noema-0.1.0-full-release.apk) | 同上 | 需要指定应用的脱敏读屏、悬浮窗、受控滚动或按次抓帧 |
+| [Play · 6.27 MiB](https://github.com/2722039978-source/Noema/releases/download/v0.1.1/Noema-0.1.1-play-release.apk) | BYOK、临时对话、工作区、Office、远程 MCP | 先试对话和文件产出，也能查看已有脱敏回执 |
+| [Full · 6.34 MiB](https://github.com/2722039978-source/Noema/releases/download/v0.1.1/Noema-0.1.1-full-release.apk) | 同上 | 需要指定应用的脱敏读屏、悬浮窗、受控滚动或按次抓帧 |
 
-1. **下载并校验。** 两版共用包名 `dev.noema.app`，任选其一。安装前将输出与 [SHA256SUMS.txt](https://github.com/2722039978-source/Noema/releases/download/v0.1.0/SHA256SUMS.txt) 对照。已有不同签名的开发版时，先导出要保留的数据，再卸载旧版。
+1. **下载并校验。** 两版共用包名 `dev.noema.app`，任选其一。安装前将输出与发布摘要对照。v0.1.0 正式签名版可覆盖升级。已有不同签名的开发版时，先导出要保留的数据，再卸载旧版。 [SHA256SUMS.txt](https://github.com/2722039978-source/Noema/releases/download/v0.1.1/SHA256SUMS.txt)
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 -Path .\Noema-0.1.0-*-release.apk
+   Get-FileHash -Algorithm SHA256 -Path .\Noema-0.1.1-*-release.apk
    ```
 
-   macOS 或 Linux 可用 `shasum -a 256 Noema-0.1.0-*-release.apk`。
+   macOS 或 Linux 可用 `shasum -a 256 Noema-0.1.1-*-release.apk`。
 
-2. **接上自己的模型。** 打开「☰ → 模型与远程 MCP → 添加模型」，保存模型，在模型详情录入 API Key 并选中。用自定义端点时选对应的 Chat 或 Responses 协议，填写 HTTPS 地址、模型 ID 和 token 上限。要走代理，在 Android 的网络设置中配置系统代理。
-3. **认准四层入口。** L1 对话发任务，用 `⚡` 调力度，点思考胶囊看公开摘要、步骤和实测耗时。L2 抽屉找历史、模型和产物库。L3 工作区选文件、看草稿和逐行差异。L4 从卡片进审计回执，核对授权、SHA-256 和写回状态。
+2. **接上自己的模型。** 点对话页上的模型胶囊，选厂商、模型和 API Key 存储方式，点「保存并启用」。也可以在已有模型列表一键切换。自定义端点可选 Chat 或 Responses 协议，并填写 HTTPS 地址。上下文与输出预算在高级选项中调整。
+3. **开始聊天或附图。** 输入框提供拍照、相册和 `⚡`。支持图片的模型每轮可接收最多 4 张，每张转码后不超过 4 MiB。点思考胶囊看本轮的模型 ID、目的域和实测耗时，从抽屉进入模型、产物库和工作区，从结果卡进入审计回执。
 
 ### 复制一句就能试
 

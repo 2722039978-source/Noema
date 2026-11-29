@@ -11,10 +11,12 @@ import androidx.compose.ui.unit.dp
 
 object NoemaColors {
     val Canvas = Color(0xFFFFFFFF)
-    val Surface = Color(0xFFF4F4F6)
+    val Surface = Color(0xFFF6F7FA)
+    val CanvasMuted = Surface
+    val UserMessage = Color(0xFFF2F4F8)
     val Ink = Color(0xFF0E0F12)
     val InkMuted = Color(0xFF555963)
-    val Hairline = Color(0xFFDEDFE4)
+    val Hairline = Color(0xFFE6E8F0)
     val Focus = Color(0xFF1346C9)
     val EffortStart = Color(0xFF1346C9)
     val EffortMid = Color(0xFF735BF5)
@@ -36,6 +38,7 @@ object NoemaSpacing {
     val ExtraLarge = 32.dp
     val ReadingWidth = 720.dp
     val TouchTarget = 48.dp
+    val SettingsRow = 56.dp
     val EffortRail = 36.dp
     val CompactEffortRail = 32.dp
     val Hairline = 1.dp

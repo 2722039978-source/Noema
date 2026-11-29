@@ -11,11 +11,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,10 +30,16 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import dev.noema.design.NoemaAction
+import dev.noema.design.NoemaActionVariant
 import dev.noema.design.NoemaColors
-import dev.noema.design.NoemaShapes
+import dev.noema.design.NoemaIcon
+import dev.noema.design.NoemaSettingsGroup
+import dev.noema.design.NoemaSettingsRow
 import dev.noema.design.NoemaSpacing
 import dev.noema.design.NoemaTypography
+import dev.noema.design.StatusPill
+import dev.noema.design.StatusTone
 import dev.noema.skills.Availability
 import dev.noema.storage.AndroidCredentialStore
 import dev.noema.storage.CredentialBinding
@@ -82,15 +86,16 @@ internal fun McpSettingsSection(
 ) {
     var dialog by remember { mutableStateOf<McpSettingsDialog?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium)) {
-        Text("远程 MCP", style = NoemaTypography.Title, color = NoemaColors.Ink)
-        Text(
-            "手工探测只发送协议元数据。每次工具调用都需本机确认后才会发送参数。附件仅在另行授权后提供，本地 URI 由 Noema 保留。",
-            style = NoemaTypography.BodySmall,
-            color = NoemaColors.InkMuted,
-        )
-        Button(onClick = { dialog = McpSettingsDialog.Edit(null) }) { Text("添加服务器") }
-        if (servers.isEmpty()) {
-            Text("暂无远程服务器", style = NoemaTypography.BodySmall, color = NoemaColors.InkMuted)
+        NoemaSettingsGroup("远程 MCP") {
+            NoemaSettingsRow(
+                if (servers.isEmpty()) "暂无远程服务器" else "服务器连接",
+                "手工探测只发送协议元数据。每次工具调用都需本机确认后才会发送参数。附件仅在另行授权后提供，本地 URI 由 Noema 保留。",
+                NoemaIcon.Network,
+            )
+            NoemaAction(
+                "添加服务器", { dialog = McpSettingsDialog.Edit(null) }, NoemaActionVariant.Primary,
+                modifier = Modifier.padding(horizontal = NoemaSpacing.Content, vertical = NoemaSpacing.ExtraSmall),
+            )
         }
         servers.forEach { server ->
             val id = server.profile.serverId
@@ -139,36 +144,31 @@ private fun McpServerCard(
     var expanded by remember(profile.serverId) { mutableStateOf(false) }
     var showAllTools by remember(profile.serverId, server.tools) { mutableStateOf(false) }
     val state = if (profile.enabled) server.status else McpSettingsStatus.Disabled
-    Surface(Modifier.fillMaxWidth(), color = NoemaColors.Surface, shape = NoemaShapes.Card) {
+    NoemaSettingsGroup {
+        NoemaSettingsRow(profile.displayName, icon = NoemaIcon.Link) {
+            Switch(
+                checked = profile.enabled,
+                onCheckedChange = onSetEnabled,
+                modifier = Modifier.semantics { contentDescription = "启用 ${profile.displayName}" },
+            )
+        }
         Column(
-            Modifier.padding(NoemaSpacing.Content),
+            Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Content),
             verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(profile.displayName, style = NoemaTypography.Body, color = NoemaColors.Ink)
-                    Text(profile.endpoint, style = NoemaTypography.Hash, color = NoemaColors.InkMuted)
-                }
-                Switch(
-                    checked = profile.enabled,
-                    onCheckedChange = onSetEnabled,
-                    modifier = Modifier.semantics { contentDescription = "启用 ${profile.displayName}" },
-                )
+            Text(profile.endpoint, style = NoemaTypography.Hash, color = NoemaColors.InkMuted)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
+                StatusPill(state.label(), state.tone())
+                server.protocolVersion?.let { StatusPill(it, StatusTone.Neutral) }
             }
-            Text(
-                listOfNotNull(state.label(), server.protocolVersion).joinToString(" · "),
-                style = NoemaTypography.Micro,
-                color = if (state == McpSettingsStatus.Failed) NoemaColors.Danger else NoemaColors.InkMuted,
-            )
             server.error?.let { Text(it, style = NoemaTypography.Micro, color = NoemaColors.Attention) }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                TextButton(
+                NoemaAction(
+                    if (state == McpSettingsStatus.Probing) "正在探测" else "探测工具", onProbe,
+                    NoemaActionVariant.Primary,
                     enabled = profile.enabled && state != McpSettingsStatus.Probing,
-                    onClick = onProbe,
-                ) { Text(if (state == McpSettingsStatus.Probing) "正在探测" else "探测工具") }
-                TextButton(onClick = { expanded = !expanded }) {
-                    Text(if (expanded) "收起详情" else "查看详情")
-                }
+                )
+                NoemaAction(if (expanded) "收起详情" else "查看详情", { expanded = !expanded })
             }
             if (expanded) {
                 HorizontalDivider(color = NoemaColors.Hairline)
@@ -189,14 +189,12 @@ private fun McpServerCard(
                     val displayed = if (showAllTools) server.tools else server.tools.take(8)
                     displayed.forEach { tool -> McpToolRow(tool) }
                     if (server.tools.size > 8) {
-                        TextButton(onClick = { showAllTools = !showAllTools }) {
-                            Text(if (showAllTools) "收起部分工具" else "查看全部工具")
-                        }
+                        NoemaAction(if (showAllTools) "收起部分工具" else "查看全部工具", { showAllTools = !showAllTools })
                     }
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                    TextButton(onClick = onEdit) { Text("编辑连接") }
-                    TextButton(onClick = onRemove) { Text("移除服务器", color = NoemaColors.Danger) }
+                    NoemaAction("编辑连接", onEdit)
+                    NoemaAction("移除服务器", onRemove, NoemaActionVariant.Danger)
                 }
             }
         }
@@ -205,22 +203,19 @@ private fun McpServerCard(
 
 @Composable
 private fun McpToolRow(tool: McpSettingsTool) {
-    Column {
-        Text(tool.title.ifBlank { tool.name }, style = NoemaTypography.BodySmall, color = NoemaColors.Ink)
-        if (tool.name != tool.title && tool.title.isNotBlank()) {
-            Text(tool.name, style = NoemaTypography.Hash, color = NoemaColors.InkMuted)
-        }
-        Text(
-            when (tool.availability) {
-                Availability.Available -> "已桥接"
-                Availability.UnsupportedOutput -> "输出未适配（UnsupportedOutput）"
-                Availability.MissingPermission -> "缺少许可"
-                Availability.Disabled -> "已停用"
-                Availability.ExcludedByFlavor -> "当前发行版不可用"
-            },
-            style = NoemaTypography.Micro,
-            color = if (tool.availability == Availability.UnsupportedOutput) NoemaColors.Attention else NoemaColors.InkMuted,
-        )
+    val (label, tone) = when (tool.availability) {
+        Availability.Available -> "已桥接" to StatusTone.Ready
+        Availability.UnsupportedOutput -> "输出未适配（UnsupportedOutput）" to StatusTone.Pending
+        Availability.MissingPermission -> "缺少许可" to StatusTone.Pending
+        Availability.Disabled -> "已停用" to StatusTone.Neutral
+        Availability.ExcludedByFlavor -> "当前发行版不可用" to StatusTone.Neutral
+    }
+    NoemaSettingsRow(
+        tool.title.ifBlank { tool.name },
+        tool.name.takeIf { it != tool.title && tool.title.isNotBlank() },
+        NoemaIcon.Code,
+    ) {
+        StatusPill(label, tone)
     }
 }
 
@@ -347,4 +342,12 @@ private fun McpSettingsStatus.label(): String = when (this) {
     McpSettingsStatus.Incompatible -> "协议不兼容"
     McpSettingsStatus.Failed -> "探测失败"
     McpSettingsStatus.Disabled -> "已停用"
+}
+
+private fun McpSettingsStatus.tone(): StatusTone = when (this) {
+    McpSettingsStatus.Ready -> StatusTone.Ready
+    McpSettingsStatus.Probing -> StatusTone.Active
+    McpSettingsStatus.NeedsCredential -> StatusTone.Pending
+    McpSettingsStatus.Incompatible, McpSettingsStatus.Failed -> StatusTone.Danger
+    McpSettingsStatus.Unprobed, McpSettingsStatus.Disabled -> StatusTone.Neutral
 }

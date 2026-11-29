@@ -8,6 +8,8 @@ import dev.noema.agent.EffectiveReasoning
 import dev.noema.agent.ExecutionStep
 import dev.noema.agent.JournalUpdate
 import dev.noema.agent.LocalPermissionEngine
+import dev.noema.agent.ModelAttachment
+import dev.noema.agent.ModelAttachmentReader
 import dev.noema.agent.ModelCapabilities
 import dev.noema.agent.ModelCredentialProvider
 import dev.noema.agent.ModelDestinationPolicy
@@ -28,12 +30,14 @@ import dev.noema.agent.ReasoningEffort
 import dev.noema.agent.ResumeStage
 import dev.noema.agent.RunCheckpoint
 import dev.noema.agent.RunCoordinator
+import dev.noema.agent.RunFailure
 import dev.noema.agent.RunJournal
 import dev.noema.agent.RunResumePoint
 import dev.noema.agent.ScopedEvent
 import dev.noema.agent.ToolPreparation
 import dev.noema.agent.TurnDriver
 import dev.noema.agent.TurnPrompt
+import dev.noema.agent.httpsOrigin
 import dev.noema.skills.CardEnvelope
 import dev.noema.skills.CardReadResult
 import dev.noema.skills.DeepLinkTarget
@@ -46,6 +50,7 @@ import dev.noema.skills.TurnRef
 import dev.noema.skills.WorkspaceContentSource
 import dev.noema.skills.workspaceRootSource
 import dev.noema.storage.MemorySessionStore
+import dev.noema.storage.MaxTurnImages
 import dev.noema.storage.PersistentTurnInput
 import dev.noema.storage.PausedTurnReview
 import dev.noema.storage.RamTurnJournal
@@ -53,6 +58,7 @@ import dev.noema.storage.RoomPersistentSessionStore
 import dev.noema.storage.StoredConversation
 import dev.noema.storage.StoredJournalEntry
 import dev.noema.storage.StoredTurn
+import dev.noema.storage.TurnImageInput
 import dev.noema.storage.WorkspaceEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -89,6 +95,11 @@ internal data class ConfiguredConversationModel(
 internal data class ConversationHistoryItem(val conversationId: String, val title: String)
 internal data class ConversationStep(val label: String, val elapsedMs: Long?)
 
+internal sealed interface ConversationSubmission {
+    data class Accepted(val conversationId: String?) : ConversationSubmission
+    data class Rejected(val message: String) : ConversationSubmission
+}
+
 internal data class ConversationTurn(
     val turnId: String,
     val input: String,
@@ -107,8 +118,15 @@ internal data class ConversationTurn(
     internal val registeredTurn: TurnRef? = null,
     internal val workspace: WorkspaceEntity? = null,
     val resumeMessage: String? = null,
+    val attachments: List<ModelAttachment> = emptyList(),
+    internal val enteredTools: Boolean = false,
+    internal val toolsDisabled: Boolean = false,
 ) {
     val busy: Boolean get() = !state.isSettled()
+    val modelOrigin: String? get() = modelProfile?.endpoint?.let(::httpsOrigin)
+    val canRetry: Boolean get() = modelProfile != null && workspace == null && !enteredTools &&
+        cards.isEmpty() && unavailableCards.isEmpty() &&
+        (state is AgentTurnState.Delivered || state is AgentTurnState.Failed || state is AgentTurnState.Cancelled)
 }
 
 internal data class ConversationTranscript(
@@ -164,6 +182,7 @@ internal class ConversationRuntime(
     private val workspaceAuthorization = WorkspaceTurnAuthorization()
     private val active = mutableMapOf<String, RunCoordinator<*>>()
     private val observers = mutableMapOf<String, Job>()
+    private val ramImages = mutableMapOf<TurnRef, List<TurnImageInput>>()
     private var temporaryStore = if (temporary) MemorySessionStore() else null
     private var model: ConversationModelConnection? = null
     private var configuredModels = emptyList<ConfiguredConversationModel>()
@@ -177,7 +196,7 @@ internal class ConversationRuntime(
     private val historyReady = persistentStore?.let { store -> scope.async {
         try {
             store.recoverInterruptedRuns()
-            val restored = store.history().associate { it.conversationId to it.toTranscript() }
+            val restored = withContext(Dispatchers.Default) { store.history().associate { it.conversationId to it.toTranscript() } }
             mutableState.value = state.value.copy(transcripts = restored, loadingHistory = false)
             true
         } catch (cancelled: CancellationException) {
@@ -239,6 +258,7 @@ internal class ConversationRuntime(
             active.clear()
             observers.values.forEach { it.cancel() }
             observers.clear()
+            forgetRamImages()
             val retired = temporaryStore
             temporaryStore = MemorySessionStore()
             scope.launch { retired?.clear() }
@@ -264,8 +284,29 @@ internal class ConversationRuntime(
     fun retainWorkspacePage(pageId: String?) = workspaceAuthorization.retainPage(pageId)
 
     suspend fun submit(conversationId: String?, text: String, page: VisibleConversationPage? = null): String? =
+        (submitWithImages(conversationId, text, emptyList(), page) as? ConversationSubmission.Accepted)?.conversationId
+
+    suspend fun submitWithImages(conversationId: String?, text: String, images: List<ConversationImage>, page: VisibleConversationPage?):
+        ConversationSubmission =
         submissions.withLock {
-            submitTurn(conversationId, text, fromVisibleInput = true, page = page)
+            submitTurn(conversationId, text, fromVisibleInput = true, page = page, images = images)
+        }
+
+    suspend fun retryVisible(conversationId: String?, turnId: String, page: VisibleConversationPage): ConversationSubmission =
+        submissions.withLock {
+            val turn = state.value.conversation(conversationId)?.turns?.lastOrNull()
+                ?.takeIf { it.turnId == turnId && it.canRetry }
+                ?: return@withLock ConversationSubmission.Rejected("此轮无法重新生成")
+            val expected = requireNotNull(turn.modelProfile)
+            if (model?.capabilities?.profile != expected) {
+                return@withLock ConversationSubmission.Rejected("请切回此轮原先使用的模型后重试")
+            }
+            val owner = turn.registeredTurn ?: return@withLock ConversationSubmission.Rejected("找不到本轮输入")
+            val images = turn.attachments.map { attachment ->
+                val bytes = readImage(owner, attachment) ?: return@withLock ConversationSubmission.Rejected("原来的图片已无法读取")
+                ConversationImage(attachment.mime, bytes)
+            }
+            submitTurn(conversationId, turn.input, fromVisibleInput = true, page = page, images = images, retryProfile = expected)
         }
 
     suspend fun submitNotificationInput(conversationId: String, text: String, expected: ModelProfile) {
@@ -278,24 +319,44 @@ internal class ConversationRuntime(
 
     private suspend fun submitTurn(
         conversationId: String?, text: String, fromVisibleInput: Boolean, page: VisibleConversationPage? = null,
-    ): String? {
-        if (closed || !validText(text) || (temporary && conversationId != null)) return null
-        if (historyReady?.await() == false) return null
+        images: List<ConversationImage> = emptyList(), retryProfile: ModelProfile? = null,
+    ): ConversationSubmission {
+        val memory = temporaryStore
+        if (closed || (temporary && conversationId != null)) return ConversationSubmission.Rejected("当前对话已关闭")
+        if (text.length > MaxInputChars || (text.isBlank() && images.isEmpty())) {
+            return ConversationSubmission.Rejected("请输入消息或添加图片，文字上限 $MaxInputChars 字符")
+        }
+        if (images.size > MaxTurnImages || images.any { !it.isValid }) {
+            return ConversationSubmission.Rejected("每轮最多 $MaxTurnImages 张图片，每张须为 4 MiB 以内的 JPEG、PNG 或 WebP")
+        }
+        if (historyReady?.await() == false) return ConversationSubmission.Rejected("无法读取普通对话历史")
         if (conversationId != null && state.value.conversation(conversationId) == null) restore(conversationId)
-        if (closed) return null
-        if (page != null && (page.conversationId != conversationId || !page.isVisible())) return null
+        if (closed || (page != null && (page.conversationId != conversationId || !page.isVisible()))) {
+            return ConversationSubmission.Rejected("请返回发起消息的对话")
+        }
         val current = state.value
         val existing = current.conversation(conversationId)
-        if ((conversationId != null && existing == null) || existing?.busy == true) return null
+        if ((conversationId != null && existing == null) || existing?.busy == true) {
+            return ConversationSubmission.Rejected("当前对话无法接收新消息")
+        }
         val effort = current.effortFor(conversationId)
         val connection = model?.takeIf {
             it.destinationPolicy.allowsIn(it.capabilities.profile, temporary) && it.isCurrent()
         }
-        if (closed || (page != null && !page.isVisible())) return null
+        if (closed || memory !== temporaryStore || (page != null && !page.isVisible())) {
+            return ConversationSubmission.Rejected("请返回发起消息的对话")
+        }
+        val retry = retryProfile != null
+        if (retry && connection?.capabilities?.profile != retryProfile) {
+            return ConversationSubmission.Rejected("请切回此轮原先使用的模型后重试")
+        }
+        if (images.isNotEmpty() && connection?.capabilities?.supportsImages != true) {
+            return ConversationSubmission.Rejected("当前模型未启用图片输入，请切换支持图片的模型")
+        }
         val title = existing?.title ?: title(text)
-        val memory = temporaryStore
         val store = persistentStore
-        val workspaceSelection = workspaceAuthorization.pendingFor(page)
+        val workspaceSelection = if (retry) null else workspaceAuthorization.pendingFor(page)
+        val incoming = images.map { TurnImageInput(newId(), it.mime, it.bytes) }
         val liveWorkspace = workspaceSelection?.let { selected ->
             try {
                 workspaceRoot(selected.root.workspaceId)
@@ -305,27 +366,33 @@ internal class ConversationRuntime(
                 null
             }
         }
-        if (closed || (page != null && !page.isVisible())) return null
+        if (closed || memory !== temporaryStore || (page != null && !page.isVisible())) {
+            return ConversationSubmission.Rejected("请返回发起消息的对话")
+        }
         val owner = try {
             when {
                 memory != null -> memory.open(existing?.conversationId)
-                store != null -> store.openTurn(PersistentTurnInput(existing?.conversationId, title, text, effort, connection?.capabilities?.profile))
+                store != null -> store.openTurn(PersistentTurnInput(existing?.conversationId, title, text, effort,
+                    connection?.capabilities?.profile, incoming, toolsDisabled = retry))
                 else -> SessionScope.Persistent(TurnRef(existing?.conversationId ?: newId(), newId(), newId()))
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            mutableState.value = state.value.copy(historyError = "无法保存本次普通对话")
-            return null
+            return ConversationSubmission.Rejected("无法保存本次对话")
         }
-        if (closed) return null
+        if (closed || (memory != null && memory !== temporaryStore)) return ConversationSubmission.Rejected("当前对话已关闭")
         val ref = owner.turn
+        if (store == null && incoming.isNotEmpty()) ramImages[ref] = incoming
+        val history = if (retry) existing?.copy(turns = existing.turns.dropLast(1)) else existing
         val turn = ConversationTurn(
             ref.turnId, text, effort,
             modelId = connection?.capabilities?.profile?.modelId,
             effectiveReasoning = connection?.capabilities?.effective(effort),
             modelProfile = connection?.capabilities?.profile,
             registeredTurn = ref,
+            attachments = incoming.map(TurnImageInput::attachment),
+            toolsDisabled = retry,
         )
         val transcript = ConversationTranscript(
             ref.conversationId, title, existing?.turns.orEmpty() + turn,
@@ -336,22 +403,38 @@ internal class ConversationRuntime(
             mutableState.value = state.value.copy(
                 transcripts = mapOf(ref.conversationId to transcript), temporaryConversationId = ref.conversationId,
             )
-            run(owner, turn, connection, existing, memory, memory.observeTimed(owner), fromVisibleInput, null)
-            return null
+            run(owner, turn, connection, history, memory, memory.observeTimed(owner), fromVisibleInput, null,
+                imageBytes = incoming.map(TurnImageInput::bytes))
+            return ConversationSubmission.Accepted(null)
         }
         owner as SessionScope.Persistent
         val workspace = if (workspaceSelection != null && page != null) {
             workspaceAuthorization.consume(page, owner, workspaceSelection, liveWorkspace)
         } else null
-        if (page != null && page.isVisible()) onVisibleTurnRegistered(page, owner)
+        if (!retry && page != null && page.isVisible()) onVisibleTurnRegistered(page, owner)
         val registeredTurn = turn.copy(workspace = workspace)
         replaceConversation(transcript.copy(turns = transcript.turns.dropLast(1) + registeredTurn))
-        if (store != null) run(owner, registeredTurn, connection, existing, store, store.observeTimed(owner), fromVisibleInput, workspace)
+        if (store != null) run(owner, registeredTurn, connection, history, store, store.observeTimed(owner), fromVisibleInput, workspace,
+            imageBytes = incoming.map(TurnImageInput::bytes))
         else {
             val journal = RamTurnJournal(owner)
-            run(owner, registeredTurn, connection, existing, journal, journal.observeTimed(owner), fromVisibleInput, workspace)
+            run(owner, registeredTurn, connection, history, journal, journal.observeTimed(owner), fromVisibleInput, workspace,
+                imageBytes = incoming.map(TurnImageInput::bytes))
         }
-        return ref.conversationId
+        return ConversationSubmission.Accepted(ref.conversationId)
+    }
+
+    suspend fun readImage(owner: TurnRef, attachment: ModelAttachment): ByteArray? {
+        if (closed) return null
+        if (temporary || persistentStore == null) {
+            return ramImages[owner]?.firstOrNull { it.attachment == attachment }?.bytes?.copyOf()
+        }
+        return persistentStore.readTurnImage(SessionScope.Persistent(owner), attachment)
+    }
+
+    private fun forgetRamImages() {
+        ramImages.values.flatten().forEach { it.bytes.fill(0) }
+        ramImages.clear()
     }
 
     suspend fun resumeVisible(conversationId: String?, turnId: String, page: VisibleConversationPage) = submissions.withLock {
@@ -392,6 +475,7 @@ internal class ConversationRuntime(
                 return@withLock
             }
             val ready = connectionForRestart() ?: return@withLock
+            if (memory !== temporaryStore) return@withLock
             run(owner, turn, ready, history, memory, memory.observeTimed(owner, point.lastSeq), true, null, point)
             return@withLock
         }
@@ -433,6 +517,7 @@ internal class ConversationRuntime(
         active.values.forEach { it.stop(CancelReason.User) }
         active.clear()
         observers.clear()
+        forgetRamImages()
         model = null
         configuredModels = emptyList()
         temporarySelection = null
@@ -458,6 +543,7 @@ internal class ConversationRuntime(
         fromVisibleInput: Boolean,
         workspace: WorkspaceEntity?,
         resume: RunResumePoint<S>? = null,
+        imageBytes: List<ByteArray>? = null,
     ) {
         if (resume != null && connection != null) {
             state.value.transcripts[owner.turn.conversationId]?.let { transcript ->
@@ -477,9 +563,27 @@ internal class ConversationRuntime(
             return
         }
 
+        val images = if (imageBytes != null && imageBytes.size == turn.attachments.size) {
+            turn.attachments.zip(imageBytes).toMap()
+        } else {
+            buildMap {
+                for (attachment in turn.attachments) {
+                    readImage(owner.turn, attachment)?.let { put(attachment, it) }
+                }
+            }
+        }
+        if (turn.attachments.size != images.size || (images.isNotEmpty() && !connection.capabilities.supportsImages)) {
+            val failure = AgentTurnState.Failed(RunFailure.InvalidInput, "无法读取本轮图片或当前模型不支持图片")
+            journal.append(JournalUpdate(owner, resume?.lastSeq ?: 0, listOf(ScopedEvent(owner, AgentEvent.StateChanged(failure))),
+                RunCheckpoint(owner, failure, null)))
+            return
+        }
+
         val profile = connection.capabilities.profile
         val protocolSession = newId()
-        val encoder = ModelRequestEncoder()
+        val encoder = ModelRequestEncoder(ModelAttachmentReader { requestedScope, attachment ->
+            images[attachment]?.takeIf { requestedScope == owner }
+        })
         lateinit var coordinator: RunCoordinator<S>
         var skillSession: AppSkillSession? = null
         val workspaceSource = workspace?.workspaceId?.let(::workspaceRootSource)
@@ -491,9 +595,14 @@ internal class ConversationRuntime(
         }
         val userSource = userSource(turn.turnId)
         disclosure.register(userSource, ModelDisclosure.AlreadyAuthorized)
+        turn.attachments.forEach { image ->
+            image.sourceRefs.forEach { source ->
+                disclosure.register(source, ModelDisclosure.AlreadyAuthorized, permitsOtherDestinations = false)
+            }
+        }
         val selectedRoots = workspace?.workspaceId?.let(::setOf).orEmpty()
         val workspaceAccess = if (owner is SessionScope.Persistent && workspace != null) workspaceSession(owner, workspace) else null
-        val tools = localTools?.takeIf { connection.capabilities.supportsTools && owner is SessionScope.Persistent }
+        val tools = localTools?.takeIf { !turn.toolsDisabled && connection.capabilities.supportsTools && owner is SessionScope.Persistent }
             ?.session(owner, turn.input, disclosure, selectedRoots, workspaceAccess, currentModel = connection.isCurrent,
                 verifyWorkspaceSource = { source ->
                     if (owner !is SessionScope.Persistent || workspace == null) false
@@ -514,6 +623,9 @@ internal class ConversationRuntime(
             disclosure.current(request) ?: tools?.permissionFacts(request)
         })
         val preparer = ModelTurnPreparer(connection.capabilities, encoder, connection.destinationPolicy, permission, protocolSession,
+            attachmentTokens = { requestedScope, attachment ->
+                5_600L.takeIf { requestedScope == owner && attachment in images }
+            },
             revalidateSources = disclosure::revalidateSources)
         val egress = ModelEgressGate { request, digest ->
             disclosure.revalidateSources(request.requiredSourceRefs) && connection.isCurrent() && permission.consume(request, digest)
@@ -537,24 +649,31 @@ internal class ConversationRuntime(
         }
         coordinator = RunCoordinator(owner, scope, journal, provider, permission, driver, resume = resume)
         active[owner.turn.conversationId] = coordinator
-        if (coordinator.start(ModelMessage.User(turn.input, setOf(userSource)), turn.effort) != null) {
+        if (coordinator.start(ModelMessage.User(turn.input, setOf(userSource), turn.attachments), turn.effort) != null) {
             foreground?.track(owner, coordinator, this, profile, fromVisibleInput)
         }
     }
 
-    private fun textHistory(
+    internal fun textHistory(
         conversation: ConversationTranscript?,
         profile: ModelProfile,
         disclosure: ModelDisclosureScope,
     ): List<ContextGroup> = conversation?.turns.orEmpty().mapNotNull { previous ->
         if (previous.modelProfile != profile || previous.state !is AgentTurnState.Delivered ||
-            previous.cards.isNotEmpty() || previous.unavailableCards.isNotEmpty() ||
+            previous.cards.isNotEmpty() || previous.unavailableCards.isNotEmpty() || previous.enteredTools ||
             previous.workspace != null || previous.assistantText.isEmpty()) return@mapNotNull null
         val source = userSource(previous.turnId)
         disclosure.register(source, ModelDisclosure.AlreadyAuthorized)
+        val answerSource = if (previous.attachments.isEmpty()) source else {
+            val parents = previous.attachments.flatMapTo(mutableSetOf(source)) { it.sourceRefs }
+            for (photoSource in parents - source) {
+                disclosure.register(photoSource, ModelDisclosure.AlreadyAuthorized, permitsOtherDestinations = false)
+            }
+            "image-answer:${previous.turnId}".also { disclosure.derive(it, parents) }
+        }
         ContextGroup(listOf(
-            ModelMessage.User(previous.input, setOf(source)),
-            ModelMessage.Assistant(previous.assistantText, emptyList(), setOf(source)),
+            ModelMessage.User(previous.input.ifBlank { "用户此轮仅发送了图片。" }, setOf(source)),
+            ModelMessage.Assistant(previous.assistantText, emptyList(), setOf(answerSource)),
         ), essential = false)
     }
 
@@ -563,7 +682,7 @@ internal class ConversationRuntime(
         observers[id]?.cancel()
         observers[id] = scope.launch {
             val projection = TurnProjection()
-            events.takeWhile { item ->
+            events.batchAssistantText().takeWhile { item ->
                 val conversation = state.value.transcripts[id] ?: return@takeWhile false
                 val previous = conversation.turns.lastOrNull()?.takeIf { it.turnId == owner.turn.turnId }
                     ?: return@takeWhile false
@@ -588,7 +707,7 @@ internal class ConversationRuntime(
             var turn = ConversationTurn(
                 saved.scope.turn.turnId, saved.input, saved.effort,
                 modelId = saved.modelProfile?.modelId, modelProfile = saved.modelProfile,
-                registeredTurn = saved.scope.turn,
+                registeredTurn = saved.scope.turn, attachments = saved.attachments, toolsDisabled = saved.toolsDisabled,
             )
             val projection = TurnProjection()
             for (event in saved.events) turn = projection.apply(turn, event)
@@ -606,10 +725,9 @@ internal class ConversationRuntime(
 
         private fun newId(): String = UUID.randomUUID().toString()
         private fun userSource(turnId: String) = "user:$turnId"
-        private fun validText(text: String) = text.length <= MaxInputChars && text.isNotBlank()
         private fun title(text: String): String {
             val line = text.trim().lineSequence().first()
-            return line.take(64).trimEnd { it.isHighSurrogate() }
+            return line.take(64).trimEnd { it.isHighSurrogate() }.ifBlank { "图片对话" }
         }
     }
 }
@@ -664,7 +782,9 @@ private class TurnProjection {
         }
         if (label != null) steps = steps + ConversationStep(label, null)
         phaseStartedAt = now?.takeIf { label != null }
-        return turn.copy(state = state, steps = steps, elapsedMs = reasoningMs)
+        return turn.copy(state = state, steps = steps, elapsedMs = reasoningMs,
+            enteredTools = turn.enteredTools || state is AgentTurnState.Tooling ||
+                (state is AgentTurnState.Executing && (state.step as? ExecutionStep.Delivery)?.opIds?.isEmpty() != true))
     }
 }
 

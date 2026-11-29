@@ -1,12 +1,6 @@
 package dev.noema.app
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -17,6 +11,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.noema.design.NoemaColors
+import dev.noema.design.NoemaIcon
+import dev.noema.design.NoemaSettingsDivider
+import dev.noema.design.NoemaSettingsGroup
+import dev.noema.design.NoemaSettingsRow
 import dev.noema.design.NoemaSpacing
 import dev.noema.design.NoemaTypography
 import dev.noema.skills.CardReadResult
@@ -86,30 +84,36 @@ internal fun CuaAuditRoute(snapshotId: String, app: NoemaApplication, onBack: ()
     val audit = live ?: saved
     SettingsPage("节点树与安全护栏", onBack) {
         if (audit == null) {
-            Text(if (loading) "正在读取审计" else "此节点快照的脱敏记录不可用", style = NoemaTypography.BodySmall)
+            NoemaSettingsGroup {
+                NoemaSettingsRow(if (loading) "正在读取审计" else "此节点快照的脱敏记录不可用", icon = NoemaIcon.Shield)
+            }
         } else {
-            Text(audit.targetLabel, style = NoemaTypography.Title, color = NoemaColors.Ink)
-            Text("${actionName(audit.action)} · ${audit.decision}", style = NoemaTypography.BodySmall, color = NoemaColors.InkMuted)
-            audit.capturedAt?.let { captured ->
-                Text(AuditTime.format(Instant.ofEpochMilli(captured)), style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+            NoemaSettingsGroup("捕获记录") {
+                NoemaSettingsRow(audit.targetLabel, "${actionName(audit.action)} · ${audit.decision}", NoemaIcon.Shield)
+                audit.capturedAt?.let { captured ->
+                    Text(
+                        AuditTime.format(Instant.ofEpochMilli(captured)),
+                        Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Small),
+                        style = NoemaTypography.Hash,
+                        color = NoemaColors.InkMuted,
+                    )
+                }
+                audit.redactedBranches?.let {
+                    NoemaSettingsDivider()
+                    NoemaSettingsRow("已裁剪 $it 个分支", if (audit.truncated) "快照达到采集上限" else null, NoemaIcon.Diff)
+                }
             }
-            audit.redactedBranches?.let {
-                Text("已裁剪 $it 个分支${if (audit.truncated) " · 快照达到采集上限" else ""}",
-                    style = NoemaTypography.BodySmall, color = NoemaColors.InkMuted)
-            }
-            HorizontalDivider(color = NoemaColors.Hairline)
-            if (audit.rows.isEmpty()) {
-                Text("没有可显示的节点明细", style = NoemaTypography.BodySmall)
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    audit.rows.forEach { row ->
-                        Text(
-                            "${row.role}${row.label.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()}",
-                            modifier = Modifier.padding(start = (row.depth.coerceAtMost(8) * 7).dp)
-                                .fillMaxWidth().background(NoemaColors.Surface, RoundedCornerShape(8.dp))
-                                .padding(NoemaSpacing.Small),
-                            style = NoemaTypography.BodySmall,
-                            color = NoemaColors.Ink,
+            NoemaSettingsGroup("脱敏节点") {
+                if (audit.rows.isEmpty()) {
+                    NoemaSettingsRow("没有可显示的节点明细", icon = NoemaIcon.Network)
+                } else {
+                    audit.rows.forEachIndexed { index, row ->
+                        if (index > 0) NoemaSettingsDivider()
+                        NoemaSettingsRow(
+                            row.role,
+                            row.label.takeIf(String::isNotBlank),
+                            NoemaIcon.Network,
+                            modifier = Modifier.padding(start = (row.depth.coerceAtMost(8) * 7).dp),
                         )
                     }
                 }

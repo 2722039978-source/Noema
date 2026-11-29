@@ -1,7 +1,13 @@
 package dev.noema.app
 
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.widget.Toast
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -34,6 +40,7 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
     val taskRequest = app.taskForeground.openRequests.collectAsStateWithLifecycle()
     val coroutine = rememberCoroutineScope()
     val images = remember(app) { app.artifactImages() }
+    val conversationImages = remember(runtime) { runtime.imageLoader() }
     var workspaceOrigin by remember { mutableStateOf<NavBackStackEntry?>(null) }
     var cuaOrigin by remember { mutableStateOf<VisibleConversationPage?>(null) }
     DisposableEffect(navController, runtime) {
@@ -90,9 +97,16 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
             app.taskForeground.consumeOpenRequest(id)
         }
     }
-    NavHost(navController, startDestination = DeepLinkTarget.Home) {
+    NavHost(
+        navController, startDestination = DeepLinkTarget.Home,
+        enterTransition = { fadeIn(tween(155)) + slideInHorizontally(tween(185)) { it / 18 } },
+        exitTransition = { fadeOut(tween(115)) + slideOutHorizontally(tween(145)) { -it / 32 } },
+        popEnterTransition = { fadeIn(tween(155)) + slideInHorizontally(tween(185)) { -it / 32 } },
+        popExitTransition = { fadeOut(tween(115)) + slideOutHorizontally(tween(145)) { it / 18 } },
+    ) {
         composable<DeepLinkTarget.Home> { entry ->
             val page = remember(entry) { requireNotNull(entry.visiblePage(navController)) }
+            val context = LocalContext.current
             ConversationScreen(
                 state = state.value,
                 conversationId = null,
@@ -108,6 +122,16 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
                         }
                     }
                 },
+                onSubmitWithImages = { text, photos ->
+                    when (val result = runtime.submitWithImages(null, text, photos, page)) {
+                        is ConversationSubmission.Accepted -> {
+                            result.conversationId?.takeIf { page.isVisible() }?.let { open(DeepLinkTarget.Chat(it)) }
+                            true
+                        }
+                        is ConversationSubmission.Rejected -> context.showSubmission(result)
+                    }
+                },
+                onConversationImage = conversationImages,
                 onStop = { runtime.stop(null) },
                 onSelectModel = { id -> coroutine.launch { app.models.select(id) } },
                 onImage = images,
@@ -128,6 +152,13 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
                 onOpen = open,
                 onEffortChange = { runtime.setEffort(target.conversationId, it) },
                 onSubmit = { text -> coroutine.launch { runtime.submit(target.conversationId, text, page) } },
+                onSubmitWithImages = { text, photos ->
+                    local.showSubmission(runtime.submitWithImages(target.conversationId, text, photos, page))
+                },
+                onConversationImage = conversationImages,
+                onRetryTurn = { turnId -> coroutine.launch {
+                    local.showSubmission(runtime.retryVisible(target.conversationId, turnId, page))
+                } },
                 onStop = { runtime.stop(target.conversationId) },
                 onSelectModel = { id -> coroutine.launch { app.models.select(id) } },
                 onResumeTurn = { turnId -> coroutine.launch { runtime.resumeVisible(target.conversationId, turnId, page) } },
@@ -166,7 +197,7 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
         composable<DeepLinkTarget.Connections> {
             val servers = app.mcp.settings.collectAsStateWithLifecycle(emptyList())
             ConnectionOverview(app, back, modelSettings = {
-                ModelSettingsContent(app.models) { open(DeepLinkTarget.ModelDetail(it)) }
+                ModelSettingsContent(app.models, app.credentials) { open(DeepLinkTarget.ModelDetail(it)) }
             }, mcpSettings = {
                 McpSettingsSection(servers.value, app.credentials, app.mcp::save, app.mcp::probe,
                     app.mcp::setEnabled, app.mcp::remove, app.mcp::credentialChanged)
@@ -214,6 +245,14 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
             LightboxRoute(entry.toRoute<DeepLinkTarget.Lightbox>(), app, back)
         }
         registerFlavorDestinations(app, back, open, currentCuaOrigin = { cuaOrigin })
+    }
+}
+
+internal fun Context.showSubmission(result: ConversationSubmission): Boolean = when (result) {
+    is ConversationSubmission.Accepted -> true
+    is ConversationSubmission.Rejected -> {
+        Toast.makeText(this, result.message, Toast.LENGTH_SHORT).show()
+        false
     }
 }
 

@@ -81,20 +81,39 @@ class ProviderStreamDecoderTest {
     }
 
     @Test
-    fun deepSeekPrivateTextGoesOnlyToTheContinuationRetainer() {
+    fun deepSeekToolReasoningGoesOnlyToTheContinuationRetainer() {
         val request = request(LlmProtocol.DeepSeekChat)
         var retained = JsonArray(emptyList())
         val ref = ContinuationRef(request.profile, request.scope, request.protocolSessionId, "private-ref", setOf("new-source"))
         val actual = decode(LlmProtocol.DeepSeekChat, events(
             """{"choices":[{"index":0,"delta":{"reasoning_content":"private "},"finish_reason":null}]}""",
-            """{"choices":[{"index":0,"delta":{"content":"答复","reasoning_content":"thinking"},"finish_reason":"stop"}]}""",
+            """{"choices":[{"index":0,"delta":{"content":"继续","reasoning_content":"thinking","tool_calls":[{"index":0,"type":"function","id":"call","function":{"name":"noema_t0001","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}""",
             "[DONE]",
         )) {
             retained = it
             ref
         }
         assertEquals(JsonArray(listOf(JsonPrimitive("private thinking"))), retained)
-        assertEquals(listOf(LlmStreamEvent.TextDelta("答复"), LlmStreamEvent.Completed(emptyList(), ref)), actual)
+        assertEquals(LlmStreamEvent.TextDelta("继续"), actual[0])
+        val terminal = actual[1] as LlmStreamEvent.Completed
+        assertEquals("call", terminal.sealedCalls.single().callId)
+        assertEquals(ref, terminal.continuationRef)
+        assertFalse(actual.toString().contains("private thinking"))
+    }
+
+    @Test
+    fun deepSeekFinalTextDoesNotRetainOrPublishPrivateReasoning() {
+        var retained = false
+        val actual = decode(LlmProtocol.DeepSeekChat, events(
+            """{"choices":[{"index":0,"delta":{"reasoning_content":"private thinking"},"finish_reason":null}]}""",
+            """{"choices":[{"index":0,"delta":{"content":"答复"},"finish_reason":"stop"}]}""",
+            "[DONE]",
+        )) {
+            retained = true
+            null
+        }
+        assertFalse(retained)
+        assertEquals(listOf(LlmStreamEvent.TextDelta("答复"), LlmStreamEvent.Completed(emptyList())), actual)
     }
 
     @Test

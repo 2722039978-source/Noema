@@ -6,7 +6,10 @@ import dev.noema.skills.SkillResult
 import dev.noema.skills.TurnRef
 
 enum class ResumeStage { Input, Reasoning, Tooling, Executing }
-enum class PauseReason { User, MissingCredential, MissingGrant, ApprovalExpired, Budget, Conflict, EffectUnknown, ProcessDeath, BackgroundRestricted }
+enum class PauseReason {
+    User, MissingCredential, MissingGrant, ApprovalExpired, Budget, Conflict, EffectUnknown, ProcessDeath,
+    BackgroundRestricted, ModelRequestEncoding, ModelContinuationUnavailable,
+}
 enum class DeliveryOutcome { Completed, Partial }
 enum class CancelReason { User, EmergencyStop }
 enum class RunFailure { Provider, Protocol, InvalidInput, Tool, Verification }

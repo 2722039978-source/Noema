@@ -1,5 +1,6 @@
 package dev.noema.storage
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -29,6 +30,7 @@ data class TurnEntity(
     val profileVersion: String?,
     val modelProfileJson: String?,
     val effortPermille: Int,
+    @ColumnInfo(defaultValue = "0") val toolsDisabled: Boolean = false,
 )
 
 @Entity(

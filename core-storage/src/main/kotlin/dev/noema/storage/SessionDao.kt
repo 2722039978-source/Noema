@@ -13,6 +13,7 @@ interface SessionDao {
     @Insert suspend fun insert(turn: TurnEntity)
     @Insert suspend fun insert(run: RunEntity)
     @Insert suspend fun insert(message: MessageEntity)
+    @Insert suspend fun insertImages(images: List<TurnImageEntity>)
     @Insert suspend fun insert(events: List<RunEventEntity>)
     @Insert suspend fun insert(summary: ContextSummaryEntity)
     @Insert suspend fun insert(card: CardEntity)
@@ -58,6 +59,12 @@ interface SessionDao {
 
     @Query("SELECT * FROM message WHERE messageId = :id AND turnId = :turnId AND role = 'User'")
     suspend fun input(id: String, turnId: String): MessageEntity?
+
+    @Query("SELECT attachmentId, mime, length(data) AS byteCount FROM turn_image WHERE turnId = :turnId ORDER BY ordinal")
+    suspend fun images(turnId: String): List<TurnImageMetadata>
+
+    @Query("SELECT substr(data, :offset, :size) FROM turn_image WHERE turnId = :turnId AND attachmentId = :attachmentId")
+    suspend fun imageSlice(turnId: String, attachmentId: String, offset: Int, size: Int): ByteArray?
 
     @Query("UPDATE message SET visibleBody = visibleBody || :delta WHERE turnId = :turnId AND ordinal = 1 AND role = 'Assistant'")
     suspend fun appendAssistant(turnId: String, delta: String): Int

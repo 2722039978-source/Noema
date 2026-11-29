@@ -1,5 +1,6 @@
 package dev.noema.storage
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Insert
@@ -29,6 +30,7 @@ data class ModelProfileEntity(
     val selected: Boolean,
     val updatedAt: Long,
     val temporaryApproval: String? = null,
+    @ColumnInfo(defaultValue = "0") val supportsImages: Boolean = false,
 )
 
 @Dao
@@ -55,26 +57,49 @@ abstract class ModelProfileDao {
     protected abstract suspend fun delete(id: String): Int
 
     @Transaction
-    open suspend fun put(profile: ModelProfileEntity, expectedRevision: String?): Boolean {
+    open suspend fun put(profile: ModelProfileEntity, expectedRevision: String?): Boolean =
+        putProfile(profile, expectedRevision, activate = false)
+
+    private suspend fun putProfile(profile: ModelProfileEntity, expectedRevision: String?, activate: Boolean): Boolean {
         val current = find(profile.profileId)
         if (current?.revision != expectedRevision) return false
         if (current == null) {
             insert(profile.copy(enabled = true, selected = false))
         } else {
             if (current.origin != profile.origin) return false
-            update(profile.copy(enabled = current.enabled, selected = current.selected))
+            update(profile.copy(enabled = activate || current.enabled, selected = current.selected))
         }
         return true
     }
 
     @Transaction
-    open suspend fun moveToOrigin(previousId: String, expectedRevision: String, replacement: ModelProfileEntity): Boolean {
+    open suspend fun moveToOrigin(previousId: String, expectedRevision: String, replacement: ModelProfileEntity): Boolean =
+        replaceProfile(previousId, expectedRevision, replacement, activate = false)
+
+    private suspend fun replaceProfile(
+        previousId: String,
+        expectedRevision: String,
+        replacement: ModelProfileEntity,
+        activate: Boolean,
+    ): Boolean {
         val current = find(previousId) ?: return false
-        if (current.revision != expectedRevision || current.origin == replacement.origin ||
+        if (current.revision != expectedRevision || (!activate && current.origin == replacement.origin) ||
             replacement.profileId == previousId || find(replacement.profileId) != null
         ) return false
-        insert(replacement.copy(enabled = current.enabled, selected = current.selected))
+        insert(replacement.copy(enabled = activate || current.enabled, selected = current.selected))
         check(delete(previousId) == 1)
+        return true
+    }
+
+    @Transaction
+    open suspend fun putAndSelect(profile: ModelProfileEntity, previous: ModelProfileEntity?): Boolean {
+        val saved = if (previous != null && previous.profileId != profile.profileId) {
+            replaceProfile(previous.profileId, previous.revision, profile, activate = true)
+        } else {
+            putProfile(profile, previous?.revision, activate = true)
+        }
+        if (!saved) return false
+        check(select(profile.profileId) > 0)
         return true
     }
 

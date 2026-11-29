@@ -65,6 +65,7 @@ data class ModelCapabilities(
     val maxOutputTokens: Int,
     val supportsTools: Boolean,
     val reasoning: ReasoningSupport = ReasoningSupport.Unsupported,
+    val supportsImages: Boolean = false,
 ) {
     init {
         require(maxOutputTokens > 0 && (windowTokens == null || windowTokens > 0))

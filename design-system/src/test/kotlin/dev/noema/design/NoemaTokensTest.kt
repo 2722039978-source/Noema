@@ -12,7 +12,9 @@ class NoemaTokensTest {
     @Test
     fun fixedPaletteMatchesTheWhiteCanvasAndEffortTrack() {
         assertEquals(0xFFFFFFFF.toInt(), NoemaColors.Canvas.toArgb())
-        assertEquals(0xFFF4F4F6.toInt(), NoemaColors.Surface.toArgb())
+        assertEquals(0xFFF6F7FA.toInt(), NoemaColors.Surface.toArgb())
+        assertEquals(0xFFE6E8F0.toInt(), NoemaColors.Hairline.toArgb())
+        assertEquals(0xFFF2F4F8.toInt(), NoemaColors.UserMessage.toArgb())
         assertEquals(0xFF0E0F12.toInt(), NoemaColors.Ink.toArgb())
         assertEquals(0xFF1346C9.toInt(), NoemaColors.EffortStart.toArgb())
         assertEquals(0xFF735BF5.toInt(), NoemaColors.EffortMid.toArgb())
@@ -20,6 +22,22 @@ class NoemaTokensTest {
         assertEquals(48.dp, NoemaSpacing.TouchTarget)
         assertEquals(36.dp, NoemaSpacing.EffortRail)
         assertEquals(32.dp, NoemaSpacing.CompactEffortRail)
+    }
+
+    @Test
+    fun statusTonesUseTheFixedBackgroundAndForegroundPairs() {
+        val expected = mapOf(
+            StatusTone.Active to (0xFFEEF0FF to 0xFF4338CA),
+            StatusTone.Ready to (0xFFEAF7EF to 0xFF14613B),
+            StatusTone.Pending to (0xFFFFF6E5 to 0xFF8A5300),
+            StatusTone.Danger to (0xFFFDECEF to 0xFFA72C3B),
+            StatusTone.Neutral to (0xFFF1F2F6 to 0xFF4A4E59),
+        )
+        assertEquals(StatusTone.entries.toSet(), expected.keys)
+        expected.forEach { (tone, pair) ->
+            assertEquals(tone.name, pair.first.toInt(), tone.background.toArgb())
+            assertEquals(tone.name, pair.second.toInt(), tone.foreground.toArgb())
+        }
     }
 
     @Test

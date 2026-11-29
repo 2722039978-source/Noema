@@ -21,10 +21,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import dev.noema.design.IconGlyph
 import dev.noema.design.NoemaColors
+import dev.noema.design.NoemaIcon
 import dev.noema.design.NoemaSpacing
 import dev.noema.design.NoemaTypography
 
@@ -47,7 +50,12 @@ internal fun ConnectionOverview(
 }
 
 @Composable
-internal fun SettingsPage(title: String, onBack: () -> Unit, body: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsPage(
+    title: String,
+    onBack: () -> Unit,
+    footer: (@Composable ColumnScope.() -> Unit)? = null,
+    body: @Composable ColumnScope.() -> Unit,
+) {
     Column(
         Modifier.fillMaxSize().background(NoemaColors.Canvas).windowInsetsPadding(WindowInsets.safeDrawing),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -56,15 +64,25 @@ internal fun SettingsPage(title: String, onBack: () -> Unit, body: @Composable C
             Modifier.widthIn(max = NoemaSpacing.ReadingWidth).fillMaxWidth().heightIn(min = 56.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = "返回" }) { NavIcon(NavShape.Back) }
-            Text(title, style = NoemaTypography.Title)
+            IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = "返回" }) {
+                IconGlyph(NoemaIcon.ArrowBack)
+            }
+            Text(title, Modifier.semantics { heading() }, style = NoemaTypography.Title, color = NoemaColors.Ink)
         }
         HorizontalDivider(color = NoemaColors.Hairline)
         Column(
-            Modifier.widthIn(max = NoemaSpacing.ReadingWidth).fillMaxWidth().verticalScroll(rememberScrollState())
+            Modifier.weight(1f).widthIn(max = NoemaSpacing.ReadingWidth).fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(NoemaSpacing.Content),
             verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Content),
             content = body,
         )
+        if (footer != null) {
+            HorizontalDivider(color = NoemaColors.Hairline)
+            Column(
+                Modifier.widthIn(max = NoemaSpacing.ReadingWidth).fillMaxWidth().padding(NoemaSpacing.Content),
+                verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
+                content = footer,
+            )
+        }
     }
 }

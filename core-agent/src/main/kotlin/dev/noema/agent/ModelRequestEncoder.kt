@@ -8,7 +8,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.util.Base64
 import java.util.UUID
@@ -17,6 +16,8 @@ import java.util.UUID
 fun interface ModelAttachmentReader {
     fun read(scope: SessionScope, attachment: ModelAttachment): ByteArray?
 }
+
+internal class ModelContinuationException(message: String) : IllegalArgumentException(message)
 
 class ModelRequestEncoder(
     private val attachmentReader: ModelAttachmentReader = ModelAttachmentReader { _, _ -> null },
@@ -118,20 +119,22 @@ class ModelRequestEncoder(
     }
 
     private fun chatMessages(draft: ModelRequestDraft, retained: Map<Int, JsonArray>) = buildJsonArray {
+        val deepSeek = draft.profile.protocol == LlmProtocol.DeepSeekChat
+        val latestUserIndex = draft.messages.indexOfLast { it is ModelMessage.User }
         var assistantOrdinal = 0
-        for (message in draft.messages) add(when (message) {
+        for ((index, message) in draft.messages.withIndex()) add(when (message) {
             is ModelMessage.System -> role("system", JsonPrimitive(message.text))
             is ModelMessage.User -> role("user", userContent(draft, message, "text"))
             is ModelMessage.Assistant -> buildJsonObject {
                 val reasoning = retained[assistantOrdinal++]
                 put("role", "assistant")
                 put("content", message.text?.let(::JsonPrimitive) ?: JsonNull)
-                if (draft.profile.protocol == LlmProtocol.DeepSeekChat && draft.tools.isNotEmpty()) {
-                    val value = (reasoning?.singleOrNull() as? JsonPrimitive)?.contentOrNull
-                    if ((draft.effective as? EffectiveReasoning.DeepSeekThinking)?.enabled == true) {
-                        require(value != null) { "DeepSeek thinking history is unavailable; start a new protocol session" }
+                if (deepSeek && index > latestUserIndex && message.calls.isNotEmpty()) {
+                    val value = (reasoning?.singleOrNull() as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    if ((draft.effective as? EffectiveReasoning.DeepSeekThinking)?.enabled == true && value.isNullOrEmpty()) {
+                        throw ModelContinuationException("DeepSeek tool reasoning is unavailable in the current protocol session")
                     }
-                    value?.let { put("reasoning_content", it) }
+                    if (draft.tools.isNotEmpty() && value != null) put("reasoning_content", value)
                 }
                 if (message.calls.isNotEmpty()) put("tool_calls", JsonArray(message.calls.map { call ->
                     buildJsonObject {
@@ -262,15 +265,16 @@ class ModelRequestEncoder(
     @Synchronized
     private fun continuationGroups(draft: ModelRequestDraft): Map<Int, JsonArray> {
         val ref = draft.continuationRef ?: return emptyMap()
-        require(ref.profile == draft.profile && ref.scope == draft.scope && ref.protocolSessionId == draft.protocolSessionId)
-        val stored = requireNotNull(continuations[ref.ref]?.takeIf { it.ref == ref }) {
-            "Provider continuation unavailable; start a new protocol session"
+        if (ref.profile != draft.profile || ref.scope != draft.scope || ref.protocolSessionId != draft.protocolSessionId) {
+            throw ModelContinuationException("Provider continuation does not match the current profile, scope, or session")
         }
+        val stored = continuations[ref.ref]?.takeIf { it.ref == ref }
+            ?: throw ModelContinuationException("Provider continuation is unavailable in the current protocol session")
         val messages = draft.messages.filterIsInstance<ModelMessage.Assistant>()
         return stored.groups.associate { group ->
             val message = messages.getOrNull(group.ordinal)
-            require(message?.calls?.map { it.callId } == group.callIds) {
-                "Provider continuation does not match the assistant turn"
+            if (message?.calls?.map { it.callId } != group.callIds) {
+                throw ModelContinuationException("Provider continuation does not match the assistant turn")
             }
             group.ordinal to group.blocks
         }

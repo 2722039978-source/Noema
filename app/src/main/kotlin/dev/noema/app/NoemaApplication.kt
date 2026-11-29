@@ -24,6 +24,7 @@ class NoemaApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         UserTaskForegroundService.clearStaleApprovalNotices(this)
+        applicationScope.launch(Dispatchers.IO) { CameraPhoto.clearStale(this@NoemaApplication) }
     }
 
     private val applicationScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())

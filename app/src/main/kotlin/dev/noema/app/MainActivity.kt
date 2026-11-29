@@ -12,6 +12,7 @@ import dev.noema.design.NoemaTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        preferHighestRefreshRate()
         useNoemaEdgeToEdge()
         val app = application as NoemaApplication
         openTaskNotice(intent, app)
@@ -36,6 +37,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        preferHighestRefreshRate()
         (application as NoemaApplication).foregroundActivity = this
     }
 

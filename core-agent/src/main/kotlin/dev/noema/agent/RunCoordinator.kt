@@ -258,6 +258,10 @@ class RunCoordinator<S : SessionScope>(
                         change(AgentTurnState.Failed(RunFailure.Protocol, "模型工具调用别名或标识无效"))
                         return
                     }
+                    if (nextContinuation == null && (request.effective as? EffectiveReasoning.DeepSeekThinking)?.enabled == true) {
+                        change(AgentTurnState.Paused(PauseReason.ModelContinuationUnavailable, ResumeStage.Reasoning, null))
+                        return
+                    }
                     if (callCount + calls.size > MAX_CALLS) {
                         change(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Tooling, null))
                         return
@@ -329,15 +333,17 @@ class RunCoordinator<S : SessionScope>(
                     ApprovalAnswer.Rejected -> pauseForPreparation(PauseReason.MissingGrant)
                     ApprovalAnswer.Approved -> {
                         change(AgentTurnState.Reasoning(prompt.attempt, prompt.effort))
-                        val authorized = driver.prepare(prompt, prepared.challenge.id) as? ModelPreparation.Ready
-                            ?: return pauseForPreparation(PauseReason.MissingGrant)
-                        val ready = authorized.request
+                        val ready = when (val authorized = driver.prepare(prompt, prepared.challenge.id)) {
+                            is ModelPreparation.Ready -> authorized.request
+                            is ModelPreparation.Pause -> return pauseForPreparation(authorized.reason)
+                            is ModelPreparation.Ask -> return pauseForPreparation(PauseReason.MissingGrant)
+                        }
                         val egress = ready.egress
                         if (modelEgressPermission(scope, ready.profile, egress.requestId, egress.sourceRefs,
                                 egress.bodyDigest, epoch) != request) {
                             return pauseForPreparation(PauseReason.MissingGrant)
                         }
-                        authorized.request
+                        ready
                     }
                 }
             }

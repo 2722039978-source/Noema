@@ -25,6 +25,7 @@ import dev.noema.agent.ReasoningEffort
 import dev.noema.agent.ResumeStage
 import dev.noema.agent.RunCheckpoint
 import dev.noema.agent.ScopedEvent
+import dev.noema.agent.httpsOrigin
 import dev.noema.skills.ChangeKind
 import dev.noema.skills.CardReadResult
 import dev.noema.skills.DeepLinkTarget
@@ -293,7 +294,8 @@ internal fun WorkspaceAuditRoute(
                         operation.baseVersion == null && operation.commitState != "Draft" -> "此 SAF 操作使用人工恢复"
                         else -> null
                     }, canRestoreBackup = backup != null)
-            } + calendarRecords + records, ops.count { it.baseVersion != null && it.commitState == "AppliedVerified" && it.undoState == null })
+            } + calendarRecords + records, ops.count { it.baseVersion != null && it.commitState == "AppliedVerified" && it.undoState == null },
+                modelId = turn.modelProfile?.modelId, modelOrigin = turn.modelProfile?.endpoint?.let(::httpsOrigin))
         }.getOrNull()
     }
     WorkspaceAuditScreen(

@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -29,6 +30,33 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class RoomSessionStoreTest {
+    @Test
+    fun largeImageSurvivesReopenAndCanOnlyBeReadByItsOwningTurn() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "turn-image-${UUID.randomUUID()}.db"
+        val drafts = Proxy.newProxyInstance(DraftWorkspacePort::class.java.classLoader,
+            arrayOf(DraftWorkspacePort::class.java)) { _, _, _ -> error("Draft workspace not used") } as DraftWorkspacePort
+        val expected = ByteArray(3 * 1024 * 1024) { it.toByte() }
+        val image = TurnImageInput(UUID.randomUUID().toString(), "image/jpeg", expected)
+        try {
+            val owner = withDatabase(context, name) { database ->
+                RoomPersistentSessionStore(database, drafts).openTurn(
+                    PersistentTurnInput(null, "附图", "", ReasoningEffort(), null, listOf(image)),
+                )
+            }
+            withDatabase(context, name) { database ->
+                val store = RoomPersistentSessionStore(database, drafts)
+                val attached = requireNotNull(store.conversation(owner.turn.conversationId)).turns.single().attachments.single()
+                assertEquals(image.attachment, attached)
+                assertArrayEquals(expected, store.readTurnImage(owner, attached))
+                assertNull(store.readTurnImage(SessionScope.Persistent(owner.turn.copy(runId = "wrong")), attached))
+                assertNull(store.readTurnImage(owner, attached.copy(mime = "image/png")))
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test
     fun visibleResumeAdmissionRetainsTheOriginalScopeAndNeverReplaysAnUncertainCall() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()

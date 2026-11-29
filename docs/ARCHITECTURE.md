@@ -85,7 +85,11 @@ flowchart LR
 
 工作区产物记录参与读取的真实文件标识、可核对的内容 SHA-256 和模型输入父源。发送前递归复核祖先披露策略、目录授权及文件版本，并查验当前模型和 MCP 配置与凭据。一旦停用、更换配置版本或撤权，旧轮的下一次发网被拒。模型选择只作用于后续任务。已开启的轮次继续沿用其已登记的配置身份，并逐次复查。
 
-临时对话可选择官方 HTTPS 档案。兼容档案在普通设置中逐项启用，初始关闭。授权绑定 profileId、配置版本、模型 ID、HTTPS origin、完整 endpoint 与协议。编辑、停用或撤权使既有授权失效。临时 Activity 重建时只读加载设置，当前选择驻 RAM。页面显示实际域名与服务端保留边界。临时轮只向所选模型发送文本，禁用技能、MCP、持久历史和后台重放。
+临时对话可选择官方 HTTPS 档案。兼容档案在普通设置中逐项启用，初始关闭。授权绑定 profileId、配置版本、模型 ID、HTTPS origin、完整 endpoint 与协议。编辑、停用或撤权使既有授权失效。临时 Activity 重建时只读加载设置，当前选择驻 RAM。页面显示实际域名与服务端保留边界。临时轮可向所选模型发送文本或本轮显式添加的图片。技能、MCP、持久历史和后台重放保持禁用。
+
+**图片入口。** 系统 Photo Picker 逐项提供读取权限，每轮最多 4 张。系统相机只收到应用私有 `cacheDir/conversation-camera/` 的本次 FileProvider URI。回调后读取并重新编码，随后撤销 URI 授权，覆写并删除缓存文件。进程启动会清理上次未回收的相机缓存。图片缩放至长边最多 2048 px，重编码为 JPEG 或 PNG 以去除原始元数据，每张上限 4 MiB。普通图片与所属轮次在 Room 同一事务保存，历史只加载缩略图引用。临时图片字节只保留在会话内存，重置和关闭时释放。旧模型配置升级后默认关闭图片输入，按能力显式开启。 [Android Photo Picker](https://developer.android.com/training/data-storage/shared/photopicker) · [Activity Result Contracts](https://developer.android.com/reference/kotlin/androidx/activity/result/contract/ActivityResultContracts)
+
+附件引用绑定输入轮与资料来源。`ModelAttachmentReader` 只读取该轮已登记的转码快照，`ModelDisclosureScope` 核对来源和目标配置，OkHttp 复算包含图片字节的请求摘要并消费当前轮许可。图片数据只参与本轮和本轮工具续跑。后续同模型可参考公开答复，答复继承图片只向该模型披露的约束。对话中仍可在本地查看已有图片。
 
 | 协议与实际请求 | Light / Standard / High / Ultra 的有效参数 |
 |---|---|
@@ -96,13 +100,17 @@ flowchart LR
 
 DeepSeek 推荐 `deepseek-flash` 和 `deepseek-v4-pro`。`deepseek-chat` 与 `deepseek-reasoner` 显示迁移提示。官方 HTTPS 主机上的 `/v1` 与 `/v1/chat/completions` 在本地规范化至 `/chat/completions`。有查询、片段、用户信息或自定义端口的输入会被拒。 [DeepSeek API](https://api-docs.deepseek.com/)
 
+所有模型请求以 Noema 身份系统提示开头，其中携带实际请求的模型 ID。启用推理与工具的 DeepSeek 官方 Chat 请求把已完成的文本问答作为用户级参考上下文串入。当前轮工具调用保留官方协议要求的原生 assistant/tool 配对，以及同一轮内存续传字段。协议参数编码失败与工具续传缺失分别提示，授权失败仍使用原来的授权状态。 [DeepSeek 思考模式与工具调用](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)
+
 共用输入为 `effortPermille`（0…1000，拖动连续、传输取最近千分位）。分界是 250、560、840，等于分界归入高一档。四个快捷定位为 120、420、720、1000。默认初值 Standard=420。每份能力档案给出完整的四档有效值或 fixed/unsupported、`windowTokens`、输出上限、工具支持、协议版本。L3-3 和思考胶囊详情可读出实际参数。拖动只改下一次提交，不能改写在跑请求。
 
 手工预算普通模式设 `L=1024`、`H=min(profile.maxThinking, max_tokens-reservedAnswer)`，候选 `reservedAnswer=1024`。H≥L 时发送 `L+floor((H-L)*effortPermille/1000)`。H<L 时先请求调整输出预算或换模型，绝不发送无效字段。本期不启用放宽上限的手工 interleaved 模式。例如 max_tokens=8192、模型上限≥7168、滑块 500，预算为 4096。UI 分别显示请求档与有效档，供应商档数较少时保留连续手感。
 
 SSE 按 UTF-8 增量解码，支持 LF/CRLF/CR、BOM、多行 data 拼接、注释心跳、任意网络拆包和相邻事件。空行分帧，保持 event/id，逐次请求限制单帧 1 MiB、单工具参数 128 KiB。截断、溢出和坏 JSON 产生有类型错误。OpenAI Responses 识别 text delta、按 item/call ID 拼参数、completed/failed/incomplete。Chat 按 choice/tool index 拼参数，核对 finish_reason 与该端点的流结束标记（标准 Chat 为 `[DONE]`）。Anthropic 按 block index 收 text_delta 和 input_json_delta.partial_json，检查 message_stop 与 stop_reason。遇到 length、max_tokens 或过滤终止，保留截断状态，绝不执行半截调用。只有厂商成功终止且参数全部匹配 Schema 才提交 Tooling。模型 SSE 默认重新发起安全请求，不把本地 seq 当作厂商续传游标。 [OpenAI 流式响应](https://developers.openai.com/api/docs/guides/streaming-responses) · [Anthropic 流式事件](https://platform.claude.com/docs/en/build-with-claude/streaming)
 
-思考胶囊的数据源是公开推理摘要（厂商明确支持时）、实际阶段、工具名与单调时钟耗时。原始私有推理不进入 UI、Room、日志和摘要。厂商要求原样续传的签名块、加密项或 DeepSeek 工具历史只在同一 origin、同一协议会话的易失缓冲中原样回传。压缩或进程死亡导致必需续传项丢失时结束旧协议会话，从公开任务摘要、已核验回执重新开请求。存在未对账副作用时先暂停。
+思考胶囊的数据源是公开推理摘要（厂商明确支持时）、实际阶段、工具名与单调时钟耗时。思考胶囊及整轮审计显示本轮锁定的模型 ID 与 HTTPS 目的域。原始私有推理不进入 UI、Room、日志和摘要。厂商要求原样续传的签名块、加密项或 DeepSeek 工具历史只在同一 origin、同一协议会话的易失缓冲中原样回传。压缩或进程死亡导致必需续传项丢失时结束旧协议会话。存在未对账副作用时先暂停。
+
+普通和临时窗口在创建及恢复前台时请求当前物理分辨率所支持的最高刷新率。星尘跟随原生帧时钟。文本流按约 16 ms 聚合同类显示事件，遇到状态或终态先发布累积文本。AndroidX ProfileInstaller 安装随包的 ART 基准配置。 [窗口的首选显示模式](https://developer.android.com/reference/android/view/WindowManager.LayoutParams#preferredDisplayModeId) · [AndroidX ProfileInstaller](https://developer.android.com/jetpack/androidx/releases/profileinstaller)
 
 ## 5. 上下文、凭据与前台运行
 
@@ -111,6 +119,8 @@ SSE 按 UTF-8 增量解码，支持 LF/CRLF/CR、BOM、多行 data 拼接、注�
 **API Key（D5）。** Android Keystore 生成不可导出的 AES-256-GCM 包装密钥。API 26–30 检查 KeyInfo.isInsideSecureHardware，31+ 接受已证实的 TEE/StrongBox securityLevel。优先可用的 StrongBox（28+），失败可尝试 TEE 并重新核验。每次加密由 Keystore 生成新 IV，AAD 绑定 profileId、origin、用途与版本。仅 IV、密文和版本写入应用私有 noBackupFilesDir，应用设置 allowBackup=false，并排除备份和迁移。HTTP 鉴权在主应用内按次解密，释放引用，禁请求日志、剪贴板和异常回显。普通厂商 API token 是须发给服务器的字节串，Keystore 持有的是加密密钥。硬件保护无法证实时弹窗明示风险，由用户选 MemoryOnly（仅本次 RAM）或 DebugDegraded（另一个不可导出 Android Keystore 密钥，允许软件级保护）。降级需在可信窗口单独确认，使用独立密钥别名并显示当前保护模式。重新录入时可直接选择仅在内存使用。同一绑定若有持久化记录，先以无秘密的停用标记原子替换旧密文并回读，再启用新 RAM Key。停用核验失败时提示实际状态，新 Key 不生效。软件 Keystore 也失效时提示原因，由用户明确选择内存。 [Android Keystore](https://developer.android.com/privacy-and-security/keystore) · [KeyInfo](https://developer.android.com/reference/android/security/keystore/KeyInfo) · [AtomicFile](https://developer.android.com/reference/android/util/AtomicFile)
 
 模型和 MCP 每次发送检查当前凭据绑定及凭据快照的有效性。更换或移除凭据时，已取得的旧快照随即作废。
+
+模型配置页将「保存并启用」提交到同一个 Room 事务。输入新 Key 或切换 HTTPS origin 时，先写入独立凭据绑定，再提交新配置与激活选择。事务未提交时保留原配置及其凭据，提交后清理旧绑定。硬件保护不可用时按现有可信确认流程选择存储方式。
 
 **前台宿主（D3）。** 从可见 Activity 的用户动作启动。API 26+ 建通知渠道并及时 startForeground。28+ 声明基础 FOREGROUND_SERVICE，34+ 声明实际服务类型和对应权限。用户启动的通用长任务使用有真实用途说明的 specialUse 与 FOREGROUND_SERVICE_SPECIAL_USE，Manifest 用 PROPERTY_SPECIAL_USE_FGS_SUBTYPE 描述用户可见的 Agent 任务，按分发渠道声明/审核。仅 full 在用户发起抓帧时单独取得 MediaProjection 同意并启用 mediaProjection FGS，退出捕获立即释放。首版 Agent 运行宿主仅声明 specialUse，抓帧服务单独声明 mediaProjection。启动受限、类型不适用或失去运行资格时落安全检查点，退回前台继续。不循环拉活、不在开机广播中启动任务。结束即取消常驻通知。 [前台服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types) · [Android 15 行为变化](https://developer.android.com/about/versions/15/behavior-changes-15)
 
@@ -126,7 +136,7 @@ SSE 按 UTF-8 增量解码，支持 LF/CRLF/CR、BOM、多行 data 拼接、注�
 
 适配时按锁定构件核对 Aalto 的 `com.fasterxml.aalto.stax.InputFactoryImpl`、`OutputFactoryImpl`、`EventFactoryImpl`。对实际按名称查找的工厂分别用精确的 `-keep class <FQCN> { public <init>(); }`。同步核对重定位后的 XMLInputFactory/XMLOutputFactory/XMLEventFactory 绑定键。实际使用的 TypeSystemHolder 及其 typeSystem 入口和 schema 实现的反射构造器逐项纳入 consumer rules，`.xsb` 由打包资源规则保留。验收分别触发建、写、关、重开四段，检查是否有工厂找不到、类冲突或 schema handle 丢失。 [适配项目的工厂绑定](https://github.com/centic9/poi-on-android/blob/master/poitest/src/main/java/org/dstadler/poiandroidtest/poitest/MainActivity.java)
 
-FileProvider 配置 `exported=false`、`grantUriPermissions=true`，只映射 `filesDir/exports/verified/`。ACTION_VIEW 携 `FLAG_GRANT_READ_URI_PERMISSION` 与对应 ClipData，三种 MIME 后缀分别为 presentationml.presentation、wordprocessingml.document、spreadsheetml.sheet，统一前缀为 `application/vnd.openxmlformats-officedocument.`。导出时重新校验摘要，不把草稿、基线或整个 filesDir 暴露给接收应用。
+FileProvider 配置 `exported=false`、`grantUriPermissions=true`。Office 打开只从 `filesDir/exports/verified/` 生成 URI，另有单独的私有相机缓存路径。Office 的 ACTION_VIEW 携 `FLAG_GRANT_READ_URI_PERMISSION` 与对应 ClipData，三种 MIME 后缀分别为 presentationml.presentation、wordprocessingml.document、spreadsheetml.sheet，统一前缀为 `application/vnd.openxmlformats-officedocument.`。导出时重新校验摘要。
 
 ### 本地签名与设备验收
 
