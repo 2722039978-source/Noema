@@ -10,6 +10,8 @@ import dev.noema.agent.ModelProfile
 import dev.noema.agent.LlmProtocol
 import dev.noema.agent.DeliveryOutcome
 import dev.noema.agent.JournalUpdate
+import dev.noema.agent.JournalEntry
+import dev.noema.agent.ModelMessage
 import dev.noema.agent.PauseReason
 import dev.noema.agent.ResumeStage
 import dev.noema.agent.RunCheckpoint
@@ -19,6 +21,12 @@ import dev.noema.skills.SessionScope
 import dev.noema.skills.TurnRef
 import dev.noema.storage.RamTurnJournal
 import dev.noema.storage.StoredJournalEntry
+import dev.noema.storage.StoredConversation
+import dev.noema.storage.StoredTurn
+import dev.noema.skills.SkillFailureCode
+import dev.noema.skills.SkillKey
+import dev.noema.skills.SkillResult
+import dev.noema.skills.ToolEffectState
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.awaitCancellation
@@ -142,10 +150,64 @@ class ConversationRuntimeTest {
             attachments = listOf(ModelAttachment("photo", "image/png", setOf("turn-image:photo"))))
         val transcript = ConversationTranscript(owner.turn.conversationId, "图片", listOf(turn), turn.effort, 0L)
         try {
-            val (input, answer) = runtime.textHistory(transcript, profile, disclosure).single().messages
+            val (input, answer) = runtime.textHistory(transcript, disclosure).single().messages
             assertTrue(disclosure.revalidateSources(answer.sourceRefs))
             assertTrue(disclosure.canRequestExternalDisclosure(input.sourceRefs))
             assertFalse(disclosure.canRequestExternalDisclosure(answer.sourceRefs))
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun theRoomProjectionRetainsInterruptedAndEmptyTurnsAcrossModelAndMemoryChanges() = runBlocking {
+        val runtime = ConversationRuntime(temporary = false, parent = this)
+        val previous = ModelProfile("deepseek", "1", "deepseek-flash",
+            URI("https://api.deepseek.com/chat/completions"), LlmProtocol.DeepSeekChat)
+        val next = ModelProfile("openai", "2", "gpt-5.4-mini",
+            URI("https://api.openai.com/v1/responses"), LlmProtocol.OpenAiResponses)
+        val owner = SessionScope.Persistent(TurnRef("same", "next", "run-next"))
+        val disclosure = ModelDisclosureScope(owner, next, activeEpoch = { 1L })
+        val first = SessionScope.Persistent(TurnRef("same", "old-1", "run-old-1"))
+        val second = SessionScope.Persistent(TurnRef("same", "old-2", "run-old-2"))
+        val interrupted = AgentTurnState.Paused(PauseReason.ProcessDeath, ResumeStage.Executing, null)
+        val failure = SkillResult.Failure(SkillFailureCode.InvalidArguments, "横坐标超出范围",
+            ToolEffectState.NotDispatched, modelSafe = true)
+        val journal = listOf(
+            AgentEvent.AssistantText("已打开地图并创建文件。"),
+            AgentEvent.StateChanged(AgentTurnState.Tooling("write", SkillKey("workspace.write", "1", "a".repeat(64)))),
+            AgentEvent.ToolTiming("write", 90, "index.html: 已写入"),
+            AgentEvent.EffectRecorded("write", "verified-write"),
+            AgentEvent.ToolFailed("tap", failure, "cua.tap"),
+            AgentEvent.StateChanged(interrupted),
+        ).mapIndexed { index, event ->
+            StoredJournalEntry(JournalEntry(first.turn, index + 1L, 20, event), 20)
+        }
+        val image = ModelAttachment("old-image", "image/jpeg", setOf("photo:old"))
+        val stored = StoredConversation("same", "多轮", 20, listOf(
+            StoredTurn(first, "查看地图并写入", ReasoningEffort(), previous, RunCheckpoint(first, interrupted, null),
+                journal, emptyList(), listOf(image), memorySnapshotId = "old-memory"),
+            StoredTurn(second, "更改目的地", ReasoningEffort(), previous,
+                RunCheckpoint(second, AgentTurnState.Delivered(DeliveryOutcome.Completed, emptyList()), null),
+                emptyList(), emptyList()),
+        ))
+        try {
+            val history = runtime.textHistory(stored.toTranscript(), disclosure)
+            assertEquals(2, history.size)
+            assertTrue(history.none { it.essential })
+            val messages = history.flatMap { it.messages }
+            val input = messages[0] as ModelMessage.User
+            assertEquals("查看地图并写入\n[此轮附带 1 张图片]", input.text)
+            assertTrue(input.attachments.isEmpty())
+            val answer = (messages[1] as ModelMessage.Assistant).text.orEmpty()
+            assertTrue(answer.contains("已打开地图并创建文件。"))
+            assertTrue(answer.contains("workspace.write(index.html: 已写入)"))
+            assertTrue(answer.contains("cua.tap(失败：横坐标超出范围)"))
+            assertTrue(answer.contains("本轮暂停：应用进程中断"))
+            assertEquals("更改目的地", (messages[2] as ModelMessage.User).text)
+            assertEquals("[本轮无助手正文]", (messages[3] as ModelMessage.Assistant).text)
+            assertTrue(disclosure.revalidateSources(messages.flatMap { it.sourceRefs }.toSet()))
+            assertFalse(disclosure.canRequestExternalDisclosure(messages[1].sourceRefs))
         } finally {
             runtime.close()
         }

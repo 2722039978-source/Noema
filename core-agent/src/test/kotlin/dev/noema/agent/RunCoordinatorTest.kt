@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -394,6 +395,186 @@ class RunCoordinatorTest {
         assertEquals(0, fixture.permissionCount)
         assertEquals(0, fixture.dispatchCount)
         assertFalse(fixture.journal.entries.any { (it.event as? AgentEvent.StateChanged)?.state is AgentTurnState.Tooling })
+        assertEquals(tool.key.skillId, fixture.journal.entries.map { it.event }.filterIsInstance<AgentEvent.ToolFailed>().single().skillId)
+    }
+
+    @Test
+    fun pausesAfterThreeConsecutiveEqualActionsAndObservations() = runBlocking {
+        val fixture = Fixture { request ->
+            val attempt = request.requestId.substringAfterLast('-').toInt()
+            val fields = if (attempt % 2 == 0) listOf("x" to JsonPrimitive(1), "y" to JsonPrimitive(2))
+            else listOf("y" to JsonPrimitive(2), "x" to JsonPrimitive(1))
+            flowOf(LlmStreamEvent.Completed(listOf(call.copy(callId = "call-$attempt", arguments = JsonObject(fields.toMap())))))
+        }
+        val run = fixture.coordinator(this)
+
+        requireNotNull(run.start(input)).join()
+
+        assertEquals(3, fixture.dispatchCount)
+        assertEquals(3, fixture.requestCount)
+        assertEquals(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Tooling, null), run.status.value.state)
+    }
+
+    @Test
+    fun changingObservationAllowsTheSameActionToRevisitAnEarlierScreen() = runBlocking {
+        val fixture = Fixture { request ->
+            val attempt = request.requestId.substringAfterLast('-').toInt()
+            val calls = if (attempt < 6) listOf(call.copy(callId = "call-$attempt")) else emptyList()
+            flowOf(LlmStreamEvent.Completed(calls))
+        }
+        fixture.performTool = { current ->
+            val baseline = fixture.successFor(current)
+            val page = current.callId.substringAfterLast('-').toInt() % 2
+            baseline.copy(modelResult = baseline.modelResult.copy(observationFingerprint = "page-$page"))
+        }
+        val run = fixture.coordinator(this)
+
+        requireNotNull(run.start(input)).join()
+
+        assertEquals(5, fixture.dispatchCount)
+        assertEquals(6, fixture.requestCount)
+        assertTrue(run.status.value.state is AgentTurnState.Delivered)
+    }
+
+    @Test
+    fun customIntentIgnoresRotatingSnapshotIdsAndComparesTheProvidedObservation() = runBlocking {
+        val fixture = Fixture { request ->
+            val attempt = request.requestId.substringAfterLast('-').toInt()
+            val args = JsonObject(mapOf("snapshotId" to JsonPrimitive("snapshot-$attempt")))
+            flowOf(LlmStreamEvent.Completed(listOf(call.copy(callId = "call-$attempt", arguments = args))))
+        }
+        fixture.repeatIntent = "same-action-on-target"
+        fixture.performTool = { current ->
+            val baseline = fixture.successFor(current)
+            baseline.copy(modelResult = baseline.modelResult.copy(facts = "snapshot-id:${current.callId}",
+                observationFingerprint = "same-content"))
+        }
+        val run = fixture.coordinator(this)
+
+        requireNotNull(run.start(input)).join()
+
+        assertEquals(3, fixture.dispatchCount)
+        assertEquals(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Tooling, null), run.status.value.state)
+    }
+
+    @Test
+    fun statusOnlyRepliesForACustomActionDoNotPretendToObserveTheScreen() = runBlocking {
+        val fixture = Fixture { request ->
+            val attempt = request.requestId.substringAfterLast('-').toInt()
+            val calls = if (attempt < 5) listOf(call.copy(callId = "call-$attempt")) else emptyList()
+            flowOf(LlmStreamEvent.Completed(calls))
+        }
+        fixture.repeatIntent = "swipe-on-target"
+        fixture.performTool = { current ->
+            val baseline = fixture.successFor(current)
+            baseline.copy(modelResult = baseline.modelResult.copy(facts = "手势已送达，请重新观察"))
+        }
+        val run = fixture.coordinator(this)
+
+        requireNotNull(run.start(input)).join()
+
+        assertEquals(4, fixture.dispatchCount)
+        assertTrue(run.status.value.state is AgentTurnState.Delivered)
+    }
+
+    @Test
+    fun followUpsAreModelOnlyAndAppearAfterEveryToolReplyInTheGroup() = runBlocking {
+        val second = call.copy(callId = "second")
+        val attachment = ModelAttachment("ram-only-image", "image/jpeg", setOf("approved-image-source"))
+        val followUp = ModelMessage.User("现场画面", emptySet(), listOf(attachment))
+        val fixture = Fixture { request ->
+            if (request.messages == listOf(input)) flowOf(LlmStreamEvent.Completed(listOf(call, second)))
+            else {
+                assertEquals(listOf(
+                    ModelMessage.ToolReply(call.callId, "No events", setOf("tool-source")),
+                    ModelMessage.ToolReply(second.callId, "No events", setOf("tool-source")),
+                    followUp,
+                ), request.messages.drop(2))
+                assertTrue("approved-image-source" in request.requiredSourceRefs)
+                flowOf(LlmStreamEvent.Completed(emptyList()))
+            }
+        }
+        fixture.followUp = { callId -> followUp.takeIf { callId == call.callId } }
+        fixture.performTool = { current ->
+            val baseline = fixture.successFor(current)
+            baseline.copy(modelResult = baseline.modelResult.copy(historySummary = "界面\n已更新"))
+        }
+        val run = fixture.coordinator(this)
+
+        requireNotNull(run.start(input)).join()
+
+        assertEquals(2, fixture.requestCount)
+        assertEquals(listOf("界面 已更新", "界面 已更新"), fixture.journal.entries.map { it.event }
+            .filterIsInstance<AgentEvent.ToolTiming>().map { it.summary })
+        assertFalse(fixture.journal.entries.any { "ram-only-image" in it.event.toString() })
+        assertTrue(run.status.value.state is AgentTurnState.Delivered)
+    }
+
+    @Test
+    fun toolRepliesIncludeOnlyModelSafeFailureDetails() = runBlocking {
+        val cases = listOf(
+            SkillResult.Failure(SkillFailureCode.InvalidArguments, "请先\n刷新当前页面\u202e", ToolEffectState.NotDispatched,
+                modelSafe = true) to "请先 刷新当前页面",
+            SkillResult.Failure(SkillFailureCode.Unavailable, "private diagnostic", ToolEffectState.NotDispatched)
+                to "工具当前不可用",
+        )
+        for ((failure, expectedDetail) in cases) {
+            val fixture = Fixture { request ->
+                if (request.messages == listOf(input)) flowOf(LlmStreamEvent.Completed(listOf(call)))
+                else {
+                    assertEquals(ModelMessage.ToolReply(call.callId, expectedDetail, emptySet()), request.messages.last())
+                    flowOf(LlmStreamEvent.Completed(emptyList()))
+                }
+            }
+            fixture.result = failure
+            val run = fixture.coordinator(this)
+
+            requireNotNull(run.start(input)).join()
+
+            assertTrue(run.status.value.state is AgentTurnState.Delivered)
+        }
+    }
+
+    @Test
+    fun thirtiethModelRequestMayFinishTheTurnButTheThirtyFirstCannotStart() = runBlocking {
+        for (finishes in listOf(true, false)) {
+            val fixture = Fixture { request ->
+                val attempt = request.requestId.substringAfterLast('-').toInt()
+                val calls = if (finishes && attempt == 30) emptyList() else listOf(call.copy(callId = "call-$attempt",
+                    arguments = JsonObject(mapOf("step" to JsonPrimitive(attempt)))))
+                flowOf(LlmStreamEvent.Completed(calls))
+            }
+            val run = fixture.coordinator(this)
+
+            requireNotNull(run.start(input)).join()
+
+            assertEquals(30, fixture.requestCount)
+            assertEquals(if (finishes) 29 else 30, fixture.dispatchCount)
+            val expected = if (finishes) AgentTurnState.Delivered(DeliveryOutcome.Completed,
+                (1..29).map { "receipt-call-$it" }) else AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Reasoning, null)
+            assertEquals(expected, run.status.value.state)
+        }
+    }
+
+    @Test
+    fun fortyToolCallsFitTheTurnButAnAdditionalCallIsNeverDispatched() = runBlocking {
+        val fixture = Fixture { request ->
+            val range = when (request.requestId) {
+                "request-1" -> 1..20
+                "request-2" -> 21..40
+                else -> 41..41
+            }
+            val calls = range.map { call.copy(callId = "call-$it", arguments = JsonObject(mapOf("step" to JsonPrimitive(it)))) }
+            flowOf(LlmStreamEvent.Completed(calls))
+        }
+        val run = fixture.coordinator(this)
+
+        requireNotNull(run.start(input)).join()
+
+        assertEquals(3, fixture.requestCount)
+        assertEquals(40, fixture.resolveCount)
+        assertEquals(40, fixture.dispatchCount)
+        assertEquals(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Tooling, null), run.status.value.state)
     }
 
     private fun grant(request: PermissionRequest): PermissionDecision.Allow = PermissionDecision.Allow(
@@ -409,10 +590,12 @@ class RunCoordinatorTest {
         var requestCount = 0
         var resolveCount = 0
         var dispatchCount = 0
-        var performTool: suspend () -> SkillResult = { result }
+        var performTool: suspend (ProviderCall) -> SkillResult = { if (result is SkillResult.Success) successFor(it) else result }
         var permissionCount = 0
         var invalidations = 0
-        var boundArgsDigest = canonicalCallArguments(call.arguments).sha256
+        var boundArgsDigest: String? = null
+        var repeatIntent: String? = null
+        var followUp: (String) -> ModelMessage.User? = { null }
         var deliveryIds: List<String> = emptyList()
         var finishDelivery: suspend () -> TurnDelivery = { TurnDelivery.Verified(DeliveryOutcome.Completed, emptyList()) }
         var decide: (PermissionRequest, String?) -> PermissionDecision = { request, _ -> grant(request) }
@@ -420,6 +603,10 @@ class RunCoordinatorTest {
         private val card = SkillUiPayload.CalendarReceipt(CalendarOperation.Query, emptyList(), 0, null, CalendarOutcome.Observed, "receipt")
         var result: SkillResult = SkillResult.Success(ModelResult("No events", listOf("tool-source")),
             listOf(CardEnvelope(1, 0, card.kind, "card", 1, scope.turn.turnId, scope.turn.runId, call.callId, tool.key.skillId, card)), "receipt")
+
+        fun successFor(call: ProviderCall): SkillResult.Success = (result as SkillResult.Success).let { success ->
+            success.copy(cards = success.cards.map { it.copy(callId = call.callId) }, receiptRef = "receipt-${call.callId}")
+        }
 
         fun coordinator(parent: kotlinx.coroutines.CoroutineScope): RunCoordinator<SessionScope.Persistent> = RunCoordinator(
             scope, parent, journal, object : LlmProviderClient {
@@ -442,7 +629,7 @@ class RunCoordinatorTest {
                 override suspend fun prepare(prompt: TurnPrompt<SessionScope.Persistent>, approvalId: String?): ModelPreparation {
                     prepareModel?.let { return it(prompt, approvalId) }
                     val requestId = "request-${prompt.attempt}"
-                    val refs = prompt.messages.flatMap { it.sourceRefs }.toSet() + tool.sourceRefs
+                    val refs = modelSourceRefs(prompt.messages, listOf(tool), prompt.continuation)
                     return ModelPreparation.Ready(LlmRequest(requestId, scope, requestProfile, prompt.effort, effectiveReasoning,
                         2048, prompt.messages, listOf(tool), EgressGrantRef("grant", requestId, requestProfile.endpoint, refs, "a".repeat(64)),
                         "session", prompt.continuation))
@@ -450,13 +637,15 @@ class RunCoordinatorTest {
 
                 override suspend fun resolve(call: ProviderCall, tool: ProviderTool, scope: SessionScope.Persistent, epoch: Long): ToolPreparation {
                     resolveCount++
-                    val request = PermissionRequest(scope, PermissionSubject.Tool(call.callId, tool.key, "Read"), boundArgsDigest,
-                        "calendar:chosen", epoch, PermissionGate.Tool)
-                    return ToolPreparation.Valid(request) {
+                    val request = PermissionRequest(scope, PermissionSubject.Tool(call.callId, tool.key, "Read"),
+                        boundArgsDigest ?: canonicalCallArguments(call.arguments).sha256, "calendar:chosen", epoch, PermissionGate.Tool)
+                    return ToolPreparation.Valid(request, repeatIntent = repeatIntent) {
                         dispatchCount++
-                        performTool()
+                        performTool(call)
                     }
                 }
+
+                override fun toolFollowUp(callId: String, result: SkillResult.Success): ModelMessage.User? = followUp(callId)
 
                 override fun deliveryOperationIds(scope: SessionScope.Persistent) = deliveryIds
 

@@ -118,7 +118,8 @@ class OkHttpLlmProviderClient internal constructor(
         egress: ModelEgressGate,
         credentialProvider: ModelCredentialProvider,
         destinationPolicy: ModelDestinationPolicy = ModelDestinationPolicy(),
-    ) : this(protocol, encoder, egress, credentialProvider, destinationPolicy, null)
+        baseClient: OkHttpClient? = null,
+    ) : this(protocol, encoder, egress, credentialProvider, destinationPolicy, baseClient, setupDiagnostics = false)
 
     private val transport = HttpsTransport(baseClient)
 

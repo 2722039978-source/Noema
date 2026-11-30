@@ -22,6 +22,7 @@ import java.util.UUID
 internal class TaskForegroundHost(
     private val app: NoemaApplication,
     private val scope: CoroutineScope,
+    private val ownsInteractiveTurn: (SessionScope.Persistent) -> Boolean = { false },
     private val startService: (Activity, String) -> Boolean = UserTaskForegroundService.Companion::startFromVisible,
 ) : Application.ActivityLifecycleCallbacks {
     private class Task(
@@ -225,9 +226,9 @@ internal class TaskForegroundHost(
     }
 
     private fun pauseIfUnhosted(task: Task) {
-        if (!task.serviceRunning && !hasVisibleOwner(task.temporary) && task.run.status.value.state.noticeStage() != null) {
-            task.run.pauseForBackground()
-        }
+        if (task.serviceRunning || hasVisibleOwner(task.temporary) || task.run.status.value.state.noticeStage() == null) return
+        if ((task.owner as? SessionScope.Persistent)?.let(ownsInteractiveTurn) == true) return
+        task.run.pauseForBackground()
     }
 
     private fun Activity.matches(temporary: Boolean) =

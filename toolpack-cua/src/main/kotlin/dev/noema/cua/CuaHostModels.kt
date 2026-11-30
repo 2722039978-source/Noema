@@ -28,22 +28,36 @@ data class CuaReadiness(
 
 data class CuaEligibleTarget(val packageName: String, val label: String)
 
-/** Process-only association from an explicitly armed composer page to its first visible turn. */
+/** Process-only authorization. Only a fresh, visible registration can replace the current turn binding. */
 internal data class CuaTaskAuthorization(
     val pageId: String,
     val conversationId: String?,
     val owner: SessionScope.Persistent? = null,
     val modelBinding: String? = null,
+    private val previousRuns: Set<String> = emptySet(),
 ) {
-    fun bind(pageId: String, conversationId: String?, turn: SessionScope.Persistent, modelBinding: String? = null): CuaTaskAuthorization? =
-        if (owner == null && pageId == this.pageId && conversationId == this.conversationId &&
-            (conversationId == null || conversationId == turn.turn.conversationId) && modelBinding == this.modelBinding
-        ) copy(owner = turn) else null
+    fun bind(
+        pageId: String, conversationId: String?, turn: SessionScope.Persistent, modelBinding: String? = null,
+    ): CuaTaskAuthorization? {
+        if (pageId.isBlank() || modelBinding?.isBlank() == true) return null
+        val turnConversation = turn.turn.conversationId
+        if (owner == null) {
+            if (pageId != this.pageId || conversationId != this.conversationId || modelBinding != this.modelBinding ||
+                (conversationId != null && conversationId != turnConversation)
+            ) return null
+            return copy(conversationId = turnConversation, owner = turn)
+        }
+        if (conversationId != this.conversationId || turnConversation != this.conversationId ||
+            turn.turn.runId == owner.turn.runId || turn.turn.runId in previousRuns
+        ) return null
+        return copy(pageId = pageId, owner = turn, modelBinding = modelBinding, previousRuns = previousRuns + owner.turn.runId)
+    }
 
     fun owns(scope: SessionScope): Boolean = owner == scope
 }
 
 data class CuaPoint(val x: Int, val y: Int)
+internal val CuaPoint.normalized get() = x in 0..1000 && y in 0..1000
 enum class CuaSwipeDirection { Up, Down, Left, Right }
 enum class CuaSystemAction { Back, Home }
 
@@ -51,11 +65,28 @@ sealed interface CuaOperation {
     data object LaunchTarget : CuaOperation
     data object Observe : CuaOperation
     data class Tap(val nodeRef: String?, val point: CuaPoint?) : CuaOperation {
-        init { require((nodeRef == null) != (point == null)) }
+        init { require((nodeRef == null) != (point == null) && point?.normalized != false) }
     }
-    data class Swipe(val direction: CuaSwipeDirection, val nodeRef: String?) : CuaOperation
-    class InputText(val nodeRef: String, val value: String) : CuaOperation
+    data class Swipe(
+        val direction: CuaSwipeDirection? = null, val nodeRef: String? = null,
+        val start: CuaPoint? = null, val end: CuaPoint? = null,
+    ) : CuaOperation {
+        init {
+            require(if (direction != null) start == null && end == null
+                else nodeRef == null && start?.normalized == true && end?.normalized == true && start != end)
+        }
+    }
+    class InputText(val nodeRef: String?, val value: String, val point: CuaPoint? = null) : CuaOperation {
+        init { require((nodeRef == null) != (point == null) && point?.normalized != false) }
+    }
     data class SystemAction(val action: CuaSystemAction) : CuaOperation
+}
+
+internal val CuaOperation.nodeRef: String? get() = when (this) {
+    is CuaOperation.Tap -> nodeRef
+    is CuaOperation.Swipe -> nodeRef
+    is CuaOperation.InputText -> nodeRef
+    else -> null
 }
 
 data class CuaStepRequest(
@@ -64,6 +95,8 @@ data class CuaStepRequest(
     val operation: CuaOperation,
     val owner: SessionScope.Persistent,
     val epoch: Long,
+    val modelBinding: String? = null,
+    val captureImage: Boolean = true,
     val callerActive: () -> Boolean,
 )
 
@@ -79,7 +112,10 @@ data class CuaStepResult(
     val reason: CuaBlockReason? = null,
 )
 
-data class CuaToolReceipt(val result: CuaStepResult, val record: CuaAuditRecord?)
+/** JPEG bytes belong only to the in-memory tool invocation. Audit records contain the sanitized tree. */
+data class CuaToolReceipt(
+    val result: CuaStepResult, val record: CuaAuditRecord?, val screenshotJpeg: ByteArray? = null,
+)
 
 data class CuaAuditRecord(
     val snapshotId: String,

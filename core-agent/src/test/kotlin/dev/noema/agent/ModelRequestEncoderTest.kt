@@ -12,7 +12,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.URI
 
@@ -112,6 +114,116 @@ class ModelRequestEncoderTest {
         assertThrows(IllegalArgumentException::class.java) { wire(continued) }
     }
 
+    @Test fun deepSeekStartsASeparateReasoningSubturnAfterImageUserMessage() {
+        val reasoning = EffectiveReasoning.DeepSeekThinking(true, "high")
+        val privateBlocks = JsonArray(listOf(JsonPrimitive("earlier reasoning")))
+        val initial = draft(LlmProtocol.DeepSeekChat, reasoning)
+        val ref = requireNotNull(encoder.retainContinuation(initial.granted(), privateBlocks, listOf(call)))
+        val image = ModelAttachment("shot", "image/jpeg", setOf("shot-source"))
+        val imageEncoder = ModelRequestEncoder { owner, attachment ->
+            byteArrayOf(1, 2, 3).takeIf { owner == scope && attachment == image }
+        }
+        val screenshot = ModelMessage.User("现场画面", setOf("shot-source"), listOf(image))
+        val messages = listOf(input, assistant(call), reply(call), screenshot)
+        val next = draft(LlmProtocol.DeepSeekChat, reasoning, messages, ref)
+
+        val wire = wire(next, imageEncoder).getValue("messages").jsonArray.map { it.jsonObject }
+
+        assertEquals(listOf("user", "assistant", "tool", "user"), wire.map { it.getValue("role").jsonPrimitive.content })
+        assertFalse("reasoning_content" in wire[1])
+        assertEquals(JsonPrimitive("result"), wire[2]["content"])
+        assertEquals(JsonPrimitive("data:image/jpeg;base64,AQID"),
+            wire[3].getValue("content").jsonArray[1].jsonObject.getValue("image_url").jsonObject["url"])
+
+        val active = call.copy(callId = "after-image")
+        assertThrows(ModelContinuationException::class.java) {
+            wire(draft(LlmProtocol.DeepSeekChat, reasoning, messages + assistant(active) + reply(active), ref), imageEncoder)
+        }
+    }
+
+    @Test fun deepSeekFindsRetainedActiveReasoningAfterEarlierToolHistoryIsCompacted() {
+        val reasoning = EffectiveReasoning.DeepSeekThinking(true, "high")
+        val first = draft(LlmProtocol.DeepSeekChat, reasoning)
+        val firstRef = requireNotNull(encoder.retainContinuation(first.granted(),
+            JsonArray(listOf(JsonPrimitive("earlier"))), listOf(call)))
+        val newerUser = input.copy(text = "现场画面")
+        val second = draft(LlmProtocol.DeepSeekChat, reasoning, listOf(input, assistant(call), reply(call), newerUser), firstRef)
+        val newest = call.copy(callId = "newest")
+        val secondRef = requireNotNull(encoder.retainContinuation(second.granted(),
+            JsonArray(listOf(JsonPrimitive("still active"))), listOf(newest)))
+        val compacted = listOf(input.copy(text = "较早交互的摘录"), newerUser, assistant(newest), reply(newest))
+
+        val messages = wire(draft(LlmProtocol.DeepSeekChat, reasoning, compacted, secondRef))
+            .getValue("messages").jsonArray
+
+        assertEquals(JsonPrimitive("still active"), messages[2].jsonObject["reasoning_content"])
+        val changed = compacted.toMutableList().apply { this[2] = assistant(newest.copy(callId = "tampered")) }
+        assertThrows(ModelContinuationException::class.java) {
+            wire(draft(LlmProtocol.DeepSeekChat, reasoning, changed, secondRef))
+        }
+    }
+
+    @Test fun continuationRetainsFortyEightToolGroupsWithinOneSubturn() {
+        val reasoning = EffectiveReasoning.DeepSeekThinking(true, "high")
+        val messages = mutableListOf<ModelMessage>(input)
+        var ref: ContinuationRef? = null
+        repeat(48) { index ->
+            val current = call.copy(callId = "call-$index")
+            val request = draft(LlmProtocol.DeepSeekChat, reasoning, messages, ref).granted()
+            ref = requireNotNull(encoder.retainContinuation(request,
+                JsonArray(listOf(JsonPrimitive("reasoning-$index"))), listOf(current)))
+            messages += assistant(current)
+            messages += reply(current)
+        }
+        val request = draft(LlmProtocol.DeepSeekChat, reasoning, messages, ref)
+
+        val assistants = wire(request).getValue("messages").jsonArray.map { it.jsonObject }
+            .filter { it["role"] == JsonPrimitive("assistant") }
+
+        assertEquals((0 until 48).map { "reasoning-$it" }, assistants.map { it.getValue("reasoning_content").jsonPrimitive.content })
+        assertNull(encoder.retainContinuation(request.granted(),
+            JsonArray(listOf(JsonPrimitive("overflow"))), listOf(call.copy(callId = "call-48"))))
+    }
+
+    @Test fun openAiFunctionOutputsStayTextBeforeAnImageUserItem() {
+        val image = ModelAttachment("shot", "image/jpeg", setOf("shot-source"))
+        val imageEncoder = ModelRequestEncoder { _, attachment -> byteArrayOf(1, 2, 3).takeIf { attachment == image } }
+        val second = call.copy(callId = "call-2")
+        val messages = listOf(input, ModelMessage.Assistant(null, listOf(call, second), emptySet()),
+            reply(call), reply(second), ModelMessage.User("现场画面", emptySet(), listOf(image)))
+
+        val items = wire(draft(LlmProtocol.OpenAiResponses, EffectiveReasoning.EndpointDefault, messages), imageEncoder)
+            .getValue("input").jsonArray.map { it.jsonObject }
+
+        assertEquals(listOf("function_call", "function_call", "function_call_output", "function_call_output"),
+            items.subList(1, 5).map { it.getValue("type").jsonPrimitive.content })
+        assertEquals(listOf(call.callId, second.callId), items.subList(3, 5).map { it.getValue("call_id").jsonPrimitive.content })
+        assertTrue(items.subList(3, 5).all { it["output"] == JsonPrimitive("result") })
+        assertEquals(JsonPrimitive("user"), items[5]["role"])
+        val imagePart = items[5].getValue("content").jsonArray[1].jsonObject
+        assertEquals(JsonPrimitive("input_image"), imagePart["type"])
+        assertEquals(JsonPrimitive("data:image/jpeg;base64,AQID"), imagePart["image_url"])
+    }
+
+    @Test fun fourInputImagesAndTwoScreenObservationsFitTheWireLimit() {
+        val evidence = (0..6).map { ModelAttachment("image-$it", "image/jpeg", setOf("image-$it")) }
+        val imageEncoder = ModelRequestEncoder { _, _ -> byteArrayOf(1, 2, 3) }
+        val second = call.copy(callId = "second")
+        val messages = listOf(input.copy(attachments = evidence.take(4)),
+            assistant(call), reply(call), input.copy(attachments = listOf(evidence[4])),
+            assistant(second), reply(second), input.copy(attachments = listOf(evidence[5])))
+        val reasoning = EffectiveReasoning.EndpointDefault
+        val protocol = LlmProtocol.OpenAiResponses
+
+        val items = wire(draft(protocol, reasoning, messages), imageEncoder).getValue("input").jsonArray
+
+        assertEquals(listOf(4, 1, 1), items.map { it.jsonObject }.filter { it["role"] == JsonPrimitive("user") }
+            .map { it.getValue("content").jsonArray.map { part -> part.jsonObject }.count { it["type"] == JsonPrimitive("input_image") } })
+        assertThrows(IllegalArgumentException::class.java) {
+            wire(draft(protocol, reasoning, messages + input.copy(attachments = listOf(evidence[6]))), imageEncoder)
+        }
+    }
+
     @Test fun draftSnapshotsNestedArgumentsAndSourceReferencesBeforeApproval() {
         val values = mutableMapOf("name" to JsonPrimitive("first"))
         val refs = mutableSetOf("original")
@@ -144,8 +256,12 @@ class ModelRequestEncoderTest {
         )
     }
 
-    private fun wire(draft: ModelRequestDraft) =
-        Json.parseToJsonElement(encoder.encode(draft).toString(Charsets.UTF_8)).jsonObject
+    private fun assistant(call: ProviderCall) = ModelMessage.Assistant(null, listOf(call), setOf("assistant"))
+
+    private fun reply(call: ProviderCall) = ModelMessage.ToolReply(call.callId, "result", setOf("tool-result"))
+
+    private fun wire(draft: ModelRequestDraft, writer: ModelRequestEncoder = encoder) =
+        Json.parseToJsonElement(writer.encode(draft).toString(Charsets.UTF_8)).jsonObject
 
     private fun ModelRequestDraft.granted(): LlmRequest = withGrant(
         EgressGrantRef("grant", requestId, profile.endpoint, requiredSourceRefs, encoder.bodyDigest(this)),

@@ -19,6 +19,8 @@ class CuaNodePolicyTest {
         assertEquals(CuaActionClass.Transfer, CuaNodePolicy.hazard("Confirm transfer"))
         assertEquals(CuaActionClass.GrantSensitivePermission, CuaNodePolicy.hazard("允许访问通讯录"))
         assertEquals(CuaActionClass.Send, CuaNodePolicy.hazard("提交表单"))
+        assertEquals(CuaActionClass.Handoff, CuaNodePolicy.hazard("删除账号"))
+        assertEquals(CuaActionClass.Handoff, CuaNodePolicy.hazard("sample.app:id/confirmAccountDeletion"))
     }
 
     @Test fun passwordVariantsAndUnknownControlsPruneWholeSubtree() {
@@ -36,6 +38,8 @@ class CuaNodePolicyTest {
             assertEquals(UiNodeSnapshot.Redacted, UiNodeSnapshot.project(CuaNodePolicy.sensitivity(metadata),
                 { error("Private fields accessed") }, { error("Private descendants visited") }))
         }
+        assertTrue(CuaNodePolicy.sensitivity(node(inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)).isPassword)
     }
 
     @Test fun visibleCustomControlsUseExposedSemantics() {

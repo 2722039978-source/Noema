@@ -61,13 +61,24 @@ import dev.noema.design.NoemaTypography
 import dev.noema.skills.TurnRef
 import dev.noema.storage.MaxTurnImageBytes
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 internal class ConversationImage(val mime: String, val bytes: ByteArray) {
     val isValid: Boolean get() = bytes.size in 1..MaxTurnImageBytes &&
@@ -87,6 +98,12 @@ internal suspend fun importConversationImage(context: Context, uri: Uri): Conver
     if (uri.scheme != "content") throw IOException("Invalid image source")
     val decoded = if (Build.VERSION.SDK_INT >= 28) decodeSelectedImage(context, uri) else decodeLegacyImage(context, uri)
     encodeConversationImage(decoded ?: throw IOException("Image could not be decoded"))
+}
+
+internal suspend fun importConversationImage(bitmap: Bitmap): ConversationImage = try {
+    withContext(Dispatchers.IO) { encodeConversationImage(bitmap) }
+} finally {
+    if (!bitmap.isRecycled) bitmap.recycle()
 }
 
 @RequiresApi(28)
@@ -183,38 +200,89 @@ private fun imageSampleSize(width: Int, height: Int, edge: Int): Int {
 }
 
 internal class CameraPhoto private constructor(private val context: Context, private val file: File, val uri: Uri) {
-    fun release() {
-        runCatching { context.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
-        eraseCameraFile(file)
+    suspend fun awaitImage(): ConversationImage {
+        val decode = pendingDecodes.computeIfAbsent(uri) {
+            importScope.async(start = CoroutineStart.LAZY) { importConversationImage(context, uri) }
+        }
+        return try {
+            decode.await()
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            throw IOException("Camera output was released", cancelled)
+        }
+    }
+
+    suspend fun release() = withContext(NonCancellable + Dispatchers.IO) {
+        val decode = pendingDecodes.put(uri, releasing)
+        if (decode === releasing) return@withContext
+        try {
+            decode?.cancelAndJoin()
+            runCatching { context.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+            eraseCameraFile(file)
+        } finally {
+            pendingDecodes.remove(uri, releasing)
+        }
     }
 
     companion object {
         private const val Folder = "conversation-camera"
-        private val processStamp = UUID.randomUUID().toString()
+        private const val PendingLifetimeMillis = 60 * 60 * 1000L
+        private val outputName = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9]{1,19}\\.jpg")
+        // Within one process a recreated activity awaits the same decoder for its saved URI.
+        private val importScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val pendingDecodes = ConcurrentHashMap<Uri, Deferred<ConversationImage>>()
+        private val releasing = CompletableDeferred<ConversationImage>().apply { cancel() }
 
         fun create(context: Context): CameraPhoto {
-            val directory = File(context.cacheDir, Folder)
-            check(directory.isDirectory || directory.mkdirs())
-            val file = File.createTempFile("$processStamp-", ".jpg", directory)
+            val directory = checkNotNull(cameraFolder(context))
+            check(directory.isDirectory || directory.mkdirs() || directory.isDirectory)
+            val file = File.createTempFile("${UUID.randomUUID()}-", ".jpg", directory)
             return try {
-                CameraPhoto(context.applicationContext, file,
-                    FileProvider.getUriForFile(context, "${context.packageName}.files", file))
+                CameraPhoto(context.applicationContext, file, cameraUri(context, file))
             } catch (error: Exception) {
                 eraseCameraFile(file)
                 throw error
             }
         }
 
-        fun clearStale(context: Context) {
-            File(context.cacheDir, Folder).listFiles()?.filter { it.isFile && !it.name.startsWith("$processStamp-") }
-                ?.forEach { file ->
-                    runCatching {
-                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-                        context.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                    }
-                    eraseCameraFile(file)
-                }
+        fun restore(context: Context, uri: Uri): CameraPhoto? {
+            if (uri.scheme != "content" || uri.authority != "${context.packageName}.files") return null
+            if (pendingDecodes[uri] === releasing) return null
+            val name = uri.lastPathSegment ?: return null
+            val directory = cameraFolder(context) ?: return null
+            val file = cameraFile(directory, name) ?: return null
+            if (!isRecent(file)) return null
+            val expected = runCatching { cameraUri(context, file) }.getOrNull()
+            return if (uri == expected) CameraPhoto(context.applicationContext, file, uri) else null
         }
+
+        suspend fun clearStale(context: Context) {
+            val directory = cameraFolder(context) ?: return
+            directory.list()?.forEach { name ->
+                val file = cameraFile(directory, name) ?: return@forEach
+                if (isRecent(file)) return@forEach
+                val uri = runCatching { cameraUri(context, file) }.getOrNull()
+                if (uri == null) eraseCameraFile(file) else CameraPhoto(context, file, uri).release()
+            }
+        }
+
+        // The camera may start a replacement process before it delivers the activity result.
+        private fun isRecent(file: File): Boolean {
+            val modified = file.lastModified()
+            return modified > 0 && System.currentTimeMillis() - modified in 0..PendingLifetimeMillis
+        }
+
+        private fun cameraFolder(context: Context): File? = runCatching {
+            File(context.cacheDir.canonicalFile, Folder).takeIf { it.canonicalFile == it }
+        }.getOrNull()
+
+        private fun cameraFile(directory: File, name: String): File? {
+            if (!outputName.matches(name)) return null
+            return runCatching { File(directory, name).takeIf { it.canonicalFile == it && it.isFile } }.getOrNull()
+        }
+
+        private fun cameraUri(context: Context, file: File): Uri =
+            FileProvider.getUriForFile(context, "${context.packageName}.files", file)
 
         private fun eraseCameraFile(file: File) {
             try {

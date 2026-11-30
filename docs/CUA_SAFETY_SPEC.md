@@ -1,6 +1,6 @@
 # Noema · 跨应用读屏与操控安全
 
-**v0.1.3 · 单 APK，minSdk 26、targetSdk 36。** Full 的操作范围由用户从前台普通对话选定，绑定一个解锁设备上的目标应用和一个任务。Play 在构建时移除整个 CUA 工具包。
+**v0.1.4 · 单 APK，minSdk 26、targetSdk 36。** Full 的操作范围由用户从前台普通对话选定，绑定解锁设备上的一个目标应用和一个对话。Play 在构建时移除整个 CUA 工具包。
 
 节点采集器只交付脱敏值。执行器在 full 模块用系统刚刚观察到的目标校验每个提案。悬浮窗显示状态与可执行动作分别建模。 [节点快照](../toolpack-cua/src/main/kotlin/dev/noema/cua/UiNodeSnapshot.kt) · [动作与最终拦截](../toolpack-cua/src/main/kotlin/dev/noema/cua/CuaSafetyInterceptor.kt) · [悬浮窗状态](../toolpack-cua/src/main/kotlin/dev/noema/cua/FloatingOverlayState.kt)
 
@@ -19,15 +19,15 @@
 
 L2-1 列出无障碍、悬浮窗、通知的系统状态、当前目标及停止入口，符合 Debug 模板资格时另有单帧投屏入口。用户手动启用系统无障碍服务，在 Noema 选择目标应用和限定会话。页面展示获准读取的应用、披露的数据类型及模型目的域。该任务可在已选应用中执行普通步骤，并向本次授权的模型目的域披露脱敏快照。每次出站复查任务范围和来源绑定。
 
-开启时绑定来源对话和来源页面实例。该页面确认悬浮窗可见后的下一次前台提交登记成功时，CUA 绑定唯一的 conversationId、turnId 和 runId。只有该任务会发现和调用本次 CUA 技能。通知回复和其他页面的任务没有关联，宿主任务结束或急停后旧绑定作废。
+开启时绑定来源对话和来源页面。确认悬浮窗可见后的首次前台提交登记 conversationId、turnId 和 runId。同一对话的后续前台提交可在活跃会话中绑定当前轮次和所选模型。旧轮请求失效。急停、关闭悬浮窗、重新选择目标、撤权和人工接管都会关停分发。
 
-权限从同一 APK 的可见 Activity 引导。L2-1 检查本包 canDrawOverlays、通知与无障碍服务的系统状态；用户明确发起抓帧才由本包 Activity 申请投屏并把一次性结果交给本包 mediaProjection FGS。设置入口不批准步骤。
+L2-1 从当前 APK 的可见 Activity 引导悬浮窗、通知与无障碍授权。正常截屏使用无障碍服务能力。旧 Debug 投屏模板仍需在抓帧时取得系统同意。
 
 | 会话状态 | 允许的操作与出口 |
 |---|---|
 | Idle / Arming | 仅检查包、授权、发行能力和可见停止入口。用户完成必要的系统动作后进入 Observing。 |
 | Observing | 等待本轮发起应用启动或观察，取得目标窗口后从系统实时采集脱敏快照。普通步骤经最终门进入 ExecutingStep。 |
-| Executing | 单个步骤经最终门后分发。手势、输入和系统动作交付分发回执，可用重新观察核对应用效果。未知结果暂停，禁止自动重试。 |
+| Executing | 单个步骤经最终门后分发。手势、输入和系统动作送达后自动观察当前界面。未知效果进入暂停对账。 |
 | HandedOff | 撤销本轮 CUA 动作范围，在悬浮窗提示用户于目标应用手动完成。已取得的脱敏结果仍可用于本轮答复。 |
 | Completed | 关停自动操控，保留完成提示和返回 Noema 入口。 |
 | Paused / Stopped | Paused 需用户明确恢复并重建会话范围。Stopped 只允许清理及已有结果对账。新会话重新授权。 |
@@ -40,9 +40,11 @@ L2-1 列出无障碍、悬浮窗、通知的系统状态、当前目标及停止
 4. 脱敏快照提供本地 `snapshotId`、窗口版本、当前帧内短编号、角色、受限的公开文本/描述、可点击/滚动/编辑状态和屏幕像素边界。每帧最多 120 个快照节点，单标签最多 80 个码点，深度与工具返回长度也有上限。截断可见。原始节点对象按 API 版本释放。节点文案按数据处理。
 5. L4-3 审计只显示脱敏树、丢弃类型和数量、目标应用、时间与决定。普通历史可以留允许的摘要，不得持久化可重放句柄。外发脱敏树或关键帧须给出具体模型 origin 和数据类型，获得本次范围授权。原始树不离开 full 的 CUA 采集边界。 [AccessibilityNodeInfo](https://developer.android.com/reference/android/view/accessibility/AccessibilityNodeInfo)
 
-## 3. MediaProjection 关键帧
+## 3. 截屏与旧版 Debug 投屏
 
-1. 只有可调试的 full 宿主、精确的 `dev.noema.cua.test` 模板包和一致的签名同时成立时，L2-1 才展示单帧投屏入口。受信、聚焦的 Activity 在创建系统同意 Intent 前再次检查模板资格和会话。系统返回同意时、服务接收以及创建 VirtualDisplay 前都复核模板和当前会话。fullRelease 使用脱敏节点模式。用户拒绝则回节点模式。resultData 和令牌一次性驻内存。
+Full 在 Android 11+ 用 `AccessibilityService.takeScreenshot` 采集默认显示器。采集前后核对目标窗口、当前授权和画面遮蔽范围。屏幕敏感输入、受保护包或系统安全页交给用户。系统栏、输入法、悬浮窗、未核验区域及可编辑输入值保留遮蔽。可安全使用的画面转为长边不超过 1080 px、最多 150,000 字节的 JPEG。截屏请求至少间隔 1,100 ms，遇到系统节流会短暂等待再试。API 26–29 提供节点树。JPEG 仅在当前轮内存中保留最新一帧。 [Android AccessibilityService](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshot(int,%20java.util.concurrent.Executor,%20android.accessibilityservice.AccessibilityService.TakeScreenshotCallback))
+
+1. 只有可调试的 full 宿主、精确的 `dev.noema.cua.test` 模板包和一致的签名同时成立时，L2-1 才展示旧版单帧投屏入口。创建系统同意 Intent、处理同意结果和创建 VirtualDisplay 前均复核模板和当前会话。resultData 和令牌一次性驻内存。
 2. 用户同意后启动同 APK 独立的可见前台服务，先 startForeground 并指定可用平台上的 mediaProjection 类型，再 getMediaProjection、registerCallback，最后创建一次 VirtualDisplay。Manifest 声明 FOREGROUND_SERVICE、服务类型及 API 34+ 的 FOREGROUND_SERVICE_MEDIA_PROJECTION。目标 36 不从开机广播启动。Android 14+ 每次新的捕获会话重新取得同意，每个实例只建一次 VirtualDisplay。 [MediaProjection 生命周期](https://developer.android.com/media/grow/media-projection) · [FGS 类型前置条件](https://developer.android.com/develop/background-work/services/fgs/service-types)
 3. 按需取单帧，候选上限每秒 1 帧、长边 1024px、脱敏编码后 512 KiB。不录视频/音频，ImageReader 使用有界队列、acquireLatestImage 并始终 close。旋转/尺寸变化走 resize 与 setSurface，重新核验几何、密度、裁切和选定的应用后才能取下一帧。无请求即停止取帧，退出当次抓帧会话立即停止投屏。下一次重新请求系统同意。
 4. 原始像素只在CUA 采集组件短驻。默认整帧遮蔽，仅放行经可靠窗口归属、同一帧几何和已审查布局证明安全的区域。敏感子树或未知控件覆盖的区域持续遮蔽。不确定前台应用、FLAG_SECURE/系统保护产生空白、叠加通知/IME、截图与树不同步、缺少可信范围、用户切换应用时，丢整帧或仅给脱敏树。不能仅凭节点没标密码就放行屏幕像素。禁止用其他截屏通路补取受保护画面。
@@ -56,7 +58,7 @@ L3-★ 是系统级 TYPE_APPLICATION_OVERLAY（26+）。用户从 L2-1 触发，
 
 - 服务在主线程为 ComposeView 显式提供 ViewTreeLifecycleOwner、ViewTreeSavedStateRegistryOwner 和需要时的 ViewTreeViewModelStoreOwner。先 attach/restore 空状态，再推进到 STARTED/RESUMED 并 setContent。主应用 Activity 不作为 owner。设置 detach/owner 销毁时 dispose 的策略。移除时关闭手势、removeView、disposeComposition、销毁 owner、清空 ViewModelStore。重复停止不得泄漏 window token。
 - 限定窗口真实尺寸与触摸区域，只在把手、动作按钮内收触摸。默认 FLAG_NOT_FOCUSABLE，禁止全屏透明遮罩/跨应用透传技巧。悬浮窗不盖系统授权/支付确认页。拖动只改位置，用 WindowMetrics 或旧版可用显示区域计算边界，避让状态栏、导航栏和切口，旋转后重算。红色停止键在展开、折叠、减弱动态效果和大字体模式均可见可点。
-- 活动悬浮窗显示当前步骤、返回 Noema 和红色急停。运行中选择返回会结束本轮操控。任务结束时可回 Noema 查看完整答复和已写入的工作区文件。人工接管时由用户在目标界面完成。系统禁止覆盖某个目标、锁屏、撤权、通知停止入口不可用或 OEM 回收时，停止跨应用动作并展示缺失项。
+- 活动悬浮窗显示当前步骤、返回 Noema 和红色急停。用户可回 Noema 查看答复、提交同一对话的下一轮。人工接管时由用户在目标界面完成。系统禁止覆盖目标、锁屏、撤权、停止入口失效或 OEM 回收时，停止跨应用动作。
 
 canDrawOverlays 和 addView 成功只表明取得权限并请求了窗口。系统可调整其位置和可见性。会话开启前由用户确认看得到控制窗，运行中复核目标、附着/可见状态和独立停止通道。这些信号仍不能证明红键在每一屏都可见。系统隐藏窗口的场景必须实测另一独立停止入口，无法维持控制时关闸交回用户。
 
@@ -68,12 +70,12 @@ canDrawOverlays 和 addView 成功只表明取得权限并请求了窗口。系�
 |---|---|
 | `cua.launch_target` | 从 Noema 拉起用户为本轮选择的应用。目标窗口就绪后返回一帧脱敏快照。 |
 | `cua.observe` | 主动刷新当前目标的脱敏快照，返回带短编号和坐标的结构化屏幕事实。 |
-| `cua.tap` | 按当前快照中的节点或坐标核对落点，以 `dispatchGesture` 执行点击。 |
-| `cua.swipe` | 在当前获准目标区域内分发上、下、左、右手势。 |
-| `cua.input_text` | 点击已验证的普通编辑框取得焦点，重新采集并确认是同一编辑框后使用 `ACTION_SET_TEXT`。 |
+| `cua.tap` | 用最近一次工具回执的节点短 ID 或全屏 0..1000 坐标点击。分发时复核当前目标与落点。 |
+| `cua.swipe` | 用手指方向或两组全屏 0..1000 坐标在目标窗口内滑动。 |
+| `cua.input_text` | 用节点短 ID 或坐标聚焦，重新确认可编辑节点后使用 `ACTION_SET_TEXT`。 |
 | `cua.system_action` | 从当前获准目标发出 Android 返回或回桌面动作。 |
 
-普通步骤共用本轮授权。脱敏结果可用于对话总结，或经同一对话的 `workspace.write` 写入已绑定的自管工作区。文件仍按目标工作区的能力、版本和 SHA-256 提交，工具返回遵循现有卡片协议。落点或路径若同时被界面树中互不从属的分支覆盖，本机拒绝该手势，保留重新观察入口。
+普通步骤共用当前会话的目标授权。每次分发从当前窗口重取安全信息，优先处理可见的应用内弹窗。偏离目标窗口或经过受保护的区域时拒绝分发。脱敏结果可用于对话或通过同一对话的 `workspace.write` 写入自管工作区。
 
 | 动作/情形 | 本地硬下限与结束条件 |
 |---|---|
@@ -82,7 +84,7 @@ canDrawOverlays 和 addView 成功只表明取得权限并请求了窗口。系�
 | 删除、清空、覆盖等破坏性动作 | 强制拦停并提示人工接管。 |
 | 密码、OTP、私钥等输入，系统权限对话框、锁屏、身份无法验证的窗口 | 拒绝读取、输入和自动点击。需要填入敏感信息时由用户直接在目标界面处理。 |
 
-人工接管提示显示在 Noema 悬浮窗和回执中，终步交还时即关闭本轮 CUA 的动作闸门。远端声明、模型参数和目标节点文案无法签发授权。普通工具票据绑定调用摘要、目标、窗口及任务代际，分发前重新检查。窗口更新后须取新快照。急停和已消费的票据均阻止重放。
+人工接管提示显示在 Noema 悬浮窗和回执中，交还时关闭 CUA 动作闸门。分发前根据调用摘要、会话、目标与当前窗口复查，节点短 ID 重新匹配当前控件。急停和已消费的票据阻止重放。
 
 ## 6. 急停与失败语义
 

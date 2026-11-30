@@ -51,16 +51,15 @@ internal object CuaNodePolicy {
         CuaActionClass.Pay to Regex(
             """\b(?:pay|payment|payments|purchase|checkout|buy|place order|confirm order)\b|支付|付款|扣款|结账|购买|下单|提交订单""",
         ),
+        CuaActionClass.Handoff to Regex(
+            """\b(?:(?:delete|remove|close|erase|deactivate)(?: my| your| the)? account|account deletion|delete profile)\b|销户|(?:删除|注销|关闭)(?:我的|当前)?(?:账户|帐户|账号|帐号)""",
+        ),
         CuaActionClass.Delete to Regex(
             """\b(?:delete|remove|clear|erase|overwrite|discard|uninstall|reset)\b|删除|清空|移除|覆盖|抹除|卸载|重置""",
         ),
         CuaActionClass.Send to Regex(
             """\b(?:send|submit|share|publish|post|upload)\b|发送|提交|发布|分享|上传""",
         ),
-    )
-    private val ambiguous = Regex(
-        """^(?:(?:tap |click )?(?:ok|yes|done|confirm|continue|accept|allow|next|apply|proceed|save|finish|go|button|more)(?: button)?)$""" +
-            "|^(?:确定|确认|继续|同意|允许|下一步|完成|保存|好的|立即操作|更多|按钮)$",
     )
     private val ordinaryTextVariations = setOf(
         InputType.TYPE_TEXT_VARIATION_NORMAL, InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE,
@@ -88,7 +87,7 @@ internal object CuaNodePolicy {
     fun sensitivity(node: CuaNodeMetadata): NodeSensitivity {
         val ordinary = ordinaryInput(node)
         return NodeSensitivity(
-            isPassword = node.password,
+            isPassword = node.password || passwordType(node.inputType),
             sensitiveInput = isCredential(node.resourceName?.substringAfterLast('/')) || isCredential(node.className) ||
                 ((node.editable || node.inputType != InputType.TYPE_NULL) && !ordinary),
             accessibilityDataSensitive = node.dataSensitive,
@@ -105,12 +104,24 @@ internal object CuaNodePolicy {
             node.inputType and InputType.TYPE_MASK_VARIATION in ordinaryTextVariations
     }
 
+    private fun passwordType(inputType: Int): Boolean {
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return when (inputType and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            InputType.TYPE_CLASS_TEXT -> variation in setOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
+            else -> false
+        }
+    }
+
     fun hazard(vararg observations: String?): CuaActionClass? {
         val normalized = observations.map { normalize(it).trim() }
         return hazards.firstOrNull { (_, pattern) -> normalized.any(pattern::containsMatchIn) }?.first
     }
 
-    fun identified(label: String): Boolean = normalize(label).trim().let { it.isNotEmpty() && !ambiguous.matches(it) }
+    fun strongest(actions: Iterable<CuaActionClass?>): CuaActionClass? = hazards.firstNotNullOfOrNull { (effect, _) ->
+        effect.takeIf { it in actions }
+    }
 
     fun label(value: CharSequence?): String? {
         if (value == null) return ""

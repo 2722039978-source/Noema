@@ -1,6 +1,6 @@
 # Noema · 原生 Android 架构
 
-**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。当前版本的可用功能及实测范围见 [v0.1.3 发布说明](releases/v0.1.3.md)。
+**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。可用功能及实测范围见 [v0.1.4 发布说明](releases/v0.1.4.md)。
 
 | 施工问题 | 唯一规范来源 |
 |---|---|
@@ -73,7 +73,7 @@ flowchart LR
 
 用户暂停或停止时先关执行闸门、递增 epoch、失效审批，再取消子 Job、OkHttp Call 和待分发的本地动作。句柄在 finally 中关闭。已进入不可中断提交点的操作仅在有界清理段完成结果登记，禁止在清理段再开副作用。已提交的外部效果列入审计，撤销由用户另行发起。纯观察者退出不调用 cancel。同进程 CUA 组件按[急停协议](CUA_SAFETY_SPEC.md)处理。
 
-以上中断适用于所有非终态。审批等待不占 IO 线程，若无合格的前台服务工作则停 FGS，用普通通知提示回应用。用户拒绝某工具后，同一规范化意图不可在本轮自动反复申请。每次执行最多 12 次模型请求、24 个技能调用。相同计划重复或触及额度时暂停。L1 的“继续任务”只接受可见用户操作。继续前核对原轮、调用、工作区操作和已核验回执。尚未进入工具执行的安全输入／推理阶段使用原 runId 和较新的 epoch 继续，旧审批失效。已经进入执行的轮次可以用匹配的已核验回执收束为部分完成。证据仍不足时留在暂停并引导本轮审计，未核实副作用禁止重发。
+审批等待不占 IO 线程，使用普通通知提示回应用。Full 在有效的 CUA 会话观察或执行已绑定任务时，Noema 退到目标应用后仍可运行该任务。每轮最多 30 次模型请求、40 个工具调用。同一动作连续三次返回一致的事实与画面，或触及预算时暂停。L1 的“继续任务”接受可见用户操作。继续前核对原轮、调用、工作区操作和回执。尚未进入工具执行的输入或推理阶段使用原 runId 和较新的 epoch 继续。已经执行的轮次可凭已核验回执收束为部分完成。无法核对时留在暂停，通过本轮审计对账。
 
 ## 4. 模型、SSE 与连续推理强度
 
@@ -81,15 +81,15 @@ flowchart LR
 
 模型与 MCP 每次使用系统为目标 HTTPS URL 选择的首选路由，直接连接需由系统选择或系统无代理配置。路由变化时重新选择，网络层按本次路由建立连接。证书与主机名仍按配置的 HTTPS 目的域校验。API Key 仅在加密隧道内发往绑定目的地，代理 CONNECT 不携带 API Key、业务正文或 Proxy-Authorization。代理认证和 TLS 校验失败分别提示，当前请求不会自动转直连或再次提交。请求正文限制为一次性写入，关闭 Cookie、缓存和自动重定向。
 
-每个出站请求（含首次模型请求、压缩、重试、MCP 参数和关键帧）在打开连接发送字节前都过 PermissionEngine 的披露检查。每条消息、工具投影、附件和摘要携带来源引用。派生内容继承所有来源的目的地约束，混合内容取允许范围交集。用户选择模型并发送，覆盖本次亲自输入的内容。更换 origin 时默认新建网络上下文，只带本次输入。历史资料逐项新获披露许可后才可加入。用户界面仍可在本地显示旧消息。批准前不给新端点发送待批数据，也不能借摘要、重试、重定向或改协议会话转发。厂商专用签名/推理续传项只回原协议会话。
+每个出站请求在发送字节前经过 PermissionEngine 的披露检查。消息、工具投影、附件和摘要携带可核对的来源引用。用户在同一对话选择模型并提交时，当前模型接收本轮输入及预算内的可见历史。历史按轮次重建用户原文、图片数量、助手公开正文、精简工具回执及中止原因。来源受限的历史答复仅用于所选模型的对话，禁止转交 MCP。厂商私有推理和签名只回原协议会话。
 
 工作区产物记录参与读取的真实文件标识、可核对的内容 SHA-256 和模型输入父源。发送前递归复核祖先披露策略、目录授权及文件版本，并查验当前模型和 MCP 配置与凭据。一旦停用、更换配置版本或撤权，旧轮的下一次发网被拒。模型选择只作用于后续任务。已开启的轮次继续沿用其已登记的配置身份，并逐次复查。
 
 临时对话可选择官方 HTTPS 档案。兼容档案在普通设置中逐项启用，初始关闭。授权绑定 profileId、配置版本、模型 ID、HTTPS origin、完整 endpoint 与协议。编辑、停用或撤权使既有授权失效。临时 Activity 重建时只读加载设置，当前选择驻 RAM。页面显示实际域名与服务端保留边界。临时轮可向所选模型发送文本或本轮显式添加的图片。技能、MCP、持久历史和后台重放保持禁用。
 
-**图片入口。** 系统 Photo Picker 逐项提供读取权限，每轮最多 4 张。系统相机只收到应用私有 `cacheDir/conversation-camera/` 的本次 FileProvider URI。回调后读取并重新编码，随后撤销 URI 授权，覆写并删除缓存文件。进程启动会清理上次未回收的相机缓存。图片缩放至长边最多 2048 px，重编码为 JPEG 或 PNG 以去除原始元数据，每张上限 4 MiB。普通图片与所属轮次在 Room 同一事务保存，历史只加载缩略图引用。临时图片字节只保留在会话内存，重置和关闭时释放。旧模型配置升级后默认关闭图片输入，按能力显式开启。 [Android Photo Picker](https://developer.android.com/training/data-storage/shared/photopicker) · [Activity Result Contracts](https://developer.android.com/reference/kotlin/androidx/activity/result/contract/ActivityResultContracts)
+**图片入口。** 系统 Photo Picker 逐项提供读取权限，每轮最多 4 张。普通对话保存待回传的应用私有 FileProvider URI 和相机回传状态。重建后在一小时内可复核并恢复待处理输出，完成转码后撤销 URI 权限并清理缓存。临时对话使用相机返回的内存预览。输入图片长边最多 2048 px，重编码去除原始元数据，每张上限 4 MiB。普通图片与所属轮次在 Room 同一事务保存，临时图片在重置和关闭时释放。 [Android Photo Picker](https://developer.android.com/training/data-storage/shared/photopicker) · [Activity Result Contracts](https://developer.android.com/reference/kotlin/androidx/activity/result/contract/ActivityResultContracts)
 
-附件引用绑定输入轮与资料来源。`ModelAttachmentReader` 只读取该轮已登记的转码快照，`ModelDisclosureScope` 核对来源和目标配置，OkHttp 复算包含图片字节的请求摘要并消费当前轮许可。图片数据只参与本轮和本轮工具续跑。后续同模型可参考公开答复，答复继承图片只向该模型披露的约束。对话中仍可在本地查看已有图片。
+附件引用绑定输入轮与资料来源。`TurnAttachmentBuffer` 为读图与 token 估算提供同一轮次的字节。Full 最新一张 CUA JPEG 和脱敏工具回执共享来源检查。OkHttp 复算包含图片字节的请求摘要并消费当前轮许可。后续轮次保留已上传图片的数量提示与公开答复。
 
 | 协议与实际请求 | Light / Standard / High / Ultra 的有效参数 |
 |---|---|
@@ -112,9 +112,9 @@ flowchart LR
 
 连接测试优先请求同源 `GET /models`，同时核对鉴权和所选 ID。中转不提供兼容的模型列表时，向配置的同一端点发送一次固定短请求。测试界面显示 HTTP 状态和本机网络错误类型。聊天正文和文件不参与探测。 [OpenAI Models API](https://developers.openai.com/api/reference/resources/models/methods/list)
 
-所有模型请求以 Noema 身份系统提示开头，其中携带实际请求的模型 ID。启用推理与工具的 DeepSeek 官方 Chat 请求把已完成的文本问答作为用户级参考上下文串入。当前轮工具调用保留官方协议要求的原生 assistant/tool 配对，以及同一轮内存续传字段。协议参数编码失败与工具续传缺失分别提示，授权失败仍使用原来的授权状态。 [DeepSeek 思考模式与工具调用](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)
+模型请求以带实际模型 ID 的 Noema 身份提示开头。DeepSeek 思考模式保留 assistant/tool 配对，最近一条 `User` 之后的工具组携带内存续传字段。CUA 截图作为工具文本回执之后的图像用户消息进入新子轮。OpenAI Responses 的函数输出保持纯文本。 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)
 
-普通轮从 Room 读取启用且非空的记忆区块，将有界快照标记为本地资料来源。快照经过 `ModelDisclosureScope` 的来源与目标检查。历史回复依赖的记忆快照与当前快照一致时，才可作为已授权参考。临时轮跳过记忆读取和工具装配。
+普通轮从 Room 读取启用且非空的记忆区块，将有界快照标记为本地资料来源。快照经过 `ModelDisclosureScope` 的来源与目标检查。更改快照后，既有轮次的公开正文仍可用于该对话。临时轮只使用内存里的对话记录。
 
 共用输入为 `effortPermille`（0…1000，拖动连续、传输取最近千分位）。分界是 250、560、840，等于分界归入高一档。四个快捷定位为 120、420、720、1000。默认初值 Standard=420。每份能力档案给出完整的四档有效值或 fixed/unsupported、`windowTokens`、输出上限、工具支持、协议版本。L3-3 和思考胶囊详情可读出实际参数。拖动只改下一次提交，不能改写在跑请求。
 

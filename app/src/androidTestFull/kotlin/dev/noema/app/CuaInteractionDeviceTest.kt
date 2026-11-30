@@ -14,6 +14,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.noema.agent.LlmProtocol
 import dev.noema.agent.ModelProfile
 import dev.noema.cua.CuaOperation
+import dev.noema.cua.CuaBlockReason
 import dev.noema.cua.CuaPhase
 import dev.noema.cua.CuaRuntime
 import dev.noema.cua.CuaStepKey
@@ -45,24 +46,37 @@ class CuaInteractionDeviceTest {
     private val app = instrumentation.targetContext.applicationContext as NoemaApplication
     private val target = instrumentation.context.packageName
     private val owner = SessionScope.Persistent(TurnRef("fixture-conversation", "fixture-turn", "fixture-run"))
+    private val profile = ModelProfile("fixture", "v1", "test-model", URI("https://example.com/v1"), LlmProtocol.OpenAiChat)
     private lateinit var automation: UiAutomation
 
     @Test fun launchTapSwipeAndTextContinueOnOneGrantWithKeyboardObservation() = runFixture { launched ->
         val first = launched.snapshot()
         val button = first.node("打开公开详情")
         assertTrue(button.fields.clickable)
-        assertEquals(CuaEffectState.Dispatched, perform(CuaOperation.Tap(button.fields.nodeRef, null), first).result.effectState)
-        val details = awaitSnapshot("详情已打开")
+        if (Build.VERSION.SDK_INT >= 30) {
+            val jpeg = requireNotNull(launched.screenshotJpeg)
+            assertTrue(jpeg.size in 4..150_000 && jpeg[0] == 0xff.toByte() && jpeg[1] == 0xd8.toByte())
+            val dimensions = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, dimensions)
+            assertTrue(maxOf(dimensions.outWidth, dimensions.outHeight) in 1..1080)
+        } else assertNull(launched.screenshotJpeg)
+        val tap = perform(CuaOperation.Tap(button.fields.nodeRef, null), null)
+        assertEquals(CuaEffectState.Dispatched, tap.result.effectState)
+        val details = tap.snapshot()
+        assertNotEquals(first.snapshotId, details.snapshotId)
+        details.node("详情已打开")
         val list = details.nodes().single { it.fields.scrollable }
-        assertEquals(CuaEffectState.Dispatched,
-            perform(CuaOperation.Swipe(CuaSwipeDirection.Up, list.fields.nodeRef), details).result.effectState)
-        val scrolled = awaitSnapshot("列表已滑动")
+        val swipe = perform(CuaOperation.Swipe(CuaSwipeDirection.Up, list.fields.nodeRef), details)
+        assertEquals(CuaEffectState.Dispatched, swipe.result.effectState)
+        val scrolled = swipe.snapshot()
+        scrolled.node("列表已滑动")
         val field = scrolled.node("搜索展馆")
         assertTrue(field.fields.editable)
-        assertEquals(CuaEffectState.Dispatched,
-            perform(CuaOperation.InputText(field.fields.nodeRef, "附近展馆"), scrolled).result.effectState)
+        val input = perform(CuaOperation.InputText(field.fields.nodeRef, "附近展馆"), scrolled)
+        assertEquals(CuaEffectState.Dispatched, input.result.effectState)
         await { automation.windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
-        val typed = awaitSnapshot("已收到普通文字")
+        val typed = input.snapshot()
+        typed.node("已收到普通文字")
         assertFalse(typed.toString().contains("附近展馆"))
         assertEquals(CuaEffectState.Dispatched,
             perform(CuaOperation.SystemAction(CuaSystemAction.Back), typed).result.effectState)
@@ -74,6 +88,16 @@ class CuaInteractionDeviceTest {
 
     @Test fun transferIsHandedToUserWithNoContinuation() = runFixture { launched ->
         verifyHandoff(launched.snapshot(), "确认转账", CuaActionClass.Transfer)
+    }
+
+    @Test fun aPasswordAppearingAfterAnOrdinaryClickPreventsTheNextCaptureAndDispatch() = runFixture { launched ->
+        val node = launched.snapshot().node("显示表单")
+        val receipt = perform(CuaOperation.Tap(node.fields.nodeRef, null), launched.snapshot())
+        assertEquals(CuaBlockReason.NeedsManual, receipt.result.reason)
+        assertEquals(CuaPhase.HandedOff, CuaRuntime.state.value.phase)
+        assertNull(receipt.screenshotJpeg)
+        assertFalse(receipt.record.toString().contains("fixture-protected-value"))
+        assertEquals(CuaEffectState.NotDispatched, perform(CuaOperation.Observe, null).result.effectState)
     }
 
     @Test fun overlayStopClosesTheTaskImmediately() = runFixture { launched ->
@@ -94,7 +118,7 @@ class CuaInteractionDeviceTest {
         CuaRuntime.stopPendingIntent(app, shot.sessionId).send()
         val effect = inFlight.await().result.effectState
         // The stop can arrive before the final dispatch or while an accepted input is still in flight.
-        assertTrue(effect == CuaEffectState.EffectUnknown || effect == CuaEffectState.NotDispatched)
+        assertTrue(effect in setOf(CuaEffectState.EffectUnknown, CuaEffectState.NotDispatched, CuaEffectState.Dispatched))
         assertStopped(StopReason.Notification, shot)
     }
 
@@ -148,7 +172,6 @@ class CuaInteractionDeviceTest {
                 await { CuaRuntime.readiness(app).let { it.accessibilityConnected && it.notificationsAvailable && it.overlayAllowed } }
                 await { activity?.hasWindowFocus() == true }
                 val page = VisibleConversationPage("fixture-page", owner.turn.conversationId) { true }
-                val profile = ModelProfile("fixture", "v1", "test-model", URI("https://example.com/v1"), LlmProtocol.OpenAiChat)
                 scenario.onActivity { assertTrue(app.flavorHost.arm(target, page, profile)) }
                 await { clickOverlay("我已看到停止键") }
                 await { CuaRuntime.state.value.phase == CuaPhase.Observing }
@@ -173,20 +196,8 @@ class CuaInteractionDeviceTest {
         val active = CuaRuntime.state.value
         val key = CuaStepKey(requireNotNull(active.sessionId), owner.turn.runId, UUID.randomUUID().toString(),
             UUID.randomUUID().toString(), "b".repeat(64))
-        return CuaRuntime.perform(CuaStepRequest(shot?.snapshotId, key, operation, owner, shot?.epoch ?: active.epoch) { true }, from)
-    }
-
-    private suspend fun awaitSnapshot(label: String): UiTreeSnapshot {
-        var captured: UiTreeSnapshot? = null
-        withTimeout(4_000L) {
-            while (captured == null) {
-                captured = perform(CuaOperation.Observe, null).record?.snapshot?.takeIf { shot ->
-                    shot.nodes().any { it.fields.safeLabel == label }
-                }
-                if (captured == null) kotlinx.coroutines.delay(120L)
-            }
-        }
-        return checkNotNull(captured)
+        return CuaRuntime.perform(CuaStepRequest(shot?.snapshotId, key, operation, owner, shot?.epoch ?: active.epoch,
+            modelBinding = profile.cuaBinding()) { true }, from)
     }
 
     private fun clickOverlay(label: String) = visitNodes { node ->

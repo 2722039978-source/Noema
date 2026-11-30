@@ -45,6 +45,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -106,7 +107,8 @@ internal fun ConversationScreen(
     val temporary = state.temporary
     val conversation = state.conversation(conversationId)
     val isMissing = conversationId != null && conversation == null
-    var composerEpoch by remember(temporary, conversationId) { mutableIntStateOf(0) }
+    var composerEpoch by if (temporary) remember(conversationId) { mutableIntStateOf(0) }
+        else rememberSaveable(conversationId) { mutableIntStateOf(0) }
     val draft = remember(temporary, conversationId, composerEpoch) { TextFieldState() }
     var cameraTrigger by remember(temporary, conversationId, composerEpoch) { mutableIntStateOf(0) }
     val newConversation = {

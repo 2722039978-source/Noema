@@ -38,12 +38,16 @@ import dev.noema.agent.ToolPreparation
 import dev.noema.agent.TurnDriver
 import dev.noema.agent.TurnPrompt
 import dev.noema.agent.httpsOrigin
+import dev.noema.agent.safeModelMessage
 import dev.noema.skills.CardEnvelope
 import dev.noema.skills.CardReadResult
+import dev.noema.skills.CuaEffectState
 import dev.noema.skills.DeepLinkTarget
+import dev.noema.skills.DiffStatus
 import dev.noema.skills.SessionScope
 import dev.noema.skills.SkillFailureCode
 import dev.noema.skills.SkillResult
+import dev.noema.skills.SkillUiPayload
 import dev.noema.skills.ToolEffectState
 import dev.noema.skills.ToolWorkspaceAccess
 import dev.noema.skills.TurnRef
@@ -79,12 +83,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import java.util.UUID
 
 internal class ConversationModelConnection(
     val capabilities: ModelCapabilities,
     val credentials: ModelCredentialProvider,
     val destinationPolicy: ModelDestinationPolicy = ModelDestinationPolicy(),
+    val networkClient: OkHttpClient? = null,
     val isCurrent: suspend () -> Boolean = { true },
 )
 
@@ -124,6 +130,7 @@ internal data class ConversationTurn(
     internal val toolsDisabled: Boolean = false,
     internal val managedBinding: ManagedWorkspaceBinding? = null,
     internal val memorySnapshotId: String? = null,
+    internal val toolHistory: Map<String, ConversationToolRecap> = emptyMap(),
 ) {
     val busy: Boolean get() = !state.isSettled()
     val modelOrigin: String? get() = modelProfile?.endpoint?.let(::httpsOrigin)
@@ -131,6 +138,8 @@ internal data class ConversationTurn(
         cards.isEmpty() && unavailableCards.isEmpty() &&
         (state is AgentTurnState.Delivered || state is AgentTurnState.Failed || state is AgentTurnState.Cancelled)
 }
+
+internal data class ConversationToolRecap(val skillId: String = "工具", val result: String = "已开始核对")
 
 internal data class ConversationTranscript(
     val conversationId: String,
@@ -180,7 +189,7 @@ internal class ConversationRuntime(
     private val verifyWorkspaceSource: suspend (SessionScope.Persistent, WorkspaceEntity, WorkspaceContentSource) -> Boolean =
         { _, _, _ -> false },
     private val onVisibleTurnRegistered: (VisibleConversationPage, SessionScope.Persistent, ModelProfile?) -> Unit = { _, _, _ -> },
-    private val onPersistentTurnSettled: (SessionScope.Persistent, Boolean) -> Unit = { _, _ -> },
+    private val onConversationRemoved: (String) -> Unit = {},
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
     private val submissions = Mutex()
@@ -295,6 +304,7 @@ internal class ConversationRuntime(
             run?.stop(CancelReason.User)
             workers[conversationId]?.join()
             if (!store.deleteConversation(conversationId)) return@withContext false
+            onConversationRemoved(conversationId)
             observers.remove(conversationId)?.cancel()
             active.remove(conversationId)
             workspaceAuthorization.forget(conversationId)
@@ -419,7 +429,7 @@ internal class ConversationRuntime(
         if (closed || (memory != null && memory !== temporaryStore)) return ConversationSubmission.Rejected("当前对话已关闭")
         val ref = owner.turn
         if (store == null && incoming.isNotEmpty()) ramImages[ref] = incoming
-        val history = if (retry) existing?.copy(turns = existing.turns.dropLast(1)) else existing
+        val history = existing
         val turn = ConversationTurn(
             ref.turnId, text, effort,
             modelId = connection?.capabilities?.profile?.modelId,
@@ -548,7 +558,7 @@ internal class ConversationRuntime(
     fun stopOwnedTurn(owner: SessionScope.Persistent): Boolean {
         val id = owner.turn.conversationId
         if (state.value.conversation(id)?.turns?.lastOrNull()?.registeredTurn != owner.turn) return false
-        return active[id]?.stop(CancelReason.User) ?: false
+        return active[id]?.stop(CancelReason.EmergencyStop) ?: false
     }
 
     /** The app must call this only through its own local, unobscured confirmation surface. */
@@ -652,9 +662,8 @@ internal class ConversationRuntime(
             }
         }
         val protocolSession = newId()
-        val encoder = ModelRequestEncoder(ModelAttachmentReader { requestedScope, attachment ->
-            images[attachment]?.takeIf { requestedScope == owner }
-        })
+        val attachments = TurnAttachmentBuffer(owner, images)
+        val encoder = ModelRequestEncoder(ModelAttachmentReader(attachments::read))
         lateinit var coordinator: RunCoordinator<S>
         var skillSession: AppSkillSession? = null
         val workspaceSource = workspace?.workspaceId?.let(::workspaceRootSource)
@@ -670,11 +679,7 @@ internal class ConversationRuntime(
         }
         val userSource = userSource(turn.turnId)
         disclosure.register(userSource, ModelDisclosure.AlreadyAuthorized)
-        turn.attachments.forEach { image ->
-            image.sourceRefs.forEach { source ->
-                disclosure.register(source, ModelDisclosure.AlreadyAuthorized, permitsOtherDestinations = false)
-            }
-        }
+        attachments.registerInputs(disclosure)
         val selectedRoots = workspace?.workspaceId?.let(::setOf).orEmpty()
         val workspaceAccess = if (owner is SessionScope.Persistent && workspace != null) {
             workspaceSession(owner, workspace) { workspacePermissionCurrent() && coordinator.isActive }
@@ -683,6 +688,7 @@ internal class ConversationRuntime(
             ?.session(owner, turn.input, disclosure, selectedRoots, workspaceAccess, currentModel = connection.isCurrent,
                 workspaceIsManaged = managed != null, workspaceUsesAutomaticApproval = managed?.autoApprove == true,
                 workspacePermissionCurrent = workspacePermissionCurrent,
+                memoryEnabled = memory != null,
                 verifyWorkspaceSource = { source ->
                     if (owner !is SessionScope.Persistent || workspace == null || !workspacePermissionCurrent()) false
                     else try {
@@ -698,35 +704,38 @@ internal class ConversationRuntime(
         skillSession = tools
         val memoryMessage = memory?.register(disclosure)
         val prior = listOfNotNull(tools?.systemMessage(), memoryMessage).map { ContextGroup(listOf(it), essential = true) } +
-            textHistory(history, profile, disclosure, memory)
+            textHistory(history, disclosure)
         val permission = LocalPermissionEngine(PermissionFactsProvider { request ->
             disclosure.current(request) ?: tools?.permissionFacts(request)
         })
         val preparer = ModelTurnPreparer(connection.capabilities, encoder, connection.destinationPolicy, permission, protocolSession,
-            attachmentTokens = { requestedScope, attachment ->
-                5_600L.takeIf { requestedScope == owner && attachment in images }
-            },
+            attachmentTokens = attachments::tokens,
             revalidateSources = disclosure::revalidateSources)
         val egress = ModelEgressGate { request, digest ->
             disclosure.revalidateSources(request.requiredSourceRefs) && connection.isCurrent() && permission.consume(request, digest)
         }
-        val provider = OkHttpLlmProviderClient(profile.protocol, encoder, egress, connection.credentials, connection.destinationPolicy)
+        val provider = OkHttpLlmProviderClient(profile.protocol, encoder, egress, connection.credentials,
+            connection.destinationPolicy, connection.networkClient)
         val driver = object : TurnDriver<S> {
             override suspend fun prepare(prompt: TurnPrompt<S>, approvalId: String?): ModelPreparation {
                 if (!connection.isCurrent()) return ModelPreparation.Pause(PauseReason.MissingGrant)
-                return preparer.prepare(prompt, approvalId, tools = tools?.tools().orEmpty(), history = prior)
+                val current = prompt.copy(messages = attachments.withCurrentScreens(prompt.messages))
+                return preparer.prepare(current, approvalId, tools = tools?.tools().orEmpty(), history = prior)
             }
 
             override suspend fun resolve(call: ProviderCall, tool: ProviderTool, scope: S, epoch: Long) =
                 tools?.resolve(call, tool, scope, epoch) ?: ToolPreparation.Invalid(SkillResult.Failure(
-                    SkillFailureCode.Unavailable, "此技能尚未装配", ToolEffectState.NotDispatched,
+                    SkillFailureCode.Unavailable, "此技能尚未装配", ToolEffectState.NotDispatched, modelSafe = true,
                 ))
+
+            override fun toolFollowUp(callId: String, result: SkillResult.Success): ModelMessage.User? {
+                if (!connection.capabilities.supportsImages || result.cards.none { it.payload is SkillUiPayload.CuaStepPreview }) return null
+                return attachments.replaceScreen(callId, result.modelResult)
+            }
 
             override fun close(scope: S) {
                 encoder.discardContinuations(scope, protocolSession)
-                if (scope is SessionScope.Persistent) {
-                    onPersistentTurnSettled(scope, coordinator.status.value.state is AgentTurnState.Delivered)
-                }
+                attachments.clear()
             }
         }
         coordinator = RunCoordinator(owner, scope, journal, provider, permission, driver, resume = resume)
@@ -745,28 +754,25 @@ internal class ConversationRuntime(
 
     internal fun textHistory(
         conversation: ConversationTranscript?,
-        profile: ModelProfile,
         disclosure: ModelDisclosureScope,
-        memory: MemoryTurnContext? = null,
-    ): List<ContextGroup> = conversation?.turns.orEmpty().mapNotNull { previous ->
-        if (previous.modelProfile != profile || previous.state !is AgentTurnState.Delivered ||
-            previous.cards.isNotEmpty() || previous.unavailableCards.isNotEmpty() || previous.enteredTools ||
-            (previous.workspace != null && previous.workspace.backendKind != "Managed") || previous.assistantText.isEmpty() ||
-            (previous.memorySnapshotId != null && previous.memorySnapshotId != memory?.snapshotId)) return@mapNotNull null
+    ): List<ContextGroup> = conversation?.turns.orEmpty().map { previous ->
         val source = userSource(previous.turnId)
         disclosure.register(source, ModelDisclosure.AlreadyAuthorized)
-        val memorySource = previous.memorySnapshotId?.let { "local-memory:$it" }
-        val answerSource = if (previous.attachments.isEmpty() && memorySource == null) source else {
-            val parents = previous.attachments.flatMapTo(mutableSetOf(source)) { it.sourceRefs }
-            for (photoSource in parents - source) {
-                disclosure.register(photoSource, ModelDisclosure.AlreadyAuthorized, permitsOtherDestinations = false)
+        val privateAnswer = previous.attachments.isNotEmpty() || previous.memorySnapshotId != null ||
+            previous.enteredTools || previous.toolHistory.isNotEmpty() || previous.cards.isNotEmpty() ||
+            previous.unavailableCards.isNotEmpty() || previous.workspace != null
+        val answerSource = "history-answer:${previous.turnId}"
+        disclosure.derive(answerSource, setOf(source), permitsOtherDestinations = !privateAnswer)
+        val input = buildString {
+            append(previous.input)
+            if (previous.attachments.isNotEmpty()) {
+                if (isNotEmpty()) append('\n')
+                append("[此轮附带 ${previous.attachments.size} 张图片]")
             }
-            memorySource?.let(parents::add)
-            "image-answer:${previous.turnId}".also { disclosure.derive(it, parents) }
         }
         ContextGroup(listOf(
-            ModelMessage.User(previous.input.ifBlank { "用户此轮仅发送了图片。" }, setOf(source)),
-            ModelMessage.Assistant(previous.assistantText, emptyList(), setOf(answerSource)),
+            ModelMessage.User(input.ifEmpty { "[此轮无文字输入]" }, setOf(source)),
+            ModelMessage.Assistant(previous.historyAnswer(), emptyList(), setOf(answerSource)),
         ), essential = false)
     }
 
@@ -783,10 +789,6 @@ internal class ConversationRuntime(
                 replaceConversation(conversation.copy(turns = conversation.turns.dropLast(1) + updated))
                 updated.busy
             }.collect { }
-            if (owner is SessionScope.Persistent) {
-                val turn = state.value.conversation(id)?.turns?.lastOrNull()?.takeIf { it.registeredTurn == owner.turn }
-                onPersistentTurnSettled(owner, turn?.state is AgentTurnState.Delivered)
-            }
             active.remove(id)
             observers.remove(id)
             foreground?.transcriptSettled()
@@ -796,25 +798,6 @@ internal class ConversationRuntime(
     private fun replaceConversation(conversation: ConversationTranscript) {
         val current = state.value
         mutableState.value = current.copy(transcripts = current.transcripts + (conversation.conversationId to conversation))
-    }
-
-    private fun StoredConversation.toTranscript(): ConversationTranscript {
-        val shown = turns.map { saved ->
-            var turn = ConversationTurn(
-                saved.scope.turn.turnId, saved.input, saved.effort,
-                modelId = saved.modelProfile?.modelId, modelProfile = saved.modelProfile,
-                registeredTurn = saved.scope.turn, attachments = saved.attachments, toolsDisabled = saved.toolsDisabled,
-                memorySnapshotId = saved.memorySnapshotId,
-            )
-            val projection = TurnProjection()
-            for (event in saved.events) turn = projection.apply(turn, event)
-            turn.copy(
-                state = saved.checkpoint.state,
-                cards = saved.cards.filterIsInstance<CardReadResult.Available>().map { it.card },
-                unavailableCards = saved.cards.filterIsInstance<CardReadResult.Unavailable>().map { it.audit },
-            )
-        }
-        return ConversationTranscript(conversationId, title, shown, shown.lastOrNull()?.effort ?: ReasoningEffort(), lastActiveAt)
     }
 
     companion object {
@@ -827,6 +810,24 @@ internal class ConversationRuntime(
             return line.take(64).trimEnd { it.isHighSurrogate() }.ifBlank { "图片对话" }
         }
     }
+}
+
+internal fun StoredConversation.toTranscript(): ConversationTranscript {
+    val shown = turns.map { saved ->
+        val original = ConversationTurn(
+            saved.scope.turn.turnId, saved.input, saved.effort,
+            modelId = saved.modelProfile?.modelId, modelProfile = saved.modelProfile,
+            registeredTurn = saved.scope.turn, attachments = saved.attachments, toolsDisabled = saved.toolsDisabled,
+            memorySnapshotId = saved.memorySnapshotId,
+        )
+        val projection = TurnProjection()
+        saved.events.fold(original, projection::apply).copy(
+            state = saved.checkpoint.state,
+            cards = saved.cards.filterIsInstance<CardReadResult.Available>().map { it.card },
+            unavailableCards = saved.cards.filterIsInstance<CardReadResult.Unavailable>().map { it.audit },
+        )
+    }
+    return ConversationTranscript(conversationId, title, shown, shown.lastOrNull()?.effort ?: ReasoningEffort(), lastActiveAt)
 }
 
 private class TurnProjection {
@@ -847,11 +848,17 @@ private class TurnProjection {
                 turn.copy(cards = cards)
             }
         }
-        is AgentEvent.ToolTiming -> if (turn.steps.lastOrNull() != null) turn.copy(
-            steps = turn.steps.dropLast(1) + turn.steps.last().copy(elapsedMs = event.elapsedMs),
-        ) else turn
+        is AgentEvent.ToolTiming -> {
+            val timed = if (turn.steps.isEmpty()) turn else turn.copy(
+                steps = turn.steps.dropLast(1) + turn.steps.last().copy(elapsedMs = event.elapsedMs),
+            )
+            event.summary?.let { timed.withRecap(event.callId, result = it) } ?: timed
+        }
         is AgentEvent.ToolFailed -> turn.copy(failureMessage = event.failure.userMessage)
-        is AgentEvent.ApprovalResolved, is AgentEvent.EffectRecorded -> turn
+            .withRecap(event.callId, event.skillId, "失败：${event.failure.safeModelMessage()}")
+        is AgentEvent.EffectRecorded -> if (turn.toolHistory[event.callId]?.result == "已开始核对")
+            turn.withRecap(event.callId, result = "已登记回执") else turn
+        is AgentEvent.ApprovalResolved -> turn
     }
 
     private fun phaseChanged(turn: ConversationTurn, state: AgentTurnState, now: Long?): ConversationTurn {
@@ -859,7 +866,7 @@ private class TurnProjection {
             reasoningMs = null
             phaseStartedAt = null
             return turn.copy(state = state, assistantText = "", publicSummaries = emptyList(), steps = emptyList(),
-                elapsedMs = null, failureMessage = null, resumeMessage = null)
+                elapsedMs = null, failureMessage = null, resumeMessage = null, toolHistory = emptyMap())
         }
         val measured = phaseStartedAt?.let { started -> now?.let { (it - started).coerceAtLeast(0) } }
         if (turn.state is AgentTurnState.Reasoning && measured != null) reasoningMs = (reasoningMs ?: 0) + measured
@@ -879,10 +886,75 @@ private class TurnProjection {
         }
         if (label != null) steps = steps + ConversationStep(label, null)
         phaseStartedAt = now?.takeIf { label != null }
-        return turn.copy(state = state, steps = steps, elapsedMs = reasoningMs,
+        val updated = turn.copy(state = state, steps = steps, elapsedMs = reasoningMs,
             enteredTools = turn.enteredTools || state is AgentTurnState.Tooling ||
                 (state is AgentTurnState.Executing && (state.step as? ExecutionStep.Delivery)?.opIds?.isEmpty() != true))
+        return if (state is AgentTurnState.Tooling) updated.withRecap(state.callId, state.skill.skillId) else updated
     }
+}
+
+private fun ConversationTurn.withRecap(callId: String, skillId: String? = null, result: String? = null): ConversationTurn {
+    val previous = toolHistory[callId] ?: ConversationToolRecap()
+    return copy(toolHistory = toolHistory + (callId to ConversationToolRecap(skillId ?: previous.skillId, result ?: previous.result)))
+}
+
+private fun ConversationTurn.historyAnswer(): String {
+    val byCall = cards.groupBy(CardEnvelope::callId)
+    val recaps = (toolHistory.keys + byCall.keys + unavailableCards.mapNotNull { it.focusCallId }).map { callId ->
+        val recap = toolHistory[callId]
+        val card = byCall[callId]?.firstOrNull()
+        val id = recap?.skillId ?: card?.skillId ?: "工具"
+        val outcome = recap?.result?.takeUnless { it == "已开始核对" || it == "已登记回执" }
+            ?: card?.historyOutcome() ?: recap?.result ?: "历史回执不可读取"
+        "$id(${outcome.take(160).trimEnd { it.isHighSurrogate() }})"
+    }
+    val end = when (val final = state) {
+        is AgentTurnState.Paused -> "本轮暂停：${final.reason.historyLabel()}"
+        is AgentTurnState.Failed -> "本轮失败：${final.safeMessage.take(160).trimEnd { it.isHighSurrogate() }}"
+        is AgentTurnState.Cancelled -> if (final.reason == CancelReason.EmergencyStop) "本轮已急停" else "本轮已取消"
+        AgentTurnState.Input -> "本轮尚未执行"
+        else -> null
+    }
+    val details = listOfNotNull(recaps.takeIf { it.isNotEmpty() }?.joinToString("、", prefix = "本轮执行："), end)
+    return listOfNotNull(assistantText.takeIf(String::isNotEmpty),
+        details.takeIf { it.isNotEmpty() }?.joinToString("；", prefix = "[", postfix = "]"))
+        .joinToString("\n").ifEmpty { "[本轮无助手正文]" }
+}
+
+private fun CardEnvelope.historyOutcome(): String = when (val value = payload) {
+    is SkillUiPayload.CuaStepPreview -> {
+        val label = if (skillId == "cua.launch_target") value.targetAppLabel else value.safeTargetLabel
+        val status = when (value.effectState) {
+            CuaEffectState.Verified -> if (skillId == "cua.launch_target") "已打开" else "已核验"
+            CuaEffectState.Dispatched -> "已送达"
+            CuaEffectState.HandedToUser -> "已交还用户"
+            CuaEffectState.EffectUnknown -> "回执未知"
+            else -> "未执行"
+        }
+        "${label.take(80)}: $status"
+    }
+    is SkillUiPayload.CodeDiffSummary -> when (value.status) {
+        DiffStatus.AppliedVerified -> "已写入并核验"
+        DiffStatus.Draft -> "已暂存草稿"
+        DiffStatus.Undone -> "已撤销"
+        DiffStatus.EffectUnknown -> "回执未知"
+        else -> "未完成写入"
+    }
+    else -> "已登记回执"
+}
+
+private fun PauseReason.historyLabel(): String = when (this) {
+    PauseReason.User -> "用户暂停"
+    PauseReason.MissingCredential -> "缺少模型凭据"
+    PauseReason.MissingGrant -> "授权失效或缺失"
+    PauseReason.ApprovalExpired -> "确认超时"
+    PauseReason.Budget -> "达到执行或上下文预算"
+    PauseReason.Conflict -> "资源发生变化"
+    PauseReason.EffectUnknown -> "本轮效果需要核对"
+    PauseReason.ProcessDeath -> "应用进程中断"
+    PauseReason.BackgroundRestricted -> "后台运行受限"
+    PauseReason.ModelRequestEncoding -> "无法编码模型请求"
+    PauseReason.ModelContinuationUnavailable -> "模型续传不可用"
 }
 
 private fun AgentTurnState.isSettled(): Boolean = when (this) {

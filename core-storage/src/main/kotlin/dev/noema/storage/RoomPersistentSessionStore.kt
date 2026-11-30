@@ -436,7 +436,7 @@ class RoomPersistentSessionStore(
 
     private suspend fun readConversation(entity: ConversationEntity): StoredConversation = StoredConversation(
         entity.conversationId, entity.title, entity.lastActiveAt,
-        dao.turns(entity.conversationId, MAX_VISIBLE_TURNS).asReversed().mapNotNull { readTurn(it) },
+        dao.turns(entity.conversationId).mapNotNull { readTurn(it) },
     )
 
     private suspend fun readTurn(entity: TurnEntity): StoredTurn? {
@@ -463,7 +463,6 @@ class RoomPersistentSessionStore(
 
     private companion object {
         const val PAGE_SIZE = 64
-        const val MAX_VISIBLE_TURNS = 128
         val UncertainWorkspaceStates = setOf("Applying", "Undoing", "EffectUnknown")
         fun id(): String = UUID.randomUUID().toString()
     }

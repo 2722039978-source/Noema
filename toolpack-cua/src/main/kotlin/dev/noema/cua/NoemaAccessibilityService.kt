@@ -4,14 +4,21 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
+import android.graphics.Point
 import android.graphics.Rect
+import android.graphics.Region
+import android.graphics.RegionIterator
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.view.Display
 import android.view.KeyEvent
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.annotation.RequiresApi
 
 /** Android nodes and framework dispatch stay on the service's main thread. */
 class NoemaAccessibilityService : AccessibilityService() {
@@ -45,75 +52,155 @@ class NoemaAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    internal fun <T> withCurrentWindow(packageName: String, expectedId: Int? = null, use: (LocalWindow) -> T): T? {
+    internal fun <T> withCurrentWindow(
+        target: String, expectedId: Int? = null, forScreenshot: Boolean = false,
+        onManual: () -> Unit = {}, use: (LocalWindow) -> T,
+    ): T? {
+        if (!CuaTargetPackagePolicy.allows(packageName, target)) {
+            onManual()
+            return null
+        }
+        val displays = getSystemService(DisplayManager::class.java) ?: return null
+        val display = displays.getDisplay(Display.DEFAULT_DISPLAY)?.takeIf { it.isValid } ?: return null
+        val screen = display.realBounds()
         val all = windows
-        try {
-            val apps = all.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-            val focused = apps.singleOrNull { it.isFocused }
-            val active = focused ?: apps.singleOrNull { it.isActive }
-                ?: apps.maxByOrNull { it.layer }?.takeIf {
-                    all.any { item -> item.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && (item.isActive || item.isFocused) }
-                } ?: return null
-            if (expectedId != null && expectedId != active.id) return null
-            val display = if (Build.VERSION.SDK_INT >= 33) active.displayId else Display.DEFAULT_DISPLAY
-            if (display != Display.DEFAULT_DISPLAY) return null
-            val root = active.root ?: return null
-            try {
-                if (root.packageName?.toString() != packageName || root.windowId != active.id || !root.isVisibleToUser) return null
-                val bounds = Rect().also(active::getBoundsInScreen)
-                if (bounds.isEmpty) return null
-                val coverage = higherWindowCoverage(all, active, bounds) ?: return null
-                return use(LocalWindow(root, packageName, active.id, display, bounds,
-                    coverage.isEmpty(), coverage))
-            } finally {
-                root.release()
+        val roots = mutableMapOf<Int, AccessibilityNodeInfo?>()
+        var activeRoot: AccessibilityNodeInfo? = null
+
+        fun rootOf(window: AccessibilityWindowInfo): AccessibilityNodeInfo? {
+            if (window.id !in roots) {
+                roots[window.id] = if (Build.VERSION.SDK_INT >= 33) window.getRoot(0) else window.root
             }
+            return roots[window.id]
+        }
+
+        try {
+            val facts = all.map { window ->
+                val kind = window.kind()
+                val root = if (kind == CuaWindowKind.Application) rootOf(window) else null
+                CuaWindowFacts(window.id, window.layer, kind, window.isFocused,
+                    root?.takeIf { it.windowId == window.id }?.packageName?.toString(), root?.isVisibleToUser == true)
+            }
+            val selection = selectCuaWindow(facts, target)
+            val selected = when (selection) {
+                CuaWindowSelection.Manual -> {
+                    onManual()
+                    return null
+                }
+                CuaWindowSelection.TargetNotVisible -> return null
+                is CuaWindowSelection.Target -> all.firstOrNull { it.id == selection.id }
+                CuaWindowSelection.ActiveRootFallback -> {
+                    val fallback = if (Build.VERSION.SDK_INT >= 33) getRootInActiveWindow(0) else rootInActiveWindow
+                    activeRoot = fallback ?: return null
+                    val owner = fallback.packageName?.toString()
+                    if (owner != target) {
+                        if (owner != null && CuaTargetPackagePolicy.requiresManual(owner)) onManual()
+                        return null
+                    }
+                    val known = all.firstOrNull { it.id == fallback.windowId }
+                    val verification = known ?: fallback.window
+                    try {
+                        if (verification != null) {
+                            if (verification.kind() != CuaWindowKind.Application ||
+                                (Build.VERSION.SDK_INT >= 30 && verification.displayId != Display.DEFAULT_DISPLAY)
+                            ) return null
+                        } else if (displays.displays.any { it.displayId != Display.DEFAULT_DISPLAY }) return null
+                    } finally {
+                        if (verification !== known) verification?.release()
+                    }
+                    if (facts.any { it.focused && it.kind == CuaWindowKind.Application && it.id != fallback.windowId }) return null
+                    known
+                }
+            }
+            val root = activeRoot ?: selected?.let(::rootOf) ?: return null
+            if ((expectedId != null && root.windowId != expectedId) || (selected != null && root.windowId != selected.id) ||
+                !root.refresh() || root.packageName?.toString() != target || !root.isVisibleToUser
+            ) return null
+            val bounds = Rect()
+            if (selected != null) selected.getBoundsInScreen(bounds) else root.getBoundsInScreen(bounds)
+            if (!bounds.intersect(screen)) return null
+            val higher = all.filter { window ->
+                window.id != root.windowId &&
+                    (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD || selected == null || window.layer > selected.layer)
+            }
+            val overlaps = higher.mapNotNull { window ->
+                val rect = Rect().also(window::getBoundsInScreen)
+                rect.takeIf { it.intersect(bounds) }?.toNodeBounds()?.let { window to it }
+            }
+            val gestureCoverage = overlaps.mapNotNull { (window, area) ->
+                area.takeIf { window.kind() == CuaWindowKind.Keyboard || window.kind() == CuaWindowKind.Application }
+            }
+            val unobscured = selected != null && overlaps.none { (window, _) ->
+                window.kind() == CuaWindowKind.Keyboard ||
+                    window.kind() == CuaWindowKind.Application || rootOf(window)?.packageName?.toString() != packageName
+            }
+            val viewport = if (forScreenshot && Build.VERSION.SDK_INT >= 30 && selected != null &&
+                canUseGestureCoordinates() && higher.none { Rect().also(it::getBoundsInScreen).isEmpty }
+            ) screenshotViewport(display, screen, bounds, selected, all, facts, target) else emptyList()
+            return use(LocalWindow(root, target, root.windowId, Display.DEFAULT_DISPLAY, bounds, unobscured,
+                gestureCoverage, screen.toNodeBounds(), viewport, display.rotation, overlaps.map { it.second }))
         } finally {
+            val fallback = activeRoot
+            if (fallback != null && roots.values.none { it === fallback }) fallback.release()
+            roots.values.filterNotNull().forEach { it.release() }
             all.forEach { it.release() }
         }
     }
 
-    private fun higherWindowCoverage(
-        windows: List<AccessibilityWindowInfo>, active: AccessibilityWindowInfo, app: Rect,
-    ): List<NodeBounds>? {
-        val coverage = mutableListOf<NodeBounds>()
-        for (window in windows) {
-            if (window.id == active.id || window.layer <= active.layer) continue
-            if (Build.VERSION.SDK_INT >= 33 && window.displayId != active.displayId) continue
-            val rectangle = Rect().also(window::getBoundsInScreen)
-            val keyboard = window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
-            if (!keyboard && window.isFocused) return null
-            if (!Rect.intersects(app, rectangle)) continue
-            if (knownControlOverlay(window)) continue
-            val systemEdge = window.type == AccessibilityWindowInfo.TYPE_SYSTEM &&
-                ((rectangle.height() <= app.height() / 6 && (rectangle.top <= app.top || rectangle.bottom >= app.bottom)) ||
-                    (rectangle.width() <= app.width() / 6 && (rectangle.left <= app.left || rectangle.right >= app.right)))
-            if (!keyboard && !systemEdge) return null
-            rectangle.toNodeBounds()?.let(coverage::add)
+    @RequiresApi(30)
+    private fun screenshotViewport(
+        display: Display, screen: Rect, windowBounds: Rect, selected: AccessibilityWindowInfo,
+        all: List<AccessibilityWindowInfo>, facts: List<CuaWindowFacts>, target: String,
+    ): List<NodeBounds> = runCatching {
+        val displayContext = createDisplayContext(display)
+            .createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
+        val metrics = displayContext.getSystemService(WindowManager::class.java)?.maximumWindowMetrics
+            ?: return emptyList()
+        if (metrics.bounds != screen) return emptyList()
+        val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+            WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+        )
+        val appArea = Rect(insets.left, insets.top, screen.right - insets.right, screen.bottom - insets.bottom)
+        if (appArea.isEmpty) return emptyList()
+        // A translucent dialog can expose another app underneath. Require the display's app area, or a
+        // visible same-package backing window for a partial foreground window.
+        val backing = all.filter { window ->
+            window.layer < selected.layer && window.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                Rect.intersects(Rect().also(window::getBoundsInScreen), windowBounds)
         }
-        return coverage
+        if (backing.any { window -> facts.none { it.id == window.id && it.packageName == target } } ||
+            (!windowBounds.contains(appArea) && backing.isEmpty())
+        ) return emptyList()
+        val area = Region().also(selected::getRegionInScreen)
+        if (!area.op(appArea, Region.Op.INTERSECT)) return emptyList()
+        val iterator = RegionIterator(area)
+        val rect = Rect()
+        buildList {
+            while (iterator.next(rect)) rect.toNodeBounds()?.let(::add)
+        }
+    }.getOrDefault(emptyList())
+
+    @Suppress("DEPRECATION") // Android 26–29 only expose the full logical display via Display.
+    private fun Display.realBounds(): Rect {
+        val size = Point().also(::getRealSize)
+        return Rect(0, 0, size.x, size.y)
     }
 
-    private fun knownControlOverlay(window: AccessibilityWindowInfo): Boolean {
-        if (window.isFocused || (window.type != AccessibilityWindowInfo.TYPE_SYSTEM &&
-                window.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)) return false
-        val root = window.root ?: return false
-        try {
-            return root.packageName?.toString() == packageName && root.windowId == window.id
-        } finally {
-            root.release()
-        }
+    private fun AccessibilityWindowInfo.kind(): CuaWindowKind = when (type) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> CuaWindowKind.Application
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> CuaWindowKind.Keyboard
+        AccessibilityWindowInfo.TYPE_SYSTEM, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> CuaWindowKind.System
+        else -> CuaWindowKind.Other
     }
 
     @Suppress("DEPRECATION")
     internal fun canUseGestureCoordinates(): Boolean =
-        getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled == false &&
-            runCatching {
-                if (Build.VERSION.SDK_INT >= 33) {
-                    val config = magnificationController.magnificationConfig
-                    config != null && config.scale == 1f && (Build.VERSION.SDK_INT < 34 || !config.isActivated)
-                } else magnificationController.scale == 1f
-            }.getOrDefault(false)
+        getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled == false && runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                val config = magnificationController.magnificationConfig
+                magnificationAllowsCoordinates(config?.scale, if (Build.VERSION.SDK_INT >= 34) config?.isActivated else null)
+            } else magnificationAllowsCoordinates(magnificationController.scale, null)
+        }.getOrDefault(false)
 
     internal fun sendGesture(plan: CuaGesturePlan, finished: (Boolean) -> Unit): Boolean {
         if (!canUseGestureCoordinates()) return false

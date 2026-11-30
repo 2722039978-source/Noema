@@ -52,7 +52,7 @@ class MemoryTurnContextTest {
     }
 
     @Test
-    fun historyDerivedFromMemoryIsReusedOnlyWithTheSameSnapshot() = runBlocking {
+    fun visibleHistorySurvivesAChangedMemorySnapshotWithModelOnlyProvenance() = runBlocking {
         val runtime = ConversationRuntime(false, parent = this)
         val owner = SessionScope.Persistent(TurnRef("chat", "turn", "run"))
         val profile = ModelProfile("profile", "1", "test", URI("https://api.openai.com/v1/responses"), LlmProtocol.OpenAiResponses)
@@ -60,16 +60,15 @@ class MemoryTurnContextTest {
             listOf(MemoryBlockEntity("1", "prefs", "偏好", "Kotlin", true, 21))
         })
         val disclosure = ModelDisclosureScope(owner, profile, activeEpoch = { 0 })
-        memory.register(disclosure)
         val turn = ConversationTurn("past", "我的语言偏好", ReasoningEffort(), modelProfile = profile,
             assistantText = "偏好 Kotlin", state = AgentTurnState.Delivered(DeliveryOutcome.Completed, emptyList()),
             memorySnapshotId = memory.snapshotId)
         val history = ConversationTranscript("chat", "历史", listOf(turn), ReasoningEffort(), 1)
         try {
-            assertTrue(runtime.textHistory(history, profile, disclosure).isEmpty())
-            val allowed = runtime.textHistory(history, profile, disclosure, memory)
+            val allowed = runtime.textHistory(history, disclosure)
             assertEquals(1, allowed.size)
             assertTrue(disclosure.revalidateSources(allowed.single().messages.flatMap { it.sourceRefs }.toSet()))
+            assertFalse(disclosure.canRequestExternalDisclosure(allowed.single().messages.last().sourceRefs))
         } finally {
             runtime.close()
         }

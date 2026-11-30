@@ -27,7 +27,8 @@ import kotlinx.coroutines.launch
 class NoemaApplication : Application() {
     override fun onCreate() {
         super.onCreate()
-        taskForeground = TaskForegroundHost(this, applicationScope)
+        taskForeground = TaskForegroundHost(this, applicationScope,
+            ownsInteractiveTurn = { flavorHost.ownsInteractiveTurn(it) })
         UserTaskForegroundService.clearStaleApprovalNotices(this)
         applicationScope.launch(Dispatchers.IO) { CameraPhoto.clearStale(this@NoemaApplication) }
     }
@@ -76,7 +77,7 @@ class NoemaApplication : Application() {
             workspaceAuthorization = workspaceAuthorization, readMemory = memoryBlocks::enabled,
             verifyWorkspaceSource = workspaces::verifiesSource,
             onVisibleTurnRegistered = { page, turn, profile -> flavorHost.bindVisibleTurn(page, turn, profile) },
-            onPersistentTurnSettled = { turn, delivered -> flavorHost.finishCuaTurn(turn, delivered) },
+            onConversationRemoved = flavorHost::abandonConversation,
         ).also { runtime ->
             runtime.followModels(models.profiles.combine(modelSettingsGeneration) { rows, _ ->
                 rows.mapNotNull { row ->

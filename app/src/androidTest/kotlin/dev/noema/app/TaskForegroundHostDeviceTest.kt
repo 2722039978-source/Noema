@@ -101,6 +101,30 @@ class TaskForegroundHostDeviceTest {
         }
     }
 
+    @Test fun aPersistentInteractiveTurnContinuesWhenMainActivityStopsWithoutAService() = runBlocking {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val runtime = ConversationRuntime(temporary = false, parent = this)
+            val ownerScope = CoroutineScope(this@runBlocking.coroutineContext + Dispatchers.Main.immediate)
+            var bound: SessionScope.Persistent? = null
+            val host = withContext(Dispatchers.Main) {
+                TaskForegroundHost(app, ownerScope, ownsInteractiveTurn = { it == bound })
+            }
+            try {
+                val turn = startRound(host, runtime, serviceEligible = false)
+                withContext(Dispatchers.Main) { bound = turn.run.scope as SessionScope.Persistent }
+                withTimeout(5_000L) { turn.streaming.await() }
+                scenario.moveToState(Lifecycle.State.CREATED)
+                assertTrue(turn.run.isActive)
+                turn.assertDelivered()
+            } finally {
+                withContext(Dispatchers.Main) {
+                    app.unregisterActivityLifecycleCallbacks(host)
+                    runtime.close()
+                }
+            }
+        }
+    }
+
     private fun <T : Activity> verifyVisibleRounds(activity: Class<T>, temporary: Boolean) = runBlocking {
         ActivityScenario.launch(activity).use {
             val runtime = ConversationRuntime(temporary = temporary, parent = this)

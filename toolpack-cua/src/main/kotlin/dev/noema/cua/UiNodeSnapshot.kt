@@ -15,9 +15,22 @@ data class NodeSensitivity(
 /** Screen pixels, with exclusive right and bottom edges. */
 data class NodeBounds(val left: Int, val top: Int, val right: Int, val bottom: Int) {
     init { require(left < right && top < bottom) }
-    internal val center get() = CuaPoint(left + (right - left) / 2, top + (bottom - top) / 2)
+    internal val width get() = right - left
+    internal val height get() = bottom - top
+    internal val center get() = CuaPoint(left + width / 2, top + height / 2)
     internal fun contains(point: CuaPoint) = point.x in left until right && point.y in top until bottom
     internal fun overlaps(other: NodeBounds) = left < other.right && right > other.left && top < other.bottom && bottom > other.top
+    internal fun intersection(other: NodeBounds): NodeBounds? = if (!overlaps(other)) null else
+        NodeBounds(maxOf(left, other.left), maxOf(top, other.top), minOf(right, other.right), minOf(bottom, other.bottom))
+
+    internal fun pixel(point: CuaPoint): CuaPoint? {
+        if (!point.normalized) return null
+        // Round to the nearest pixel and map 1000 to the last pixel inside the display.
+        return CuaPoint(
+            left + ((point.x.toLong() * (width - 1) + 500) / 1000).toInt(),
+            top + ((point.y.toLong() * (height - 1) + 500) / 1000).toInt(),
+        )
+    }
 }
 
 data class PublicNodeFields(
@@ -50,4 +63,5 @@ data class UiTreeSnapshot(
     val snapshotId: String, val sessionId: String, val epoch: Long, val packageName: String,
     val windowId: Int, val windowVersion: Long, val roots: List<UiNodeSnapshot>, val truncated: Boolean,
     val displayBounds: NodeBounds? = null,
+    val windowBounds: NodeBounds? = displayBounds,
 )

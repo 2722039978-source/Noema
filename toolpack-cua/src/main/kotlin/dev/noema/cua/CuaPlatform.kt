@@ -20,6 +20,7 @@ import android.os.Process
 import android.os.UserHandle
 import android.os.UserManager
 import android.provider.Settings
+import java.util.Locale
 
 internal class CuaPlatform(val context: Context, private val icon: Int) {
     private val notifications = context.getSystemService(NotificationManager::class.java)
@@ -184,19 +185,28 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
 
 internal object CuaTargetPackagePolicy {
     private val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+")
+    private val launcherSegment = Regex("(?:^|\\.)launcher[0-9]*(?:\\.|$)")
     private val protectedSegment = Regex(
         "(?:^|\\.)(?:settings|systemui|permissioncontroller|packageinstaller|documentsui|devicepolicy|inputmethod|" +
-            "credentialmanager|passwordmanager|launcher[0-9]*)(?:\\.|$)",
+            "credentialmanager|passwordmanager|passwordsafe|keepass|authenticator|bank|banking|[a-z0-9]+bank)(?:\\.|$)",
     )
     private val protectedPackages = setOf(
-        "com.android.keychain", "com.google.android.gms", "com.google.android.gsf",
+        "android", "com.android.keychain", "com.google.android.gms", "com.google.android.gsf",
         "com.bitwarden.android", "com.x8bit.bitwarden", "com.agilebits.onepassword", "com.onepassword.android",
         "com.lastpass.lpandroid", "com.dashlane", "com.kunzisoft.keepass.free", "com.microsoft.aad.authenticator",
         "com.google.android.apps.authenticator2", "com.google.android.apps.walletnfcrel", "com.alipay.mobile.alipay",
+        "cmb.pb", "com.icbc", "com.chinamworld.main", "com.chinamworld.bocmbci", "com.ccb.longjilife",
+        "com.bankcomm.bankcomm", "com.abchina.dnps", "cn.com.cmbc.newmbank", "com.cib.cibmb", "com.android.bankabc",
     )
 
+    fun requiresManual(candidate: String): Boolean {
+        val normalized = candidate.lowercase(Locale.ROOT)
+        return normalized in protectedPackages || protectedSegment.containsMatchIn(normalized)
+    }
+
     fun allows(host: String, candidate: String): Boolean = candidate != host && candidate.length in 3..200 &&
-        packagePattern.matches(candidate) && candidate !in protectedPackages && !protectedSegment.containsMatchIn(candidate)
+        packagePattern.matches(candidate) && !requiresManual(candidate) &&
+        !launcherSegment.containsMatchIn(candidate.lowercase(Locale.ROOT))
 }
 
 internal fun <App> selectCuaTargets(

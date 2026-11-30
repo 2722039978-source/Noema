@@ -13,6 +13,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -43,7 +44,11 @@ class ProjectionFixtureActivity : Activity() {
         val layout = FrameLayout(this).apply {
             isFocusableInTouchMode = true
             addView(PatternView(context), FrameLayout.LayoutParams(-1, -1))
-            addView(EditText(context).apply {
+            if (intent.getBooleanExtra(ShowIncompleteSafeBranch, false)) {
+                addView(UnavailableChildContainer(context), FrameLayout.LayoutParams(140, 90, Gravity.CENTER))
+                addView(TextView(context).apply { text = "公开文字区域" },
+                    FrameLayout.LayoutParams(160, 55, Gravity.TOP or Gravity.START))
+            } else addView(EditText(context).apply {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 setText("fixture-test-secret")
                 contentDescription = "投屏验收密码控件"
@@ -96,6 +101,24 @@ class ProjectionFixtureActivity : Activity() {
         override fun getAccessibilityClassName(): CharSequence = "noema.fixture.OpaqueControl"
     }
 
+    private class UnavailableChildContainer(context: Context) : FrameLayout(context) {
+        init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES }
+
+        private val provider = object : AccessibilityNodeProvider() {
+            @Suppress("DEPRECATION")
+            override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
+                if (virtualViewId != View.NO_ID) return null
+                return AccessibilityNodeInfo.obtain(this@UnavailableChildContainer).apply {
+                    this@UnavailableChildContainer.onInitializeAccessibilityNodeInfo(this)
+                    className = "android.widget.FrameLayout"
+                    addChild(this@UnavailableChildContainer, 750)
+                }
+            }
+        }
+
+        override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = provider
+    }
+
     /** Framework nodes for exact reported class names without adding production widget dependencies. */
     private class ReportedContainer(context: Context, private val reportedClass: String) : LinearLayout(context) {
         init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES }
@@ -135,5 +158,6 @@ class ProjectionFixtureActivity : Activity() {
 
     internal companion object {
         const val ShowAccessibilityContainers = "show_accessibility_containers"
+        const val ShowIncompleteSafeBranch = "show_incomplete_safe_branch"
     }
 }

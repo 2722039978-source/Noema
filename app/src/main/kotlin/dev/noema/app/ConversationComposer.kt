@@ -92,7 +92,9 @@ internal fun ConversationComposer(
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val compact = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val photos = if (onSubmitWithImages != null) rememberDraftPhotos(enabled && !busy && !sending, model?.supportsImages == true) else null
+    val photos = if (onSubmitWithImages != null) {
+        rememberDraftPhotos(temporary, enabled && !busy && !sending, model?.supportsImages == true)
+    } else null
     var lastCameraTrigger by remember { mutableIntStateOf(cameraTrigger) }
     LaunchedEffect(cameraTrigger) {
         if (cameraTrigger != lastCameraTrigger) {

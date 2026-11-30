@@ -18,6 +18,10 @@ internal class LocalWindow(
     val bounds: Rect,
     val unobscured: Boolean,
     val coverage: List<NodeBounds> = emptyList(),
+    val displayBounds: NodeBounds? = bounds.toNodeBounds(),
+    val screenshotViewport: List<NodeBounds> = emptyList(),
+    val rotation: Int = 0,
+    val screenshotOcclusions: List<NodeBounds> = coverage,
 ) {
     data class Candidate(
         val path: List<Int>,
@@ -32,6 +36,8 @@ internal class LocalWindow(
         val focused: Boolean,
         val scrollDirections: Set<CuaSwipeDirection>,
         val hazard: CuaActionClass?,
+        val publicPixelBounds: NodeBounds? = null,
+        val isLeaf: Boolean = true,
     )
 
     data class Collection(
@@ -42,6 +48,9 @@ internal class LocalWindow(
         val redactedCount: Int,
         val proofComplete: Boolean,
         val screenHazard: CuaActionClass?,
+        val hasSensitiveContent: Boolean = false,
+        val hasPassword: Boolean = false,
+        val pixelOnlyMasks: Set<NodeBounds> = emptySet(),
     ) {
         fun rebound(expected: Candidate): String? {
             val node = hitCandidates.singleOrNull { it.semanticKey == expected.semanticKey } ?: return null
@@ -53,49 +62,61 @@ internal class LocalWindow(
         val candidates = linkedMapOf<String, Candidate>()
         val hitCandidates = mutableListOf<Candidate>()
         val masked = mutableListOf<CuaMaskedRegion>()
+        val pixelOnlyMasks = mutableSetOf<NodeBounds>()
         val seen = mutableSetOf<AccessibilityNodeInfo>()
         var visibleRows = 0
         var redacted = 0
         var complete = true
         var truncated = false
         var screenHazard: CuaActionClass? = null
+        var sensitiveContent = false
+        var hasPassword = false
         val deadline = SystemClock.uptimeMillis() + budgetMs
 
-        fun redacted(rectangle: NodeBounds?, path: List<Int>, sensitive: Boolean, emit: Boolean): UiNodeSnapshot? {
+        fun omitPixels(ancestor: NodeBounds) {
+            complete = false
+            pixelOnlyMasks.add(ancestor)
+        }
+
+        fun redacted(rectangle: NodeBounds?, ancestor: NodeBounds, path: List<Int>, sensitive: Boolean, emit: Boolean): UiNodeSnapshot? {
             redacted++
+            if (sensitive) sensitiveContent = true
             if (rectangle != null) masked.add(CuaMaskedRegion(rectangle, path, sensitive))
-            else complete = false
+            else omitPixels(ancestor)
             return if (emit) UiNodeSnapshot.Redacted else null
         }
 
         fun visit(
             node: AccessibilityNodeInfo, path: List<Int>, parents: String, parentHazard: CuaActionClass?,
+            ancestor: NodeBounds,
         ): UiNodeSnapshot? {
             if (!seen.add(node)) return null
             if (!node.isVisibleToUser) return null
             val emit = visibleRows < MAX_PUBLIC_ROWS
             if (emit) visibleRows++ else truncated = true
             val rectangle = node.clippedBounds()
-            if (!hasOwner(node)) return redacted(rectangle, path, true, emit)
+            val safeBounds = rectangle ?: ancestor
+            if (!hasOwner(node)) return redacted(rectangle, ancestor, path, true, emit)
             val metadata = node.metadata()
             val role = CuaNodePolicy.role(metadata)
             val resource = metadata.resourceName?.substringAfterLast('/')
             val metadataHazard = CuaNodePolicy.hazard(resource, metadata.className)
             fun rememberScreenHazard(hazard: CuaActionClass?) {
-                if (screenHazard == null && hazard in screenWideHazards &&
+                if (hazard in screenWideHazards &&
                     (role == CuaNodeRole.Container || role == CuaNodeRole.Text || CuaNodePolicy.isCredential(resource))
-                ) screenHazard = hazard
+                ) screenHazard = CuaNodePolicy.strongest(listOf(screenHazard, hazard))
             }
             rememberScreenHazard(metadataHazard)
             val sensitivity = CuaNodePolicy.sensitivity(metadata)
             if (sensitivity.redacted) {
+                if (sensitivity.isPassword) hasPassword = true
                 val private = sensitivity.isPassword || sensitivity.sensitiveInput || sensitivity.accessibilityDataSensitive
-                return redacted(rectangle, path, private, emit)
+                return redacted(rectangle, ancestor, path, private, emit)
             }
             val target = candidate(node, path, parents, metadata, rectangle, parentHazard, ::rememberScreenHazard)
-                ?: return redacted(rectangle, path, true, emit)
+                ?: return redacted(rectangle, ancestor, path, true, emit)
             if (metadata.clickable || metadata.scrollable || metadata.editable || metadata.checkable) {
-                if (rectangle == null) complete = false
+                if (rectangle == null) omitPixels(ancestor)
                 else if (!node.isEnabled) masked.add(CuaMaskedRegion(rectangle, path, false))
             }
             hitCandidates.add(target)
@@ -109,32 +130,37 @@ internal class LocalWindow(
                 val count = node.childCount
                 for (i in 0 until count) {
                     if (seen.size >= MAX_SCAN_NODES || path.size + 1 >= MAX_DEPTH || SystemClock.uptimeMillis() >= deadline) {
-                        complete = false
+                        omitPixels(safeBounds)
                         break
                     }
                     val child = node.getChild(i)
                     if (child == null) {
-                        complete = false
+                        omitPixels(safeBounds)
                         continue
                     }
                     if (child in seen) {
                         child.release()
                         continue
                     }
-                    visit(child, path + i, target.identity, target.hazard)?.let(::add)
+                    visit(child, path + i, target.identity, target.hazard, safeBounds)?.let(::add)
                 }
             }
             return fields?.let { UiNodeSnapshot.Visible(it, Collections.unmodifiableList(children)) }
         }
 
         try {
-            val roots = listOfNotNull(visit(root, emptyList(), "", null))
+            val roots = listOfNotNull(visit(root, emptyList(), "", null, checkNotNull(bounds.toNodeBounds())))
             val snapshot = UiTreeSnapshot(UUID.randomUUID().toString(), sessionId, epoch, packageName, windowId,
-                windowVersion, Collections.unmodifiableList(roots), truncated || !complete, bounds.toNodeBounds())
-            return Collection(snapshot, candidates.toMap(), hitCandidates.toList(), masked.toList(), redacted, complete, screenHazard)
+                windowVersion, Collections.unmodifiableList(roots), truncated || !complete, displayBounds, bounds.toNodeBounds())
+            return Collection(snapshot, candidates.toMap(), hitCandidates.toList(), masked.toList(), redacted, complete,
+                screenHazard, sensitiveContent, hasPassword, pixelOnlyMasks.toSet())
         } finally {
             seen.filterNot { it === root }.forEach { it.release() }
         }
+    }
+
+    fun click(expected: Candidate): Boolean = withFreshCandidate(expected) { target, node ->
+        target.clickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     }
 
     fun setText(expected: Candidate, text: String): Boolean = withFreshCandidate(expected) { target, node ->
@@ -196,19 +222,24 @@ internal class LocalWindow(
         val editable = enabled && metadata.editable && metadata.canSetText
         val fingerprint = hash(semanticKey, rectangle, description, text, enabled,
             metadata.clickable, editable, directions)
+        val pixels = rectangle.takeIf {
+            !metadata.hasChildren && metadata.className?.startsWith("android.widget.") == true &&
+                role in pixelLeafRoles && label.isNotBlank() && hazard == null
+        }
         return Candidate(path, identity, semanticKey, fingerprint, label, role, rectangle, enabled && metadata.clickable,
-            editable, node.isFocused, directions, hazard)
+            editable, node.isFocused, directions, hazard, pixels, !metadata.hasChildren)
     }
 
     private fun hasOwner(node: AccessibilityNodeInfo) =
         node.windowId == windowId && node.packageName?.toString() == packageName
 
     private fun AccessibilityNodeInfo.metadata(): CuaNodeMetadata {
+        val password = isPassword
+        val sensitive = Build.VERSION.SDK_INT >= 34 && isAccessibilityDataSensitive
         val actionIds = actionList.mapTo(mutableSetOf()) { it.id }
         val editable = isEditable || AccessibilityNodeInfo.ACTION_SET_TEXT in actionIds
         return CuaNodeMetadata(
-            className?.toString(), viewIdResourceName, inputType, isPassword,
-            Build.VERSION.SDK_INT >= 34 && isAccessibilityDataSensitive, editable,
+            className?.toString(), viewIdResourceName, inputType, password, sensitive, editable,
             isVisibleToUser, isClickable || AccessibilityNodeInfo.ACTION_CLICK in actionIds,
             isScrollable, isCheckable, movementGranularities != 0 || (Build.VERSION.SDK_INT >= 28 && isHeading),
             AccessibilityNodeInfo.ACTION_SET_TEXT in actionIds, childCount != 0,
@@ -259,6 +290,9 @@ internal class LocalWindow(
         const val MAX_DEPTH = 24
         const val COLLECTION_BUDGET_MS = 120L
         const val HEX = "0123456789abcdef"
-        val screenWideHazards = setOf(CuaActionClass.Pay, CuaActionClass.Transfer, CuaActionClass.GrantSensitivePermission)
+        val pixelLeafRoles = setOf(CuaNodeRole.Text, CuaNodeRole.Image, CuaNodeRole.Action, CuaNodeRole.Choice)
+        val screenWideHazards = setOf(
+            CuaActionClass.Pay, CuaActionClass.Transfer, CuaActionClass.GrantSensitivePermission, CuaActionClass.Handoff,
+        )
     }
 }

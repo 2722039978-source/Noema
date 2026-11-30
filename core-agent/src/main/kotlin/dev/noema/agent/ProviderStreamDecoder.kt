@@ -10,7 +10,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import java.io.InputStream
 
-internal const val MAX_PROVIDER_CALLS = 24
+internal const val MAX_PROVIDER_CALLS = MAX_RUN_TOOL_CALLS
 internal const val MAX_PROVIDER_BLOCKS = 128
 internal const val MAX_CONTINUATION_BYTES = 1024 * 1024
 

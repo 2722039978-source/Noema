@@ -11,6 +11,7 @@ import dev.noema.agent.JournalUpdate
 import dev.noema.agent.ReasoningEffort
 import dev.noema.agent.RunCheckpoint
 import dev.noema.agent.ScopedEvent
+import dev.noema.agent.DeliveryOutcome
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -71,6 +72,37 @@ class MemoryAndHistoryStoreTest {
             assertTrue(db.sessionDao().events(first.turn.runId, 0, 100).isEmpty())
             assertEquals("other", sessions.conversation(other.turn.conversationId)?.title)
             assertEquals(listOf(other.turn.conversationId), sessions.history().map { it.conversationId })
+        }
+    }
+
+    @Test
+    fun reopeningRoomPreservesMoreThan128TurnsInConversationOrderWithRecaps() = runBlocking {
+        val name = "history-reopen-${UUID.randomUUID()}.db"
+        try {
+            var conversationId: String? = null
+            withDatabase(NoemaDatabase.open(context, name)) { db ->
+                val sessions = RoomPersistentSessionStore(db, AndroidWorkspaceStore(context, db))
+                repeat(130) { index ->
+                    val turn = sessions.openTurn(PersistentTurnInput(conversationId, "历史", "输入 $index", ReasoningEffort(), null))
+                    conversationId = turn.turn.conversationId
+                    if (index == 0) {
+                        val settled = AgentTurnState.Delivered(DeliveryOutcome.Completed, emptyList())
+                        sessions.append(JournalUpdate(turn, 0, listOf(
+                            ScopedEvent(turn, AgentEvent.ToolTiming("first-call", 10, "index.html: 已写入")),
+                            ScopedEvent(turn, AgentEvent.StateChanged(settled)),
+                        ), RunCheckpoint(turn, settled, null)))
+                    }
+                }
+            }
+            withDatabase(NoemaDatabase.open(context, name)) { db ->
+                val sessions = RoomPersistentSessionStore(db, AndroidWorkspaceStore(context, db))
+                val restored = requireNotNull(sessions.conversation(requireNotNull(conversationId)))
+                assertEquals((0 until 130).map { "输入 $it" }, restored.turns.map { it.input })
+                assertEquals(AgentEvent.ToolTiming("first-call", 10, "index.html: 已写入"),
+                    restored.turns.first().events.first().entry.event)
+            }
+        } finally {
+            context.deleteDatabase(name)
         }
     }
 

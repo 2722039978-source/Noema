@@ -38,4 +38,17 @@ class CuaTaskAuthorizationTest {
         assertNull(pending.bind("visible-page", "conversation", owner))
         assertTrue(checkNotNull(pending.bind("visible-page", "conversation", owner, "profile-or-origin-digest")).owns(owner))
     }
+
+    @Test fun aFreshVisibleTurnInTheSameConversationCanRebindToTheNewlySelectedModel() {
+        val bound = checkNotNull(CuaTaskAuthorization("home-instance", null, modelBinding = "first")
+            .bind("home-instance", null, owner, "first"))
+        val next = SessionScope.Persistent(TurnRef("conversation", "next-turn", "next-run"))
+        val rebound = checkNotNull(bound.bind("reopened-page", "conversation", next, "second"))
+        assertEquals("second", rebound.modelBinding)
+        assertTrue(rebound.owns(next))
+        assertFalse(rebound.owns(owner))
+        assertNull(rebound.bind("reopened-page", "conversation", owner, "first"))
+        val stranger = next.copy(turn = next.turn.copy(conversationId = "another"))
+        assertNull(rebound.bind("other-page", "another", stranger, "second"))
+    }
 }

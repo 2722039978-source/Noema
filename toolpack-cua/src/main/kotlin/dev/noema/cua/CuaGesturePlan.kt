@@ -3,9 +3,22 @@ package dev.noema.cua
 import dev.noema.skills.CuaActionClass
 
 internal data class CuaGesturePlan(val start: CuaPoint, val end: CuaPoint) {
-    fun hits(area: NodeBounds): Boolean =
-        minOf(start.x, end.x) < area.right && maxOf(start.x, end.x) >= area.left &&
-            minOf(start.y, end.y) < area.bottom && maxOf(start.y, end.y) >= area.top
+    fun hits(area: NodeBounds): Boolean {
+        var enter = 0.0
+        var exit = 1.0
+
+        fun clip(from: Int, to: Int, low: Int, high: Int): Boolean {
+            if (from == to) return from in low until high
+            val delta = to.toDouble() - from
+            val a = (low.toDouble() - from) / delta
+            val b = (Math.nextDown(high.toDouble()) - from) / delta
+            enter = maxOf(enter, minOf(a, b))
+            exit = minOf(exit, maxOf(a, b))
+            return enter <= exit
+        }
+
+        return clip(start.x, end.x, area.left, area.right) && clip(start.y, end.y, area.top, area.bottom)
+    }
 }
 
 internal data class CuaMaskedRegion(val bounds: NodeBounds, val path: List<Int>, val sensitive: Boolean)
@@ -14,6 +27,7 @@ internal data class CuaActionTarget(
     val effect: CuaActionClass,
     val candidate: LocalWindow.Candidate? = null,
     val gesture: CuaGesturePlan? = null,
+    val nodeClick: Boolean = false,
 ) {
     val label: String get() = candidate?.label?.takeIf(String::isNotBlank) ?: when (effect) {
         CuaActionClass.Handoff -> "敏感控件"
@@ -21,10 +35,10 @@ internal data class CuaActionTarget(
     }
 
     fun matches(other: CuaActionTarget): Boolean =
-        effect == other.effect && gesture == other.gesture && candidate?.fingerprint == other.candidate?.fingerprint
+        effect == other.effect && gesture == other.gesture && nodeClick == other.nodeClick &&
+            candidate?.fingerprint == other.candidate?.fingerprint
 }
 
-/** Resolves only single-hit gestures against bounds, paths and semantics observed by the Android host. */
 internal object CuaGesturePolicy {
     private val unknown = CuaActionTarget(CuaActionClass.Unknown)
     private val manual = CuaActionTarget(CuaActionClass.Handoff)
@@ -32,112 +46,127 @@ internal object CuaGesturePolicy {
     fun evaluate(
         operation: CuaOperation, observed: LocalWindow.Collection, obstructions: List<NodeBounds>,
     ): CuaActionTarget {
-        if (!observed.proofComplete) return unknown
-        val candidates = observed.hitCandidates
-        val screenHazard = observed.screenHazard
+        val named = operation.nodeRef?.let { observed.candidates[it] ?: return unknown }
         return when (operation) {
             is CuaOperation.Tap -> {
-                val named = operation.nodeRef?.let { observed.candidates[it] ?: return unknown }
-                val point = operation.point ?: named?.bounds?.center ?: return unknown
-                val target = tap(point, named, candidates, observed.masked, obstructions)
-                if (target.effect == CuaActionClass.Select && screenHazard != null) target.copy(effect = screenHazard)
-                else target
+                val point = operation.point?.let { observed.snapshot.displayBounds?.pixel(it) }
+                    ?: named?.bounds?.center ?: return unknown
+                tap(point, named, observed, obstructions)
             }
             is CuaOperation.InputText -> {
-                val field = observed.candidates[operation.nodeRef] ?: return unknown
-                val center = field.bounds?.center ?: return unknown
-                val target = tap(center, field, candidates, observed.masked, obstructions)
+                val point = operation.point?.let { observed.snapshot.displayBounds?.pixel(it) }
+                    ?: named?.bounds?.center ?: return unknown
+                val field = named ?: observed.hitCandidates.filter { it.editable && it.bounds?.contains(point) == true }
+                    .maxByOrNull { it.path.size }
+                val target = tap(point, field, observed, obstructions, forText = true)
                 when {
                     target.effect != CuaActionClass.Select -> target
-                    screenHazard != null -> target.copy(effect = screenHazard)
-                    field.editable && CuaNodePolicy.ordinaryText(operation.value) ->
-                        CuaActionTarget(CuaActionClass.Edit, field)
-                    field.editable -> manual
-                    else -> unknown
+                    field?.editable != true -> unknown
+                    CuaNodePolicy.ordinaryText(operation.value) -> target.copy(effect = CuaActionClass.Edit)
+                    else -> manual
                 }
             }
-            is CuaOperation.Swipe -> {
-                // A gesture may trigger handlers on a transaction screen even when the intended action is scrolling.
-                if (screenHazard != null) return CuaActionTarget(screenHazard)
-                val named = operation.nodeRef?.let { listOf(observed.candidates[it] ?: return unknown) }
-                (named ?: candidates).mapNotNull { area ->
-                    swipe(operation.direction, area, candidates, observed.masked, obstructions)
-                }.singleOrNull() ?: unknown
-            }
-            is CuaOperation.SystemAction -> {
-                if (screenHazard != null) CuaActionTarget(screenHazard) else CuaActionTarget(CuaActionClass.Select)
-            }
+            is CuaOperation.Swipe -> swipe(operation, named, observed, obstructions)
+            is CuaOperation.SystemAction -> CuaActionTarget(observed.screenHazard ?: CuaActionClass.Select)
             CuaOperation.Observe, CuaOperation.LaunchTarget -> CuaActionTarget(CuaActionClass.Observe)
         }
     }
 
     private fun tap(
-        point: CuaPoint, named: LocalWindow.Candidate?, candidates: List<LocalWindow.Candidate>,
-        masked: List<CuaMaskedRegion>, obstructions: List<NodeBounds>,
+        point: CuaPoint, named: LocalWindow.Candidate?, observed: LocalWindow.Collection, obstructions: List<NodeBounds>,
+        forText: Boolean = false,
     ): CuaActionTarget {
-        if (obstructions.any { it.contains(point) }) return unknown
-        val maskedHits = masked.filter { it.bounds.contains(point) }
-        if (maskedHits.isNotEmpty()) return if (maskedHits.any(CuaMaskedRegion::sensitive)) manual else unknown
-        val hits = candidates.filter { it.bounds?.contains(point) == true }
-        val actionHits = hits.filter { it.clickable || it.editable }
-        val hit = actionHits.maxByOrNull { it.path.size } ?: return unknown
-        val forwardedHazard = candidates.firstNotNullOfOrNull { node ->
-            node.hazard.takeIf {
-                node.bounds?.contains(point) == true || hit.path.isAncestorOf(node.path)
+        if (observed.snapshot.windowBounds?.contains(point) != true || obstructions.any { it.contains(point) }) return unknown
+        val maskedHits = observed.masked.filter { it.bounds.contains(point) }
+        if (maskedHits.any(CuaMaskedRegion::sensitive)) return manual
+        val hits = observed.hitCandidates.filter { it.bounds?.contains(point) == true }
+        if (hits.none {
+                it.clickable || it.editable ||
+                    (it.isLeaf && it.role != CuaNodeRole.Container && it.role != CuaNodeRole.ScrollArea)
             }
+        ) return unknown
+        val hit = named ?: hits.filter { it.clickable || it.editable }.maxByOrNull { it.path.size }
+        val possibleEffects = observed.hitCandidates.mapNotNull { node ->
+            node.hazard?.takeIf { node.bounds?.contains(point) == true || hit?.path?.isAncestorOf(node.path) == true }
         }
-        if (forwardedHazard != null) return CuaActionTarget(forwardedHazard, hit)
-        if (masked.any { hit.path.isAncestorOf(it.path) }) return unknown
-        if (hits.any { !it.path.isInSameBranchAs(hit.path) }) return unknown
-        if (named != null && named.fingerprint != hit.fingerprint) return unknown
-        val identified = identify(hit, candidates) ?: return unknown
-        return CuaActionTarget(CuaActionClass.Select, identified, CuaGesturePlan(point, point))
+        val hazard = CuaNodePolicy.strongest(possibleEffects + observed.screenHazard)
+        if (hazard != null) return CuaActionTarget(hazard, hit)
+        if (observed.masked.any { it.sensitive && hit?.path?.isAncestorOf(it.path) == true }) return manual
+        if (maskedHits.isNotEmpty()) return unknown
+        val omitted = observed.pixelOnlyMasks.any { it.contains(point) }
+        val nodeClick = !forText && hit?.clickable == true && (named != null || (omitted && hits.none {
+            it.clickable && it.path != hit.path && !it.path.isAncestorOf(hit.path) && !hit.path.isAncestorOf(it.path)
+        }))
+        val focusedEdit = forText && hit?.editable == true && hit.focused
+        if (omitted && !nodeClick && !focusedEdit) return unknown
+        val gesture = if (nodeClick || focusedEdit) null else CuaGesturePlan(point, point)
+        return CuaActionTarget(CuaActionClass.Select, hit, gesture, nodeClick)
     }
 
     private fun swipe(
-        direction: CuaSwipeDirection, area: LocalWindow.Candidate, candidates: List<LocalWindow.Candidate>,
-        masked: List<CuaMaskedRegion>, obstructions: List<NodeBounds>,
-    ): CuaActionTarget? {
-        val bounds = area.bounds ?: return null
-        if (direction !in area.scrollDirections || area.hazard != null) return null
-        val vertical = direction == CuaSwipeDirection.Up || direction == CuaSwipeDirection.Down
-        val width = bounds.right - bounds.left
-        val height = bounds.bottom - bounds.top
-        if ((if (vertical) height else width) < MIN_SCROLL_SPAN) return null
-        val reverse = direction == CuaSwipeDirection.Up || direction == CuaSwipeDirection.Left
-        for (fraction in listOf(50, 25, 75)) {
-            val a = if (vertical) CuaPoint(bounds.left + width * fraction / 100, bounds.top + height / 4)
-                else CuaPoint(bounds.left + width / 4, bounds.top + height * fraction / 100)
-            val b = if (vertical) a.copy(y = bounds.bottom - height / 4)
-                else a.copy(x = bounds.right - width / 4)
-            val gesture = if (reverse) CuaGesturePlan(b, a) else CuaGesturePlan(a, b)
-            if (obstructions.any(gesture::hits) || masked.any { gesture.hits(it.bounds) }) continue
-            val unsafe = candidates.any { node ->
-                node !== area && node.bounds?.let(gesture::hits) == true &&
-                    (node.hazard != null || node.editable || (node.clickable && identify(node, candidates) == null) ||
-                        (node.scrollDirections.isNotEmpty() && !node.path.isAncestorOf(area.path)) ||
-                        !node.path.isInSameBranchAs(area.path))
-            }
-            if (!unsafe) return CuaActionTarget(CuaActionClass.Scroll, area, gesture)
+        operation: CuaOperation.Swipe, named: LocalWindow.Candidate?, observed: LocalWindow.Collection,
+        obstructions: List<NodeBounds>,
+    ): CuaActionTarget {
+        val window = observed.snapshot.windowBounds ?: return unknown
+        observed.screenHazard?.let { return CuaActionTarget(it) }
+        val direction = operation.direction
+        if (direction == null) {
+            val display = observed.snapshot.displayBounds ?: return unknown
+            val start = operation.start?.let(display::pixel) ?: return unknown
+            val end = operation.end?.let(display::pixel) ?: return unknown
+            if (!window.contains(start) || !window.contains(end) || start == end) return unknown
+            return checkSwipe(CuaGesturePlan(start, end), null, observed, obstructions)
         }
-        return null
+        if (named != null) {
+            val bounds = named.bounds?.intersection(window) ?: return unknown
+            return directionalSwipe(direction, bounds, named, observed, obstructions)
+        }
+        val scrollAreas = observed.hitCandidates.filter { direction in it.scrollDirections && it.bounds != null }
+            .sortedByDescending { it.bounds!!.width.toLong() * it.bounds.height }
+        if (scrollAreas.isEmpty()) return directionalSwipe(direction, window, null, observed, obstructions)
+        return scrollAreas.firstNotNullOfOrNull { area ->
+            val bounds = area.bounds?.intersection(window) ?: return@firstNotNullOfOrNull null
+            directionalSwipe(direction, bounds, area, observed, obstructions).takeUnless { it.effect == CuaActionClass.Unknown }
+        } ?: unknown
+    }
+
+    private fun directionalSwipe(
+        direction: CuaSwipeDirection, bounds: NodeBounds, area: LocalWindow.Candidate?,
+        observed: LocalWindow.Collection, obstructions: List<NodeBounds>,
+    ): CuaActionTarget {
+        val vertical = direction == CuaSwipeDirection.Up || direction == CuaSwipeDirection.Down
+        if ((if (vertical) bounds.height else bounds.width) < MIN_SCROLL_SPAN) return unknown
+        val reverse = direction == CuaSwipeDirection.Up || direction == CuaSwipeDirection.Left
+        var blocked = unknown
+        for (fraction in listOf(50, 25, 75)) {
+            val a = if (vertical) CuaPoint(bounds.left + bounds.width * fraction / 100, bounds.top + bounds.height / 4)
+                else CuaPoint(bounds.left + bounds.width / 4, bounds.top + bounds.height * fraction / 100)
+            val b = if (vertical) a.copy(y = bounds.bottom - bounds.height / 4)
+                else a.copy(x = bounds.right - bounds.width / 4)
+            val gesture = if (reverse) CuaGesturePlan(b, a) else CuaGesturePlan(a, b)
+            val result = checkSwipe(gesture, area, observed, obstructions)
+            if (result.effect == CuaActionClass.Scroll) return result
+            if (result.effect != CuaActionClass.Unknown) blocked = result
+        }
+        return blocked
+    }
+
+    private fun checkSwipe(
+        gesture: CuaGesturePlan, area: LocalWindow.Candidate?, observed: LocalWindow.Collection,
+        obstructions: List<NodeBounds>,
+    ): CuaActionTarget {
+        if (obstructions.any(gesture::hits)) return unknown
+        val maskedHits = observed.masked.filter { gesture.hits(it.bounds) }
+        if (maskedHits.any(CuaMaskedRegion::sensitive)) return manual
+        if (observed.pixelOnlyMasks.any(gesture::hits)) return unknown
+        val hits = observed.hitCandidates.filter { it.bounds?.let(gesture::hits) == true }
+        val hazard = CuaNodePolicy.strongest(hits.map { it.hazard } + area?.hazard)
+        if (hazard != null) return CuaActionTarget(hazard, area)
+        if (maskedHits.isNotEmpty() || hits.any { it.editable && it.bounds?.contains(gesture.start) == true }) return unknown
+        return CuaActionTarget(CuaActionClass.Scroll, area, gesture)
     }
 
     private fun List<Int>.isAncestorOf(other: List<Int>) = size < other.size && other.subList(0, size) == this
-
-    private fun List<Int>.isInSameBranchAs(other: List<Int>) =
-        this == other || isAncestorOf(other) || other.isAncestorOf(this)
-
-    private fun identify(node: LocalWindow.Candidate, candidates: List<LocalWindow.Candidate>): LocalWindow.Candidate? {
-        if (CuaNodePolicy.identified(node.label)) return node
-        if (node.editable || node.label.isNotBlank()) return null
-        val area = node.bounds ?: return null
-        val label = candidates.singleOrNull {
-            node.path.isAncestorOf(it.path) && it.role == CuaNodeRole.Text && it.hazard == null &&
-                it.bounds?.let(area::overlaps) == true && CuaNodePolicy.identified(it.label)
-        } ?: return null
-        return node.copy(label = label.label, fingerprint = node.fingerprint + ":" + label.fingerprint)
-    }
 
     private const val MIN_SCROLL_SPAN = 80
 }

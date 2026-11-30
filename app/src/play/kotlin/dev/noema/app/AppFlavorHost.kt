@@ -9,5 +9,6 @@ internal class AppFlavorHost(app: NoemaApplication, scope: CoroutineScope) {
     fun stopProjection() = Unit
     fun bindVisibleTurn(page: VisibleConversationPage, turn: SessionScope.Persistent, profile: ModelProfile?) = Unit
     fun abandonVisiblePage(page: VisibleConversationPage) = Unit
-    fun finishCuaTurn(turn: SessionScope.Persistent, delivered: Boolean) = Unit
+    fun abandonConversation(conversationId: String) = Unit
+    fun ownsInteractiveTurn(turn: SessionScope.Persistent) = false
 }

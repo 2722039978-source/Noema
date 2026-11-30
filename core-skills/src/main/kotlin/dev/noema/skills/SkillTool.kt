@@ -57,6 +57,10 @@ data class ModelResult(
     val facts: String,
     val sourceRefs: List<String>,
     val workspaceParents: List<WorkspaceContentSource> = emptyList(),
+    /** A live, model-only visual result. The journal stores only cards and text summaries. */
+    val jpegImage: ByteArray? = null,
+    val observationFingerprint: String? = null,
+    val historySummary: String? = null,
 )
 enum class SkillFailureCode { Denied, Unavailable, InvalidArguments, LimitExceeded, VerificationFailed, EffectUnknown, Cancelled }
 enum class ToolEffectState { NotDispatched, Dispatched, Verified, HandedToUser, EffectUnknown }
@@ -68,6 +72,7 @@ sealed interface SkillResult {
     data class Failure(
         val code: SkillFailureCode, val userMessage: String, val effectState: ToolEffectState,
         val recoveryAction: DeepLinkTarget? = null, val receiptRef: String? = null,
+        val modelSafe: Boolean = false,
     ) : SkillResult
 }
 

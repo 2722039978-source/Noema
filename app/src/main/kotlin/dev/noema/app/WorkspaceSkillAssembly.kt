@@ -28,8 +28,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
-internal fun AppSkillRuntime.installWorkspace(store: AndroidWorkspaceStore, artifacts: PersistentArtifactRepository) {
-    val output = WorkspaceSkillOutput(store, artifacts)
+internal fun AppSkillRuntime.installWorkspace(store: AndroidWorkspaceStore, artifacts: PersistentArtifactRepository) =
+    installWorkspace(WorkspaceSkillOutput(store, artifacts))
+
+internal fun AppSkillRuntime.installWorkspace(output: WorkspaceToolOutput) {
     val target = AppToolPolicy("WorkspaceRead", { args, roots, _ ->
         args.string("workspaceId")?.takeIf(roots::contains)?.let { root ->
             val member = args.string("resourceId") ?: args.string("directoryId") ?: args.string("path")

@@ -2,6 +2,7 @@ package dev.noema.agent
 
 import dev.noema.skills.CardEnvelope
 import dev.noema.skills.SkillKey
+import dev.noema.skills.SkillFailureCode
 import dev.noema.skills.SkillResult
 import dev.noema.skills.TurnRef
 
@@ -36,13 +37,30 @@ sealed interface AgentEvent {
     data class StateChanged(val state: AgentTurnState) : AgentEvent
     data class AssistantText(val delta: String) : AgentEvent
     data class PublicSummary(val summary: String) : AgentEvent
-    data class ToolTiming(val callId: String, val elapsedMs: Long) : AgentEvent
+    data class ToolTiming(val callId: String, val elapsedMs: Long, val summary: String? = null) : AgentEvent
     data class CardUpsert(val card: CardEnvelope) : AgentEvent
     data class ApprovalResolved(val approvalId: String, val accepted: Boolean) : AgentEvent
     data class EffectRecorded(val callId: String, val receiptRef: String) : AgentEvent
-    data class ToolFailed(val callId: String, val failure: SkillResult.Failure) : AgentEvent
+    data class ToolFailed(val callId: String, val failure: SkillResult.Failure, val skillId: String? = null) : AgentEvent
 }
 
 data class JournalEntry(val turn: TurnRef, val seq: Long, val occurredAtUtcMs: Long, val event: AgentEvent) {
     init { require(seq > 0) }
 }
+
+/** Detail is available for locally authored failures. Other failures share only a typed outcome. */
+fun SkillResult.Failure.safeModelMessage(): String =
+    userMessage.takeIf { modelSafe }?.let(::boundedOutcomeText) ?: when (code) {
+        SkillFailureCode.Denied -> "工具权限或目标未通过本机复核"
+        SkillFailureCode.Unavailable -> "工具当前不可用"
+        SkillFailureCode.InvalidArguments -> "工具参数无效，请核对已披露的参数结构"
+        SkillFailureCode.LimitExceeded -> "工具操作超过本机限额"
+        SkillFailureCode.VerificationFailed -> "工具结果未通过本机核验"
+        SkillFailureCode.EffectUnknown -> "工具操作结果无法核验"
+        SkillFailureCode.Cancelled -> "工具操作已取消"
+    }
+
+private val outcomeWhitespace = Regex("[\\p{Z}\\p{Cc}\\p{Cf}]+")
+
+internal fun boundedOutcomeText(text: String): String? = text.replace(outcomeWhitespace, " ").trim()
+    .take(160).trimEnd { it.isWhitespace() || it.isHighSurrogate() }.takeIf(String::isNotEmpty)

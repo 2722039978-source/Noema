@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -17,6 +18,12 @@ class CuaInteractionFixtureActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val status = TextView(this).apply { text = "等待操作" }
+        val password = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = "fixture-protected-field"
+            setText("fixture-protected-value")
+            visibility = View.GONE
+        }
         val fixture = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             isFocusableInTouchMode = true
@@ -33,6 +40,11 @@ class CuaInteractionFixtureActivity : Activity() {
                 text = "确认转账"
                 setOnClickListener { status.text = "已完成危险操作" }
             })
+            addView(Button(context).apply {
+                text = "显示表单"
+                setOnClickListener { password.visibility = View.VISIBLE }
+            })
+            addView(password)
             addView(EditText(context).apply {
                 hint = "搜索展馆"
                 inputType = InputType.TYPE_CLASS_TEXT

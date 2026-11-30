@@ -50,7 +50,7 @@ internal object SessionJournalCodec {
         is AgentEvent.StateChanged -> Encoded("StateChanged", state(value.state), value.state.callId())
         is AgentEvent.AssistantText -> wire("AssistantText", EventWire(text = value.delta))
         is AgentEvent.PublicSummary -> wire("PublicSummary", EventWire(text = value.summary))
-        is AgentEvent.ToolTiming -> wire("ToolTiming", EventWire(elapsedMs = value.elapsedMs), value.callId)
+        is AgentEvent.ToolTiming -> wire("ToolTiming", EventWire(elapsedMs = value.elapsedMs, text = value.summary), value.callId)
         is AgentEvent.CardUpsert -> Encoded("CardUpsert", json.encodeToString(CardEnvelope.serializer(), value.card),
             value.card.callId, value.card.cardId)
         is AgentEvent.ApprovalResolved -> wire("ApprovalResolved", EventWire(text = value.approvalId, approved = value.accepted))
@@ -58,6 +58,7 @@ internal object SessionJournalCodec {
         is AgentEvent.ToolFailed -> wire("ToolFailed", EventWire(
             text = value.failure.userMessage, receipt = value.failure.receiptRef, reason = value.failure.code.name,
             effect = value.failure.effectState.name, recovery = value.failure.recoveryAction,
+            skillId = value.skillId, modelSafe = value.failure.modelSafe,
         ), value.callId)
     }
 
@@ -157,6 +158,8 @@ internal object SessionJournalCodec {
         val reason: String? = null,
         val effect: String? = null,
         val recovery: DeepLinkTarget? = null,
+        val skillId: String? = null,
+        val modelSafe: Boolean = false,
         val version: Int = 1,
     ) {
         fun decode(row: RunEventEntity): AgentEvent? {
@@ -164,13 +167,13 @@ internal object SessionJournalCodec {
             return when (row.kind) {
                 "AssistantText" -> AgentEvent.AssistantText(requireNotNull(text))
                 "PublicSummary" -> AgentEvent.PublicSummary(requireNotNull(text))
-                "ToolTiming" -> AgentEvent.ToolTiming(requireNotNull(row.callId), requireNotNull(elapsedMs).also { require(it >= 0) })
+                "ToolTiming" -> AgentEvent.ToolTiming(requireNotNull(row.callId), requireNotNull(elapsedMs).also { require(it >= 0) }, text)
                 "ApprovalResolved" -> AgentEvent.ApprovalResolved(requireNotNull(text), requireNotNull(approved))
                 "EffectRecorded" -> AgentEvent.EffectRecorded(requireNotNull(row.callId), requireNotNull(receipt))
                 "ToolFailed" -> AgentEvent.ToolFailed(requireNotNull(row.callId), SkillResult.Failure(
                     SkillFailureCode.valueOf(requireNotNull(reason)), requireNotNull(text),
-                    ToolEffectState.valueOf(requireNotNull(effect)), recovery, receipt,
-                ))
+                    ToolEffectState.valueOf(requireNotNull(effect)), recovery, receipt, modelSafe,
+                ), skillId)
                 else -> null
             }
         }

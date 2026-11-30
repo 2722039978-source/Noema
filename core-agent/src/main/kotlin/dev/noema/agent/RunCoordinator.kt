@@ -1,8 +1,10 @@
 package dev.noema.agent
 
 import dev.noema.skills.ExecutionGrantRef
+import dev.noema.skills.ModelResult
 import dev.noema.skills.SessionScope
 import dev.noema.skills.SkillFailureCode
+import dev.noema.skills.SkillKey
 import dev.noema.skills.SkillResult
 import dev.noema.skills.ToolEffectState
 import kotlinx.coroutines.CancellationException
@@ -21,6 +23,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+internal const val MAX_RUN_TOOL_CALLS = 40
 
 interface RunPermissionBoundary : PermissionEngine {
     fun approveFromTrustedUi(approvalId: String, scope: SessionScope, epoch: Long): Boolean
@@ -55,6 +59,8 @@ sealed interface ToolPreparation {
     class Valid(
         val request: PermissionRequest,
         val required: Boolean = false,
+        /** A stable action identity for repetition detection. The exact request still governs authorization. */
+        val repeatIntent: String? = null,
         val execute: suspend (ExecutionGrantRef) -> SkillResult,
     ) : ToolPreparation
 
@@ -72,6 +78,8 @@ interface TurnDriver<S : SessionScope> {
     /** Budget, immutable request encoding and source grants are evaluated before a request is ready. */
     suspend fun prepare(prompt: TurnPrompt<S>, approvalId: String?): ModelPreparation
     suspend fun resolve(call: ProviderCall, tool: ProviderTool, scope: S, epoch: Long): ToolPreparation
+    /** A model-only follow-up attached after all replies to one assistant tool call group. */
+    fun toolFollowUp(callId: String, result: SkillResult.Success): ModelMessage.User? = null
     fun deliveryOperationIds(scope: S): List<String> = emptyList()
     suspend fun deliver(scope: S, operationIds: List<String>, epoch: Long): TurnDelivery {
         check(operationIds.isEmpty())
@@ -202,8 +210,7 @@ class RunCoordinator<S : SessionScope>(
         var retries = 0
         var profile: ModelProfile? = null
         val seen = mutableSetOf<String>()
-        val repeatedPlans = mutableSetOf<List<CallIntent>>()
-        val knownFacts = mutableSetOf<String>()
+        var repetition: Repetition? = null
 
         while (requests < MAX_REQUESTS) {
             checkRunning()
@@ -257,7 +264,7 @@ class RunCoordinator<S : SessionScope>(
                         change(AgentTurnState.Paused(PauseReason.ModelContinuationUnavailable, ResumeStage.Reasoning, null))
                         return
                     }
-                    if (callCount + calls.size > MAX_CALLS) {
+                    if (callCount + calls.size > MAX_RUN_TOOL_CALLS) {
                         change(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Tooling, null))
                         return
                     }
@@ -267,21 +274,13 @@ class RunCoordinator<S : SessionScope>(
                         val digest = try { canonicalCallArguments(call.arguments).sha256 }
                             catch (_: IllegalArgumentException) { null }
                         val preparation = if (digest != null) driver.resolve(call, tool, scope, epoch) else ToolPreparation.Invalid(
-                            SkillResult.Failure(SkillFailureCode.InvalidArguments, "工具参数无法规范化", ToolEffectState.NotDispatched),
+                            SkillResult.Failure(SkillFailureCode.InvalidArguments, "工具参数无法规范化", ToolEffectState.NotDispatched,
+                                modelSafe = true),
                         )
                         PreparedCall(call, tool, digest, preparation)
                     }
-                    val intents = plans.mapNotNull { plan ->
-                        (plan.preparation as? ToolPreparation.Valid)?.request?.let {
-                            CallIntent(plan.tool.key.skillId, it.argsDigest, it.targetFingerprint)
-                        }
-                    }
-                    if (intents.isNotEmpty() && !repeatedPlans.add(intents)) {
-                        change(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Tooling, null))
-                        return
-                    }
                     messages += ModelMessage.Assistant(response.text.takeIf(String::isNotEmpty), calls, request.requiredSourceRefs)
-                    var hasNewFacts = false
+                    val followUps = mutableListOf<ModelMessage.User>()
                     for (plan in plans) {
                         val selection = plan.preparation as? ToolPreparation.Selection
                         if (selection != null) {
@@ -290,26 +289,48 @@ class RunCoordinator<S : SessionScope>(
                                 return
                             }
                             messages += ModelMessage.ToolReply(plan.call.callId, selection.safeModelReply, selection.sourceRefs)
-                            hasNewFacts = knownFacts.add(selection.safeModelReply) || hasNewFacts
+                            repetition = null
                             continue
                         }
-                        val result = execute(plan) ?: return
-                        val modelResult = (result as? SkillResult.Success)?.modelResult
-                        if (modelResult != null) {
-                            messages += ModelMessage.ToolReply(plan.call.callId, modelResult.facts, modelResult.sourceRefs.toSet())
-                            hasNewFacts = knownFacts.add(modelResult.facts) || hasNewFacts
-                        } else {
-                            result as SkillResult.Failure
-                            messages += ModelMessage.ToolReply(plan.call.callId, "Tool unavailable · ${result.code}", emptySet())
+                        when (val result = execute(plan) ?: return) {
+                            is SkillResult.Success -> {
+                                val model = result.modelResult
+                                messages += ModelMessage.ToolReply(plan.call.callId, model.facts, model.sourceRefs.toSet())
+                                driver.toolFollowUp(plan.call.callId, result)?.let(followUps::add)
+                                repetition = observedAction(plan, model)?.let { action ->
+                                    val previousCount = repetition?.takeIf { it.action == action }?.count ?: 0
+                                    Repetition(action, previousCount + 1)
+                                }
+                                if (repetition?.count == 3) {
+                                    change(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Tooling, null))
+                                    return
+                                }
+                            }
+                            is SkillResult.Failure -> {
+                                messages += ModelMessage.ToolReply(plan.call.callId, result.safeModelMessage(), emptySet())
+                                repetition = null
+                            }
                         }
                     }
-                    if (hasNewFacts) repeatedPlans.clear()
-                    continuation = nextContinuation
+                    messages += followUps
+                    continuation = nextContinuation ?: continuation
                 }
                 else -> error("Only terminal stream events reach the coordinator")
             }
         }
         change(AgentTurnState.Paused(PauseReason.Budget, ResumeStage.Reasoning, null))
+    }
+
+    private fun observedAction(plan: PreparedCall, result: ModelResult): ObservedAction? {
+        val preparation = plan.preparation as? ToolPreparation.Valid ?: return null
+        val request = preparation.request
+        val stableIntent = preparation.repeatIntent
+        val observation = result.observationFingerprint?.takeIf(String::isNotBlank)
+            ?: result.facts.takeIf { stableIntent == null && it.isNotBlank() }?.let { sha256Hex(it.encodeToByteArray()) }
+            ?: return null
+        val intent = CallIntent(plan.tool.key, stableIntent ?: request.argsDigest,
+            request.targetFingerprint.takeIf { stableIntent == null })
+        return ObservedAction(intent, observation)
     }
 
     private suspend fun prepare(prompt: TurnPrompt<S>): LlmRequest? {
@@ -382,8 +403,9 @@ class RunCoordinator<S : SessionScope>(
 
     private suspend fun execute(prepared: PreparedCall): SkillResult? {
         val (call, tool, digest, preparation) = prepared
+        val skillId = tool.key.skillId
         if (preparation is ToolPreparation.Invalid) {
-            publish(listOf(AgentEvent.ToolFailed(call.callId, preparation.failure)))
+            publish(listOf(AgentEvent.ToolFailed(call.callId, preparation.failure, skillId)))
             return preparation.failure
         }
         preparation as ToolPreparation.Valid
@@ -391,37 +413,37 @@ class RunCoordinator<S : SessionScope>(
         val subject = request.subject as? PermissionSubject.Tool
         if (request.scope != scope || request.epoch != epoch || request.gate != PermissionGate.Tool ||
             subject == null || subject.callId != call.callId || subject.key != tool.key || request.argsDigest != digest) {
-            return toolDenied(call.callId, preparation.required)
+            return toolDenied(call.callId, skillId, preparation.required)
         }
 
         change(AgentTurnState.Tooling(call.callId, tool.key))
         var approvalId: String? = null
         when (val initial = permissions.evaluate(request)) {
-            is PermissionDecision.Deny -> return toolDenied(call.callId, preparation.required)
+            is PermissionDecision.Deny -> return toolDenied(call.callId, skillId, preparation.required)
             is PermissionDecision.Allow -> Unit
             is PermissionDecision.Ask -> {
-                if (initial.challenge.request != request) return toolDenied(call.callId, preparation.required)
+                if (initial.challenge.request != request) return toolDenied(call.callId, skillId, preparation.required)
                 when (awaitApproval(initial.challenge)) {
                     ApprovalAnswer.Expired -> {
                         change(AgentTurnState.Paused(PauseReason.ApprovalExpired, ResumeStage.Tooling, null))
                         return null
                     }
-                    ApprovalAnswer.Rejected -> return toolDenied(call.callId, preparation.required)
+                    ApprovalAnswer.Rejected -> return toolDenied(call.callId, skillId, preparation.required)
                     ApprovalAnswer.Approved -> approvalId = initial.challenge.id
                 }
                 change(AgentTurnState.Tooling(call.callId, tool.key))
                 if (permissions.evaluate(request, approvalId) !is PermissionDecision.Allow) {
-                    return toolDenied(call.callId, preparation.required)
+                    return toolDenied(call.callId, skillId, preparation.required)
                 }
             }
         }
         change(AgentTurnState.Executing(ExecutionStep.Tool(call.callId)))
         val boundary = permissions.evaluate(request, approvalId) as? PermissionDecision.Allow
-            ?: return toolDenied(call.callId, preparation.required)
+            ?: return toolDenied(call.callId, skillId, preparation.required)
         checkRunning()
         val startedAt = monotonicMs()
         val grant = boundary.grant
-        if (!beginDispatch(call.callId, request, grant)) return toolDenied(call.callId, preparation.required)
+        if (!beginDispatch(call.callId, request, grant)) return toolDenied(call.callId, skillId, preparation.required)
 
         val result = try {
             checkRunning()
@@ -436,7 +458,7 @@ class RunCoordinator<S : SessionScope>(
                     card.callId != call.callId || card.skillId != tool.key.skillId
             }) unknownEffect() else result
         val elapsed = (monotonicMs() - startedAt).coerceAtLeast(0)
-        val paused = withContext(NonCancellable) { recordResult(call.callId, safeResult, elapsed) }
+        val paused = withContext(NonCancellable) { recordResult(call.callId, skillId, safeResult, elapsed) }
         if (paused) return null
         checkRunning()
         if (safeResult is SkillResult.Failure && preparation.required) {
@@ -455,20 +477,22 @@ class RunCoordinator<S : SessionScope>(
         true
     }
 
-    private suspend fun toolDenied(callId: String, required: Boolean): SkillResult.Failure? {
-        val failure = SkillResult.Failure(SkillFailureCode.Denied, "该工具权限或目标未通过复核", ToolEffectState.NotDispatched)
-        publish(listOf(AgentEvent.ToolFailed(callId, failure)))
+    private suspend fun toolDenied(callId: String, skillId: String, required: Boolean): SkillResult.Failure? {
+        val failure = SkillResult.Failure(SkillFailureCode.Denied, "该工具权限或目标未通过复核", ToolEffectState.NotDispatched,
+            modelSafe = true)
+        publish(listOf(AgentEvent.ToolFailed(callId, failure, skillId)))
         if (!required) return failure
         change(AgentTurnState.Failed(RunFailure.Tool, "必要工具未获授权"))
         return null
     }
 
-    private suspend fun recordResult(callId: String, result: SkillResult, elapsedMs: Long): Boolean {
+    private suspend fun recordResult(callId: String, skillId: String, result: SkillResult, elapsedMs: Long): Boolean {
         val paused = (result as? SkillResult.Failure)?.takeIf {
             it.effectState == ToolEffectState.EffectUnknown || it.effectState == ToolEffectState.Dispatched
         }?.let { AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, it.receiptRef) }
         val events = buildList {
-            add(AgentEvent.ToolTiming(callId, elapsedMs))
+            val summary = (result as? SkillResult.Success)?.modelResult?.historySummary?.let(::boundedOutcomeText)
+            add(AgentEvent.ToolTiming(callId, elapsedMs, summary))
             when (result) {
                 is SkillResult.Success -> {
                     receipts.add(result.receiptRef)
@@ -480,7 +504,7 @@ class RunCoordinator<S : SessionScope>(
                         receipts.add(it)
                         add(AgentEvent.EffectRecorded(callId, it))
                     }
-                    add(AgentEvent.ToolFailed(callId, result))
+                    add(AgentEvent.ToolFailed(callId, result, skillId))
                 }
             }
             if (paused != null) add(AgentEvent.StateChanged(paused))
@@ -616,14 +640,15 @@ class RunCoordinator<S : SessionScope>(
     private data class PreparedCall(
         val call: ProviderCall, val tool: ProviderTool, val argsDigest: String?, val preparation: ToolPreparation,
     )
-    private data class CallIntent(val skillId: String, val argsDigest: String, val targetFingerprint: String)
+    private data class CallIntent(val key: SkillKey, val arguments: String, val targetFingerprint: String?)
+    private data class ObservedAction(val intent: CallIntent, val observation: String)
+    private data class Repetition(val action: ObservedAction, val count: Int)
     private data class ModelRead(val text: String, val visibleOutput: Boolean, val terminal: LlmStreamEvent)
     private class InvalidStream(val reason: StreamFailure) : RuntimeException()
     private class SupersededWriter : RuntimeException()
 
     private companion object {
-        const val MAX_REQUESTS = 12
-        const val MAX_CALLS = 24
+        const val MAX_REQUESTS = 30
         const val MAX_RETRIES = 2
         const val MAX_RETRY_WAIT_MS = 10_000L
         const val MAX_APPROVAL_MS = 120_000L

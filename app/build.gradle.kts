@@ -44,8 +44,8 @@ android {
         applicationId = "dev.noema.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "distribution"
@@ -119,6 +119,8 @@ dependencies {
     if (officeEnabled) implementation(project(":toolpack-office"))
     add("fullImplementation", project(":toolpack-cua"))
     testImplementation("junit:junit:4.13.2")
+    add("testFullImplementation", "com.squareup.okhttp3:mockwebserver:4.12.1")
+    add("testFullImplementation", "com.squareup.okhttp3:okhttp-tls:4.12.1")
     // Keep instrumented tests on the same API 36-compatible BOM as the application.
     //noinspection GradleDependency
     androidTestImplementation(platform("androidx.compose:compose-bom:2025.10.01"))

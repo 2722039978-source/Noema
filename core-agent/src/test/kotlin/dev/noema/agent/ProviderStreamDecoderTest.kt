@@ -195,6 +195,21 @@ class ProviderStreamDecoderTest {
         assertTrue(decode(protocol, "data: {\"choices\": []}\n").single() is LlmStreamEvent.Failed)
     }
 
+    @Test
+    fun chatSealsFortyCallsInOneResponseAndRejectsTheFortyFirst() {
+        fun stream(callCount: Int): String {
+            val calls = (0 until callCount).joinToString(",") { index ->
+                """{"index":$index,"type":"function","id":"call-$index","function":{"name":"noema_t0001","arguments":"{}"}}"""
+            }
+            return events("""{"choices":[{"index":0,"delta":{"tool_calls":[$calls]},"finish_reason":"tool_calls"}]}""", "[DONE]")
+        }
+
+        val maximum = decode(LlmProtocol.OpenAiChat, stream(40)).single() as LlmStreamEvent.Completed
+
+        assertEquals((0 until 40).map { "call-$it" }, maximum.sealedCalls.map(ProviderCall::callId))
+        assertEquals(LlmStreamEvent.Failed(StreamFailure.Malformed), decode(LlmProtocol.OpenAiChat, stream(41)).single())
+    }
+
     private fun decode(
         protocol: LlmProtocol,
         wire: String,

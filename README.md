@@ -9,12 +9,12 @@
   <img alt="Kotlin + Compose" src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-735BF5">
   <img alt="Apache-2.0" src="https://img.shields.io/badge/License-Apache%202.0-1346C9">
   <img alt="Android 8.0–16" src="https://img.shields.io/badge/Android-8.0%E2%80%9316-22814B">
-  <img alt="Full 6.46 MiB, Play 6.38 MiB" src="https://img.shields.io/badge/APK-Full%206.46%20MiB%20%7C%20Play%206.38%20MiB-735BF5">
+  <img alt="Full 6.49 MiB, Play 6.38 MiB" src="https://img.shields.io/badge/APK-Full%206.49%20MiB%20%7C%20Play%206.38%20MiB-735BF5">
 </p>
 
 Noema 用 Kotlin 和 Compose 做了一个原生 Android Agent。带上自己的 API Key，用一根手指调推理强度，把结果做成手机上的可编辑 Office 文件。Full 版可在你选定的手机应用里读屏、操作和整理结果。
 
-**[下载 v0.1.3 公测 APK](https://github.com/2722039978-source/Noema/releases/tag/v0.1.3)** · [发布与校验说明](docs/releases/v0.1.3.md)
+**[下载 v0.1.4 公测 APK](https://github.com/2722039978-source/Noema/releases/tag/v0.1.4)** · [发布与校验说明](docs/releases/v0.1.4.md)
 
 ## 为什么是 Noema | Why Noema
 
@@ -28,16 +28,16 @@ Noema 用 Kotlin 和 Compose 做了一个原生 Android Agent。带上自己的 
 
 | 下载哪个 | 两版都有 | 适合你在做什么 |
 | --- | --- | --- |
-| [Play · 6.38 MiB](https://github.com/2722039978-source/Noema/releases/download/v0.1.3/Noema-0.1.3-play-release.apk) | BYOK、临时对话、工作区、记忆区块、Office、远程 MCP | 试对话和文件产出，查看已有脱敏回执 |
-| [Full · 6.46 MiB](https://github.com/2722039978-source/Noema/releases/download/v0.1.3/Noema-0.1.3-full-release.apk) | 同上 | 在用户选定的应用中读屏和执行普通操作 |
+| [Play · 6.38 MiB](https://github.com/2722039978-source/Noema/releases/download/v0.1.4/Noema-0.1.4-play-release.apk) | BYOK、临时对话、工作区、记忆区块、Office、远程 MCP | 试对话和文件产出，查看已有脱敏回执 |
+| [Full · 6.49 MiB](https://github.com/2722039978-source/Noema/releases/download/v0.1.4/Noema-0.1.4-full-release.apk) | 同上 | 在用户选定的应用中读屏和执行普通操作 |
 
-1. **下载并校验。** 两版共用包名 `dev.noema.app`，任选其一。安装前将输出与发布摘要对照。v0.1.0–v0.1.2 正式签名版可覆盖升级。已有不同签名的开发版时，先导出要保留的数据，再卸载旧版。 [SHA256SUMS.txt](https://github.com/2722039978-source/Noema/releases/download/v0.1.3/SHA256SUMS.txt)
+1. **下载并校验。** 两版共用包名 `dev.noema.app`，任选其一。安装前将输出与发布摘要对照。v0.1.0–v0.1.3 的发布包满足同包名、同签名的覆盖升级条件。已有不同签名的开发版时，先导出要保留的数据，再卸载旧版。 [SHA256SUMS.txt](https://github.com/2722039978-source/Noema/releases/download/v0.1.4/SHA256SUMS.txt)
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 -Path .\Noema-0.1.3-*-release.apk
+   Get-FileHash -Algorithm SHA256 -Path .\Noema-0.1.4-*-release.apk
    ```
 
-   macOS 或 Linux 可用 `shasum -a 256 Noema-0.1.3-*-release.apk`。
+   macOS 或 Linux 可用 `shasum -a 256 Noema-0.1.4-*-release.apk`。
 
 2. **接上自己的模型。** 点「立即配置模型」，选服务商、粘贴 API Key，再点「测试连接并启用」。可以切换应用复制 Key，也可跳过测试。自定义中转填写 HTTPS 地址后，可拉取模型清单。安全存储方式和预算在高级选项中调整，已有模型可从列表编辑或删除。
 3. **开始聊天或附图。** 输入框提供拍照、相册和 `⚡`。支持图片的模型每轮可接收最多 4 张，每张转码后不超过 4 MiB。点思考胶囊看本轮的模型 ID、目的域和实测耗时，从抽屉进入模型、产物库和工作区，从结果卡进入审计回执。
@@ -87,12 +87,12 @@ Agent 先给模型技能索引，命中后才加载规则和 Schema。模型及 
 .\gradlew.bat :app:assembleFullRelease
 ```
 
-正式发布版本默认开启 R8 和资源裁剪。本地自签名时从受保护的位置注入 `NOEMA_SIGNING_STORE_FILE`、`NOEMA_SIGNING_STORE_PASSWORD`、`NOEMA_SIGNING_KEY_ALIAS`、`NOEMA_SIGNING_KEY_PASSWORD`。缺少签名配置时，Release 构建产出未签名 APK。完整验收任务见 [AGENTS.md](AGENTS.md) 和 [v0.1.3 实测记录](docs/releases/v0.1.3.md)。
+正式发布版本默认开启 R8 和资源裁剪。本地自签名时从受保护的位置注入 `NOEMA_SIGNING_STORE_FILE`、`NOEMA_SIGNING_STORE_PASSWORD`、`NOEMA_SIGNING_KEY_ALIAS`、`NOEMA_SIGNING_KEY_PASSWORD`。缺少签名配置时，Release 构建产出未签名 APK。完整验收任务见 [AGENTS.md](AGENTS.md) 和 [v0.1.4 实测记录](docs/releases/v0.1.4.md)。
 
 ### 许可与致谢
 
 Noema 源码采用 Apache-2.0。APK 随附许可文本。感谢霞鹜文楷及其上游 Klee、JetBrains Mono、Apache POI、AndroidX、Kotlin 和 OkHttp 等项目。Noema UI Text 是霞鹜文楷子集，与 JetBrains Mono 一同按 SIL OFL 1.1 分发。其余依赖适用各自的许可。 [Apache-2.0](LICENSE) · [字体许可与来源](design-system/src/main/assets/licenses/fonts/NOTICE.txt) · [Office 依赖与摘要](toolpack-office/build.gradle.kts)
 
-## v0.1.3 公测 | Preview
+## v0.1.4 公测 | Preview
 
-本版修复了模型重添和编辑后的连接测试，并让 Full 读屏任务从 Noema 直接打开已选应用。主机与设备验收范围见发布说明。 [提交体验 Issue](https://github.com/2722039978-source/Noema/issues/new) · [发布验收与校验值](docs/releases/v0.1.3.md)
+本版让同一对话在换模和重启后延续可见历史。Full 支持跨轮操控、Android 11+ 原生截图和动作后自动观察。 [提交体验 Issue](https://github.com/2722039978-source/Noema/issues/new) · [发布验收与校验值](docs/releases/v0.1.4.md)

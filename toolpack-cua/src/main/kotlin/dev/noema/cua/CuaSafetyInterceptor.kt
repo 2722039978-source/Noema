@@ -32,7 +32,7 @@ sealed interface CuaAction {
 }
 
 enum class LocalDecision { Allow, Ask, Deny }
-enum class CuaBlockReason { TargetChanged, UnknownEffect, PolicyDenied, InvalidApproval }
+enum class CuaBlockReason { TargetChanged, UnknownEffect, PolicyDenied, InvalidApproval, TargetNotVisible, NeedsManual }
 data class CuaApprovalClaim(val id: String, val step: CuaStepKey, val target: CuaTarget, val effect: CuaActionClass)
 
 /** The trusted local ledger verifies issuance, current epoch, expiry and atomically consumes the one-use approval.

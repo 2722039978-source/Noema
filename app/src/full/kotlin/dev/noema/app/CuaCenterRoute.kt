@@ -151,7 +151,7 @@ internal fun CuaCenterRoute(
         NoemaSettingsGroup {
             NoemaSettingsRow(
                 "只在你选择的应用内操控",
-                "授权只用于当前对话的下一次任务。脱敏界面只发给下方模型。敏感操作需要你在目标应用完成。",
+                "授权可用于当前普通对话的后续提交。脱敏界面和经核验的截图会发给本轮选定的模型。敏感操作由你在目标应用完成。",
                 NoemaIcon.Shield,
             )
             Text("模型目的地 ${profile?.endpoint?.let(::httpsOrigin) ?: "尚未选择"}",
@@ -178,10 +178,10 @@ internal fun CuaCenterRoute(
             ) notification.launch(Manifest.permission.POST_NOTIFICATIONS)
             else openSystem(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, app.packageName))
         }
-        NoemaSettingsGroup("4. 授权下一次任务") {
+        NoemaSettingsGroup("4. 授权当前对话") {
             NoemaSettingsRow(
                 target?.label ?: "选择本次观察的应用",
-                target?.packageName ?: "将权限授予当前对话的下一次可见提交。",
+                target?.packageName ?: "从当前对话提交消息后启用操控。",
                 NoemaIcon.Folder,
                 onClick = if (running) null else {
                     {

@@ -94,7 +94,7 @@ class WorkspaceSkillPolicyTest {
         val control = tools().first()
         val chosen = resolve(ProviderCall("select-$callId", control.wireName, json("""{"ids":["$id"]}"""), setOf("user")), control, owner, 1)
         assertTrue(chosen is ToolPreparation.Selection)
-        val tool = tools().last()
+        val tool = tools().single { it.key.skillId == id }
         return resolve(ProviderCall(callId, tool.wireName, json("""{"workspaceId":"root"}"""), setOf("user")), tool, owner, 1)
             as ToolPreparation.Valid
     }

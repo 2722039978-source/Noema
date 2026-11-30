@@ -101,8 +101,8 @@ interface SessionDao {
     @Query("SELECT * FROM `turn` WHERE turnId = :id")
     suspend fun turn(id: String): TurnEntity?
 
-    @Query("SELECT * FROM `turn` WHERE conversationId = :id ORDER BY ordinal DESC LIMIT :limit")
-    suspend fun turns(id: String, limit: Int): List<TurnEntity>
+    @Query("SELECT * FROM `turn` WHERE conversationId = :id ORDER BY ordinal")
+    suspend fun turns(id: String): List<TurnEntity>
 
     @Query("SELECT * FROM run WHERE turnId = :id")
     suspend fun runForTurn(id: String): RunEntity?

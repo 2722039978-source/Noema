@@ -5,6 +5,7 @@ import dev.noema.skills.SkillKey
 import dev.noema.skills.TurnRef
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -139,6 +140,47 @@ class ModelTurnPreparerTest {
             val result = preparer.prepare(prompt, null, listOf(tool))
             assertEquals("ModelContinuationUnavailable", (result as ModelPreparation.Pause).reason.name)
         }
+    }
+
+    @Test fun deepSeekCompactsOlderToolFactsAndPreservesTheCurrentImageExchange() = runBlocking {
+        val disclosure = ModelDisclosureScope(scope, deepSeek) { 0L }
+        val sources = setOf("input", "image", "schema")
+        sources.forEach { disclosure.register(it, ModelDisclosure.AlreadyAuthorized) }
+        val boundary = LocalPermissionEngine(disclosure)
+        val image = ModelAttachment("asset", "image/jpeg", setOf("image"))
+        val encoder = ModelRequestEncoder { _, attachment -> byteArrayOf(1, 2, 3).takeIf { attachment == image } }
+        val preparer = ModelTurnPreparer(ModelCapabilities(deepSeek, 8192, 2048, true,
+            ReasoningSupport.DeepSeek(DeepSeekReasoning.Effort), supportsImages = true), encoder,
+            ModelDestinationPolicy(), boundary, "screen-session", attachmentTokens = { _, _ -> 50 })
+        fun call(id: String) = ProviderCall(id, tool.wireName, JsonObject(emptyMap()), setOf("input"))
+        fun assistant(call: ProviderCall) = ModelMessage.Assistant(null, listOf(call), setOf("input"))
+        fun reply(call: ProviderCall, text: String) = ModelMessage.ToolReply(call.callId, text, setOf("input"))
+        val old = call("old-tool")
+        val capture = call("capture-tool")
+        val active = call("active-tool")
+        val oldFacts = "older facts ".repeat(500)
+        val messages = listOf(ModelMessage.User("打开页面", setOf("input")), assistant(old), reply(old, oldFacts),
+            assistant(capture), reply(capture, "抓帧完成"), ModelMessage.User("现场画面", emptySet(), listOf(image)))
+        val initial = (preparer.prepare(TurnPrompt(scope, 0, 1, ReasoningEffort(), messages, null), null, listOf(tool))
+            as ModelPreparation.Ready).request
+        assertTrue(initial.messages.filterIsInstance<ModelMessage.ToolReply>().any { it.callId == old.callId })
+        val ref = requireNotNull(encoder.retainContinuation(initial,
+            JsonArray(listOf(JsonPrimitive("active reasoning"))), listOf(active)))
+        val activeFacts = "最新结果 ".repeat(400)
+        val prompt = TurnPrompt(scope, 0, 2, ReasoningEffort(), messages + assistant(active) + reply(active, activeFacts), ref)
+
+        val request = (preparer.prepare(prompt, null, listOf(tool)) as ModelPreparation.Ready).request
+        val body = Json.parseToJsonElement(encoder.encode(request.snapshotDraft()).decodeToString()).jsonObject
+        val wire = body.getValue("messages").jsonArray.map { it.jsonObject }
+
+        assertFalse(wire.any { it["tool_call_id"] == JsonPrimitive(old.callId) })
+        val imageIndex = wire.indexOfFirst { it["content"] is JsonArray }
+        assertEquals(JsonPrimitive(capture.callId), wire[imageIndex - 1]["tool_call_id"])
+        assertEquals(JsonPrimitive("抓帧完成"), wire[imageIndex - 1]["content"])
+        assertFalse("reasoning_content" in wire[imageIndex - 2])
+        assertEquals(JsonPrimitive("active reasoning"), wire[imageIndex + 1]["reasoning_content"])
+        assertEquals(sources, request.requiredSourceRefs)
+        assertTrue(boundary.consume(request, encoder.bodyDigest(request)))
     }
 
     @Test fun invalidModelEncodingPausesWithAProtocolDiagnostic() = runBlocking {

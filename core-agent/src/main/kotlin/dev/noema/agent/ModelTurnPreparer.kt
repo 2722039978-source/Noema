@@ -38,13 +38,12 @@ class ModelTurnPreparer(
         if (ref != null && (ref.profile != profile || ref.scope != prompt.scope || ref.protocolSessionId != protocolSessionId)) {
             return ModelPreparation.Pause(PauseReason.ModelContinuationUnavailable)
         }
-        // The official DeepSeek API expects raw reasoning on every assistant entry when thinking
-        // and tools are both active. Reuse completed public text as user-level reference data.
+        // Completed public exchanges are available as reference data without private continuation.
         val publicHistory = if (profile.protocol == LlmProtocol.DeepSeekChat && destination.allowsOfficial(profile) &&
             tools.isNotEmpty() && (effective as? EffectiveReasoning.DeepSeekThinking)?.enabled == true
         ) history.map(::deepSeekReferenceHistory) else history
         val groups = listOf(ContextGroup(listOf(identityMessage(profile.modelId)), essential = true)) +
-            publicHistory + currentGroups(prompt)
+            publicHistory + currentGroups(prompt, profile.protocol)
         for (message in groups.flatMap { it.messages }.filterIsInstance<ModelMessage.User>()) {
             if (message.attachments.any { attachmentTokens(prompt.scope, it)?.let { tokens -> tokens < 0 } != false }) {
                 return ModelPreparation.Pause(PauseReason.Budget)
@@ -108,18 +107,22 @@ class ModelTurnPreparer(
         return ContextGroup(listOf(reference), group.essential)
     }
 
-    private fun currentGroups(prompt: TurnPrompt<*>): List<ContextGroup> {
+    private fun currentGroups(prompt: TurnPrompt<*>, protocol: LlmProtocol): List<ContextGroup> {
         val result = mutableListOf<MutableList<ModelMessage>>()
         for (message in prompt.messages) {
-            if (message is ModelMessage.ToolReply && result.lastOrNull()?.firstOrNull() is ModelMessage.Assistant) {
-                result.last().add(message)
-            } else {
-                result.add(mutableListOf(message))
-            }
+            val last = result.lastOrNull()
+            val inToolGroup = last?.firstOrNull() is ModelMessage.Assistant
+            val toolResultImage = message is ModelMessage.User && message.attachments.isNotEmpty() &&
+                last?.any { it is ModelMessage.ToolReply } == true
+            if (inToolGroup && (message is ModelMessage.ToolReply || toolResultImage)) last.add(message)
+            else result.add(mutableListOf(message))
         }
+        val deepSeek = protocol == LlmProtocol.DeepSeekChat
+        val latestUserGroup = result.indexOfLast { group -> group.any { it is ModelMessage.User } }
         return result.mapIndexed { index, messages ->
-            val essential = prompt.continuation != null || index == result.lastIndex ||
-                messages.first() is ModelMessage.User || messages.first() is ModelMessage.System
+            val protectedContinuation = if (deepSeek) index > latestUserGroup else prompt.continuation != null
+            val essential = protectedContinuation || index == result.lastIndex ||
+                messages.any { it is ModelMessage.User || it is ModelMessage.System }
             ContextGroup(messages.toList(), essential)
         }
     }

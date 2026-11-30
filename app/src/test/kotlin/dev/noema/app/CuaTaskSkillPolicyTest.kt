@@ -151,11 +151,7 @@ class CuaTaskSkillPolicyTest {
         }
 
         suspend fun plan(id: String, callId: String, args: JsonObject, refs: Set<String>): ToolPreparation.Valid {
-            val control = session.tools().first()
-            val picked = session.resolve(ProviderCall("select-$callId", control.wireName, json("""{"ids":["$id"]}"""), userRefs),
-                control, owner, 1)
-            assertTrue(picked is ToolPreparation.Selection)
-            val tool = session.tools().last()
+            val tool = session.tools().single { it.key.skillId == id }
             return session.resolve(ProviderCall(callId, tool.wireName, args, refs), tool, owner, 1) as ToolPreparation.Valid
         }
 

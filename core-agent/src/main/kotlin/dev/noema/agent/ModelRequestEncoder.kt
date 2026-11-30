@@ -30,7 +30,7 @@ class ModelRequestEncoder(
     internal fun encode(draft: ModelRequestDraft): ByteArray {
         require(draft.maxOutputTokens > 0 && draft.messages.isNotEmpty())
         require(draft.tools.distinctBy { it.wireName }.size == draft.tools.size)
-        require(draft.messages.filterIsInstance<ModelMessage.User>().sumOf { it.attachments.size } <= 4)
+        require(draft.messages.filterIsInstance<ModelMessage.User>().sumOf { it.attachments.size } <= MAX_VISUAL_ATTACHMENTS)
         val groups = continuationGroups(draft)
         return buildJsonObject {
             put("model", draft.profile.modelId)
@@ -94,13 +94,12 @@ class ModelRequestEncoder(
     }
 
     private fun responsesInput(draft: ModelRequestDraft, retained: Map<Int, JsonArray>) = buildJsonArray {
-        var assistantOrdinal = 0
-        for (message in draft.messages) {
+        for ((index, message) in draft.messages.withIndex()) {
             when (message) {
                 is ModelMessage.System -> add(role("system", JsonPrimitive(message.text)))
                 is ModelMessage.User -> add(role("user", userContent(draft, message, "input_text")))
                 is ModelMessage.Assistant -> {
-                    retained[assistantOrdinal++]?.forEach(::add)
+                    retained[index]?.forEach(::add)
                     message.text?.let { add(role("assistant", JsonPrimitive(it))) }
                     for (call in message.calls) add(buildJsonObject {
                         put("type", "function_call")
@@ -119,22 +118,21 @@ class ModelRequestEncoder(
     }
 
     private fun chatMessages(draft: ModelRequestDraft, retained: Map<Int, JsonArray>) = buildJsonArray {
-        val deepSeek = draft.profile.protocol == LlmProtocol.DeepSeekChat
-        val latestUserIndex = draft.messages.indexOfLast { it is ModelMessage.User }
-        var assistantOrdinal = 0
+        val thinking = draft.effective as? EffectiveReasoning.DeepSeekThinking
+        val replayReasoning = draft.profile.protocol == LlmProtocol.DeepSeekChat && draft.tools.isNotEmpty() && thinking?.enabled != false
+        val latestUserIndex = lastUserIndex(draft.messages)
         for ((index, message) in draft.messages.withIndex()) add(when (message) {
             is ModelMessage.System -> role("system", JsonPrimitive(message.text))
             is ModelMessage.User -> role("user", userContent(draft, message, "text"))
             is ModelMessage.Assistant -> buildJsonObject {
-                val reasoning = retained[assistantOrdinal++]
                 put("role", "assistant")
                 put("content", message.text?.let(::JsonPrimitive) ?: JsonNull)
-                if (deepSeek && index > latestUserIndex && message.calls.isNotEmpty()) {
-                    val value = (reasoning?.singleOrNull() as? JsonPrimitive)?.takeIf { it.isString }?.content
-                    if ((draft.effective as? EffectiveReasoning.DeepSeekThinking)?.enabled == true && value.isNullOrEmpty()) {
+                if (replayReasoning && index > latestUserIndex && message.calls.isNotEmpty()) {
+                    val value = (retained[index]?.singleOrNull() as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    if (thinking?.enabled == true && value.isNullOrEmpty()) {
                         throw ModelContinuationException("DeepSeek tool reasoning is unavailable in the current protocol session")
                     }
-                    if (draft.tools.isNotEmpty() && value != null) put("reasoning_content", value)
+                    if (value != null) put("reasoning_content", value)
                 }
                 if (message.calls.isNotEmpty()) put("tool_calls", JsonArray(message.calls.map { call ->
                     buildJsonObject {
@@ -156,14 +154,13 @@ class ModelRequestEncoder(
     }
 
     private fun anthropicMessages(draft: ModelRequestDraft, retained: Map<Int, JsonArray>): JsonArray {
-        var assistantOrdinal = 0
         val messages = mutableListOf<Pair<String, MutableList<JsonElement>>>()
-        for (message in draft.messages) {
+        for ((index, message) in draft.messages.withIndex()) {
             val (name, blocks) = when (message) {
                 is ModelMessage.System -> continue
                 is ModelMessage.User -> "user" to userContent(draft, message, "text", alwaysArray = true) as JsonArray
                 is ModelMessage.Assistant -> "assistant" to buildJsonArray {
-                    retained[assistantOrdinal++]?.forEach(::add)
+                    retained[index]?.forEach(::add)
                     message.text?.takeIf(String::isNotEmpty)?.let { add(text("text", it)) }
                     for (call in message.calls) add(buildJsonObject {
                         put("type", "tool_use")
@@ -234,18 +231,22 @@ class ModelRequestEncoder(
     internal fun retainContinuation(
         request: LlmRequest, blocks: JsonArray, sealedCalls: List<ProviderCall>,
     ): ContinuationRef? {
+        if (sealedCalls.isEmpty()) return null
+        val deepSeek = request.profile.protocol == LlmProtocol.DeepSeekChat
+        val activeCalls = if (deepSeek) assistantToolTurns(request.messages, lastUserIndex(request.messages)) else null
         val previous = request.continuationRef?.let { ref ->
-            val stored = continuations[ref.ref]?.takeIf { it.ref == ref } ?: return null
-            stored.groups
+            if (activeCalls?.isEmpty() == true) emptyList() else {
+                val stored = continuations[ref.ref]?.takeIf { it.ref == ref } ?: return null
+                stored.groups.filter { activeCalls == null || it.callIds in activeCalls }
+            }
         }.orEmpty()
         val current = ContinuationGroup(
-            request.messages.count { it is ModelMessage.Assistant },
             sealedCalls.map { it.callId },
             blocks,
-            blocks.toString().toByteArray(Charsets.UTF_8).size,
+            blocks.toString().encodeToByteArray().size,
         )
         val groups = previous + current
-        if (groups.size > 12 || groups.sumOf { it.bytes } > 1024 * 1024) return null
+        if (groups.size > MAX_CONTINUATION_GROUPS || groups.sumOf { it.bytes } > MAX_CONTINUATION_BYTES) return null
         val ref = ContinuationRef(
             request.profile, request.scope, request.protocolSessionId, UUID.randomUUID().toString(),
             request.requiredSourceRefs,
@@ -268,22 +269,47 @@ class ModelRequestEncoder(
         if (ref.profile != draft.profile || ref.scope != draft.scope || ref.protocolSessionId != draft.protocolSessionId) {
             throw ModelContinuationException("Provider continuation does not match the current profile, scope, or session")
         }
+        val deepSeek = draft.profile.protocol == LlmProtocol.DeepSeekChat
+        val turns = assistantToolTurns(draft.messages, if (deepSeek) lastUserIndex(draft.messages) else -1)
+        if (deepSeek && (turns.isEmpty() || draft.tools.isEmpty() ||
+                (draft.effective as? EffectiveReasoning.DeepSeekThinking)?.enabled == false)) return emptyMap()
         val stored = continuations[ref.ref]?.takeIf { it.ref == ref }
             ?: throw ModelContinuationException("Provider continuation is unavailable in the current protocol session")
-        val messages = draft.messages.filterIsInstance<ModelMessage.Assistant>()
-        return stored.groups.associate { group ->
-            val message = messages.getOrNull(group.ordinal)
-            if (message?.calls?.map { it.callId } != group.callIds) {
-                throw ModelContinuationException("Provider continuation does not match the assistant turn")
+        return buildMap {
+            var previous = -1
+            for (group in stored.groups) {
+                val index = turns[group.callIds]
+                if (deepSeek && index == null) continue
+                if (index == null || index <= previous) {
+                    throw ModelContinuationException("Provider continuation does not match the assistant turn")
+                }
+                put(index, group.blocks)
+                previous = index
             }
-            group.ordinal to group.blocks
         }
     }
 
+    private fun assistantToolTurns(messages: List<ModelMessage>, afterIndex: Int): Map<List<String>, Int> = buildMap {
+        for (index in afterIndex + 1 until messages.size) {
+            val message = messages[index] as? ModelMessage.Assistant ?: continue
+            if (message.calls.isEmpty()) continue
+            if (put(message.calls.map(ProviderCall::callId), index) != null) {
+                throw ModelContinuationException("Assistant tool calls do not uniquely identify a continuation group")
+            }
+        }
+    }
+
+    private fun lastUserIndex(messages: List<ModelMessage>) = messages.indexOfLast { it is ModelMessage.User }
+
     private data class ContinuationGroup(
-        val ordinal: Int, val callIds: List<String>, val blocks: JsonArray, val bytes: Int,
+        val callIds: List<String>, val blocks: JsonArray, val bytes: Int,
     )
     private data class StoredContinuation(val ref: ContinuationRef, val groups: List<ContinuationGroup>)
+
+    private companion object {
+        const val MAX_CONTINUATION_GROUPS = 48
+        const val MAX_VISUAL_ATTACHMENTS = 6
+    }
 }
 
 private fun definition(tool: ProviderTool, protocol: LlmProtocol) = buildJsonObject {

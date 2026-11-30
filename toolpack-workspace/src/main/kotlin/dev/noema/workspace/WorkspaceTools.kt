@@ -194,7 +194,8 @@ class WorkspaceWriteTool(override val key: SkillKey, private val output: Workspa
             if (comparison == null) DiffRepresentation.Binary else DiffRepresentation.Text, DiffStatus.AppliedVerified,
         )
         success(context, summary, receipt.receiptRef, "workspace-write:${receipt.receiptRef}",
-            "已写入并核验 ${arguments.path}（${bytes.size} 字节），可在工作区或本轮审计撤销。", emptyList())
+            "已写入并核验 ${arguments.path}（${bytes.size} 字节），可在工作区或本轮审计撤销。", emptyList(),
+            historySummary = "${arguments.path.take(108).trimEnd { it.isHighSurrogate() }}: 已写入并核验")
     }
 }
 
@@ -333,13 +334,14 @@ private fun success(
     sourceRef: String,
     facts: String,
     sources: List<WorkspaceContentSource>,
+    historySummary: String? = null,
 ): SkillResult.Success {
     val turn = context.scope.turn
     val envelope = CardEnvelope(
         1, 0, payload.kind, "${context.callId}:workspace", 0, turn.turnId, turn.runId,
         context.callId, context.key.skillId, payload,
     )
-    return SkillResult.Success(ModelResult(facts, listOf(sourceRef), sources), listOf(envelope), receiptRef)
+    return SkillResult.Success(ModelResult(facts, listOf(sourceRef), sources, historySummary = historySummary), listOf(envelope), receiptRef)
 }
 
 private fun failure(code: SkillFailureCode, message: String) =
