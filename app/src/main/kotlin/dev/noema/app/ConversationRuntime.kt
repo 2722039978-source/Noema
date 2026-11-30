@@ -50,6 +50,7 @@ import dev.noema.skills.TurnRef
 import dev.noema.skills.WorkspaceContentSource
 import dev.noema.skills.workspaceRootSource
 import dev.noema.storage.MemorySessionStore
+import dev.noema.storage.MemoryBlockEntity
 import dev.noema.storage.MaxTurnImages
 import dev.noema.storage.PersistentTurnInput
 import dev.noema.storage.PausedTurnReview
@@ -121,6 +122,8 @@ internal data class ConversationTurn(
     val attachments: List<ModelAttachment> = emptyList(),
     internal val enteredTools: Boolean = false,
     internal val toolsDisabled: Boolean = false,
+    internal val managedBinding: ManagedWorkspaceBinding? = null,
+    internal val memorySnapshotId: String? = null,
 ) {
     val busy: Boolean get() = !state.isSettled()
     val modelOrigin: String? get() = modelProfile?.endpoint?.let(::httpsOrigin)
@@ -170,8 +173,10 @@ internal class ConversationRuntime(
     private val localTools: AppSkillRuntime? = null,
     private val foreground: TaskForegroundHost? = null,
     private val workspaceRoot: suspend (String) -> WorkspaceEntity? = { null },
-    private val workspaceSession: (SessionScope.Persistent, WorkspaceEntity) -> ToolWorkspaceAccess<*>? =
-        { _, _ -> null },
+    private val workspaceSession: (SessionScope.Persistent, WorkspaceEntity, () -> Boolean) -> ToolWorkspaceAccess<*>? =
+        { _, _, _ -> null },
+    private val workspaceAuthorization: WorkspaceTurnAuthorization = WorkspaceTurnAuthorization(),
+    private val readMemory: suspend () -> List<MemoryBlockEntity> = { emptyList() },
     private val verifyWorkspaceSource: suspend (SessionScope.Persistent, WorkspaceEntity, WorkspaceContentSource) -> Boolean =
         { _, _, _ -> false },
     private val onVisibleTurnRegistered: (VisibleConversationPage, SessionScope.Persistent) -> Unit = { _, _ -> },
@@ -179,8 +184,8 @@ internal class ConversationRuntime(
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
     private val submissions = Mutex()
-    private val workspaceAuthorization = WorkspaceTurnAuthorization()
     private val active = mutableMapOf<String, RunCoordinator<*>>()
+    private val workers = mutableMapOf<String, Job>()
     private val observers = mutableMapOf<String, Job>()
     private val ramImages = mutableMapOf<TurnRef, List<TurnImageInput>>()
     private var temporaryStore = if (temporary) MemorySessionStore() else null
@@ -253,6 +258,7 @@ internal class ConversationRuntime(
     fun reset() {
         if (closed) return
         retainWorkspacePage(null)
+        if (!temporary) workspaceAuthorization.resetDraft()
         if (temporary) {
             active.values.forEach { it.stop(CancelReason.User) }
             active.clear()
@@ -266,10 +272,36 @@ internal class ConversationRuntime(
         } else mutableState.value = state.value.copy(draftEffort = ReasoningEffort())
     }
 
-    suspend fun restore(conversationId: String) {
+    suspend fun restore(conversationId: String) = submissions.withLock { restoreKnown(conversationId) }
+
+    private suspend fun restoreKnown(conversationId: String) {
         if (closed || temporary || historyReady?.await() != true || state.value.conversation(conversationId) != null) return
         val stored = persistentStore?.conversation(conversationId) ?: return
         if (!closed && state.value.conversation(conversationId) == null) replaceConversation(stored.toTranscript())
+    }
+
+    suspend fun renameConversation(conversationId: String, newTitle: String): Boolean = submissions.withLock {
+        if (closed || temporary || historyReady?.await() != true) return@withLock false
+        if (persistentStore?.renameConversation(conversationId, newTitle) != true) return@withLock false
+        state.value.conversation(conversationId)?.let { replaceConversation(it.copy(title = newTitle.trim())) }
+        true
+    }
+
+    suspend fun deleteConversation(conversationId: String): Boolean = submissions.withLock {
+        if (closed || temporary || historyReady?.await() != true) return@withLock false
+        val store = persistentStore ?: return@withLock false
+        withContext(NonCancellable) {
+            val run = active[conversationId]
+            run?.stop(CancelReason.User)
+            workers[conversationId]?.join()
+            if (!store.deleteConversation(conversationId)) return@withContext false
+            observers.remove(conversationId)?.cancel()
+            active.remove(conversationId)
+            workspaceAuthorization.forget(conversationId)
+            foreground?.forgetConversation(conversationId)
+            mutableState.value = state.value.copy(transcripts = state.value.transcripts - conversationId)
+            true
+        }
     }
 
     suspend fun turnAudit(turnId: String): StoredTurn? {
@@ -278,7 +310,9 @@ internal class ConversationRuntime(
     }
 
     fun authorizeNextWorkspace(page: VisibleConversationPage, root: WorkspaceEntity) {
-        if (!closed && !temporary) workspaceAuthorization.grant(page, root)
+        if (closed || temporary) return
+        if (root.backendKind == "Managed") workspaceAuthorization.bindManaged(page, root)
+        else workspaceAuthorization.grant(page, root)
     }
 
     fun retainWorkspacePage(pageId: String?) = workspaceAuthorization.retainPage(pageId)
@@ -330,7 +364,7 @@ internal class ConversationRuntime(
             return ConversationSubmission.Rejected("每轮最多 $MaxTurnImages 张图片，每张须为 4 MiB 以内的 JPEG、PNG 或 WebP")
         }
         if (historyReady?.await() == false) return ConversationSubmission.Rejected("无法读取普通对话历史")
-        if (conversationId != null && state.value.conversation(conversationId) == null) restore(conversationId)
+        if (conversationId != null && state.value.conversation(conversationId) == null) restoreKnown(conversationId)
         if (closed || (page != null && (page.conversationId != conversationId || !page.isVisible()))) {
             return ConversationSubmission.Rejected("请返回发起消息的对话")
         }
@@ -356,10 +390,11 @@ internal class ConversationRuntime(
         val title = existing?.title ?: title(text)
         val store = persistentStore
         val workspaceSelection = if (retry) null else workspaceAuthorization.pendingFor(page)
+        val managedSelection = if (!retry && !temporary && workspaceSelection == null) workspaceAuthorization.managedFor(page) else null
         val incoming = images.map { TurnImageInput(newId(), it.mime, it.bytes) }
-        val liveWorkspace = workspaceSelection?.let { selected ->
+        val liveWorkspace = (workspaceSelection?.root?.workspaceId ?: managedSelection?.workspaceId)?.let { selected ->
             try {
-                workspaceRoot(selected.root.workspaceId)
+                workspaceRoot(selected)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -408,11 +443,14 @@ internal class ConversationRuntime(
             return ConversationSubmission.Accepted(null)
         }
         owner as SessionScope.Persistent
+        val managedBinding = if (managedSelection != null && page != null) {
+            workspaceAuthorization.attachManaged(page, owner, managedSelection, liveWorkspace)
+        } else null
         val workspace = if (workspaceSelection != null && page != null) {
             workspaceAuthorization.consume(page, owner, workspaceSelection, liveWorkspace)
-        } else null
+        } else liveWorkspace?.takeIf { managedBinding != null }
         if (!retry && page != null && page.isVisible()) onVisibleTurnRegistered(page, owner)
-        val registeredTurn = turn.copy(workspace = workspace)
+        val registeredTurn = turn.copy(workspace = workspace, managedBinding = managedBinding)
         replaceConversation(transcript.copy(turns = transcript.turns.dropLast(1) + registeredTurn))
         if (store != null) run(owner, registeredTurn, connection, history, store, store.observeTimed(owner), fromVisibleInput, workspace,
             imageBytes = incoming.map(TurnImageInput::bytes))
@@ -486,8 +524,13 @@ internal class ConversationRuntime(
                 val ready = connectionForRestart() ?: return@withLock
                 if (!store.bindResumeProfile(review.point, ready.capabilities.profile) || closed || !page.isVisible()) return@withLock
                 val owner = review.point.scope
+                val workspace = turn.workspace?.takeIf { root ->
+                    root.backendKind != "Managed" || turn.managedBinding?.let {
+                        workspaceAuthorization.isCurrent(ref.conversationId, it)
+                    } == true
+                }
                 run(owner, turn, ready, history, store, store.observeTimed(owner, review.point.lastSeq),
-                    true, turn.workspace, review.point)
+                    true, workspace, review.point)
             }
             is PausedTurnReview.Reconciled -> store.conversation(ref.conversationId)?.let {
                 if (!closed) replaceConversation(it.toTranscript())
@@ -580,6 +623,28 @@ internal class ConversationRuntime(
         }
 
         val profile = connection.capabilities.profile
+        val memory = try {
+            loadMemoryTurnContext(owner, connection.capabilities.windowTokens, connection.capabilities.maxOutputTokens, readMemory)
+                .also { snapshot ->
+                    if (owner is SessionScope.Persistent && turn.memorySnapshotId != snapshot?.snapshotId) {
+                        persistentStore?.rememberMemorySnapshot(owner, snapshot?.snapshotId)
+                    }
+                }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            val failure = AgentTurnState.Failed(RunFailure.Verification, "无法读取本地记忆区块")
+            journal.append(JournalUpdate(owner, resume?.lastSeq ?: 0, listOf(ScopedEvent(owner, AgentEvent.StateChanged(failure))),
+                RunCheckpoint(owner, failure, null)))
+            return
+        }
+        if (closed) return
+        state.value.transcripts[owner.turn.conversationId]?.let { transcript ->
+            val current = transcript.turns.lastOrNull()?.takeIf { it.registeredTurn == owner.turn }
+            if (current != null && current.memorySnapshotId != memory?.snapshotId) {
+                replaceConversation(transcript.copy(turns = transcript.turns.dropLast(1) + current.copy(memorySnapshotId = memory?.snapshotId)))
+            }
+        }
         val protocolSession = newId()
         val encoder = ModelRequestEncoder(ModelAttachmentReader { requestedScope, attachment ->
             images[attachment]?.takeIf { requestedScope == owner }
@@ -587,8 +652,12 @@ internal class ConversationRuntime(
         lateinit var coordinator: RunCoordinator<S>
         var skillSession: AppSkillSession? = null
         val workspaceSource = workspace?.workspaceId?.let(::workspaceRootSource)
+        val managed = turn.managedBinding.takeIf { workspace?.backendKind == "Managed" }
+        val workspacePermissionCurrent = {
+            managed == null || workspaceAuthorization.isCurrent(owner.turn.conversationId, managed)
+        }
         val disclosure = ModelDisclosureScope(owner, profile, sourceIsCurrent = { ref ->
-            (ref != workspaceSource || workspaceRoot(requireNotNull(workspace).workspaceId) == workspace) &&
+            (ref != workspaceSource || (workspacePermissionCurrent() && workspaceRoot(requireNotNull(workspace).workspaceId) == workspace)) &&
                 (skillSession?.isSourceCurrent(ref) != false)
         }) {
             coordinator.epoch.takeIf { coordinator.isActive }
@@ -601,11 +670,15 @@ internal class ConversationRuntime(
             }
         }
         val selectedRoots = workspace?.workspaceId?.let(::setOf).orEmpty()
-        val workspaceAccess = if (owner is SessionScope.Persistent && workspace != null) workspaceSession(owner, workspace) else null
+        val workspaceAccess = if (owner is SessionScope.Persistent && workspace != null) {
+            workspaceSession(owner, workspace) { workspacePermissionCurrent() && coordinator.isActive }
+        } else null
         val tools = localTools?.takeIf { !turn.toolsDisabled && connection.capabilities.supportsTools && owner is SessionScope.Persistent }
             ?.session(owner, turn.input, disclosure, selectedRoots, workspaceAccess, currentModel = connection.isCurrent,
+                workspaceIsManaged = managed != null, workspaceUsesAutomaticApproval = managed?.autoApprove == true,
+                workspacePermissionCurrent = workspacePermissionCurrent,
                 verifyWorkspaceSource = { source ->
-                    if (owner !is SessionScope.Persistent || workspace == null) false
+                    if (owner !is SessionScope.Persistent || workspace == null || !workspacePermissionCurrent()) false
                     else try {
                         verifyWorkspaceSource(owner, workspace, source)
                     } catch (cancelled: CancellationException) {
@@ -617,8 +690,9 @@ internal class ConversationRuntime(
                 coordinator.epoch.takeIf { coordinator.isActive }
             }
         skillSession = tools
-        val prior = listOfNotNull(tools?.systemMessage()?.let { ContextGroup(listOf(it), essential = true) }) +
-            textHistory(history, profile, disclosure)
+        val memoryMessage = memory?.register(disclosure)
+        val prior = listOfNotNull(tools?.systemMessage(), memoryMessage).map { ContextGroup(listOf(it), essential = true) } +
+            textHistory(history, profile, disclosure, memory)
         val permission = LocalPermissionEngine(PermissionFactsProvider { request ->
             disclosure.current(request) ?: tools?.permissionFacts(request)
         })
@@ -649,7 +723,14 @@ internal class ConversationRuntime(
         }
         coordinator = RunCoordinator(owner, scope, journal, provider, permission, driver, resume = resume)
         active[owner.turn.conversationId] = coordinator
-        if (coordinator.start(ModelMessage.User(turn.input, setOf(userSource), turn.attachments), turn.effort) != null) {
+        val worker = coordinator.start(ModelMessage.User(turn.input, setOf(userSource), turn.attachments), turn.effort)
+        if (worker != null) {
+            val id = owner.turn.conversationId
+            workers[id] = worker
+            scope.launch {
+                worker.join()
+                if (workers[id] === worker) workers.remove(id)
+            }
             foreground?.track(owner, coordinator, this, profile, fromVisibleInput)
         }
     }
@@ -658,17 +739,21 @@ internal class ConversationRuntime(
         conversation: ConversationTranscript?,
         profile: ModelProfile,
         disclosure: ModelDisclosureScope,
+        memory: MemoryTurnContext? = null,
     ): List<ContextGroup> = conversation?.turns.orEmpty().mapNotNull { previous ->
         if (previous.modelProfile != profile || previous.state !is AgentTurnState.Delivered ||
             previous.cards.isNotEmpty() || previous.unavailableCards.isNotEmpty() || previous.enteredTools ||
-            previous.workspace != null || previous.assistantText.isEmpty()) return@mapNotNull null
+            (previous.workspace != null && previous.workspace.backendKind != "Managed") || previous.assistantText.isEmpty() ||
+            (previous.memorySnapshotId != null && previous.memorySnapshotId != memory?.snapshotId)) return@mapNotNull null
         val source = userSource(previous.turnId)
         disclosure.register(source, ModelDisclosure.AlreadyAuthorized)
-        val answerSource = if (previous.attachments.isEmpty()) source else {
+        val memorySource = previous.memorySnapshotId?.let { "local-memory:$it" }
+        val answerSource = if (previous.attachments.isEmpty() && memorySource == null) source else {
             val parents = previous.attachments.flatMapTo(mutableSetOf(source)) { it.sourceRefs }
             for (photoSource in parents - source) {
                 disclosure.register(photoSource, ModelDisclosure.AlreadyAuthorized, permitsOtherDestinations = false)
             }
+            memorySource?.let(parents::add)
             "image-answer:${previous.turnId}".also { disclosure.derive(it, parents) }
         }
         ContextGroup(listOf(
@@ -708,6 +793,7 @@ internal class ConversationRuntime(
                 saved.scope.turn.turnId, saved.input, saved.effort,
                 modelId = saved.modelProfile?.modelId, modelProfile = saved.modelProfile,
                 registeredTurn = saved.scope.turn, attachments = saved.attachments, toolsDisabled = saved.toolsDisabled,
+                memorySnapshotId = saved.memorySnapshotId,
             )
             val projection = TurnProjection()
             for (event in saved.events) turn = projection.apply(turn, event)

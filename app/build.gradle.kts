@@ -13,6 +13,7 @@ plugins {
     id("com.android.application")
     kotlin("android")
     kotlin("plugin.compose")
+    kotlin("plugin.serialization")
 }
 val officeEnabled = providers.gradleProperty("noema.office").map(String::toBooleanStrict).orElse(true).get()
 if (!officeEnabled) layout.buildDirectory.set(layout.projectDirectory.dir("build/office-size-baseline"))
@@ -43,8 +44,8 @@ android {
         applicationId = "dev.noema.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "distribution"
@@ -143,7 +144,7 @@ val cuaComponents = mapOf(
     "CuaApprovalActivity" to "activity",
 )
 val cuaClassName = Regex(
-    "dev\\.noema\\.(?:cua\\..+|app\\.Cua(?:CenterRouteKt|SkillAssemblyKt|ObservationTool|ScrollTool)(?:\\\$.*)?)",
+    "dev\\.noema\\.(?:cua\\..+|app\\.Cua(?:CenterRouteKt|TargetPickerKt|SkillAssemblyKt|ObservationTool|ScrollTool)(?:\\\$.*)?)",
 )
 val cuaManifestPermissions = setOf(
     "android.permission.SYSTEM_ALERT_WINDOW",

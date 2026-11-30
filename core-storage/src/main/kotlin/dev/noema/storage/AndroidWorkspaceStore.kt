@@ -4,14 +4,21 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.room.withTransaction
+import dev.noema.skills.ManagedWorkspaceTextLimit
+import dev.noema.skills.ManagedWorkspaceWriteReceipt
 import dev.noema.skills.SessionScope
 import dev.noema.skills.ToolDraftRef
 import dev.noema.skills.ToolWorkspaceAccess
 import dev.noema.skills.WorkspaceFileRef
 import dev.noema.skills.WorkspaceContentSource
+import dev.noema.skills.WorkspaceTreeEntry
+import dev.noema.skills.managedWorkspaceIsText
+import dev.noema.skills.managedWorkspacePathParts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -58,10 +65,13 @@ class AndroidWorkspaceStore(
 
     suspend fun root(id: String): WorkspaceEntity? = dao.root(id)?.let { refresh(it) }
 
+    suspend fun ensureDefaultManaged(): WorkspaceEntity = gate.withLock {
+        dao.root(DEFAULT_MANAGED_ID) ?: managedWorkspace(DEFAULT_MANAGED_ID, "我的工作区").also { dao.putRoot(it) }
+    }
+
     suspend fun addManaged(displayName: String): WorkspaceEntity = gate.withLock {
         require(displayName.isNotBlank() && displayName.length <= 64)
-        WorkspaceEntity(id(), "Managed", displayName.trim(), null, null, null, 0, "Granted",
-            "ConditionalAtomic", "1", now()).also { dao.putRoot(it) }
+        managedWorkspace(id(), displayName.trim()).also { dao.putRoot(it) }
     }
 
     suspend fun grantTree(uri: Uri, flags: Int): WorkspaceEntity = gate.withLock {
@@ -78,9 +88,28 @@ class AndroidWorkspaceStore(
         if (root.backendKind == "SAF") {
             return saf.list(root, directoryId ?: requireNotNull(root.rootDocumentId))
         }
-        return dao.files(workspaceId, directoryId ?: MANAGED_ROOT).map {
+        val directory = directoryId ?: MANAGED_ROOT
+        val parts = managedDirectoryParts(directory) ?: return emptyList()
+        val prefix = if (directory == MANAGED_ROOT) MANAGED_DIRECTORY else "$directory/"
+        val folders = dao.managedParentPaths(workspaceId, prefix)
+            .map { it.removePrefix(prefix).substringBefore('/') }.distinct()
+            .map { WorkspaceEntry(managedDirectoryId(parts + it), it, true, null) }
+        val documents = dao.files(workspaceId, directory).map {
             WorkspaceEntry(it.objectId, it.nameKey, false, it.blobHash?.let { hash -> dao.blob(hash)?.byteCount })
         }
+        return folders + documents
+    }
+
+    /** Local file preview after a direct in-app selection. Returns only bytes of the named member. */
+    suspend fun readPreview(workspaceId: String, resourceId: String, maxBytes: Int): ByteArray? {
+        require(maxBytes in 1..512 * 1024)
+        val workspace = root(workspaceId)?.takeIf { it.grantState == "Granted" } ?: return null
+        val size = if (workspace.backendKind == "Managed") {
+            val head = dao.head(workspaceId, resourceId)?.takeIf { it.present } ?: return null
+            head.blobHash?.let { dao.blob(it)?.byteCount }
+        } else saf.info(workspace, resourceId).takeUnless { it.directory }?.byteCount
+        if (size != null && size > maxBytes) return null
+        return readCurrent(WorkspaceFileRef(workspaceId, resourceId)).takeIf { it.size <= maxBytes }
     }
 
     suspend fun describeFile(scope: SessionScope.Persistent, ref: WorkspaceFileRef): WorkspaceEntry? {
@@ -99,7 +128,17 @@ class AndroidWorkspaceStore(
         val expected = source.sha256 ?: return describeFile(scope, file) != null
         if (authorized.backendKind == "Managed") {
             val head = dao.head(file.workspaceId, file.resourceId) ?: return false
-            return head.present && head.blobHash == expected
+            if (!head.present) return false
+            if (head.blobHash == expected) return true
+            val slot = ManagedSlot(head.workspaceId, head.parentId, head.nameKey)
+            val operation = dao.fileOpForTarget(scope.turn.turnId, slot.workspaceId, managedLocator(slot)) ?: return false
+            if (operation.commitState != "AppliedVerified" || operation.undoState != null ||
+                operation.postVersion != encodeVersion(managedVersion(slot)) ||
+                (operation.baseHash != expected && !dao.operationHasVersion(operation.opId, expected))
+            ) return false
+            // A previous read from this turn still has an immutable, verified local snapshot after our own edit.
+            blobs.read(Sha256(expected))
+            return true
         }
         return workspaceSha256(saf.read(authorized, authorized.document(file.resourceId))).hex == expected
     }
@@ -213,6 +252,7 @@ class AndroidWorkspaceStore(
         scope: SessionScope.Persistent,
         selectedRootIds: Set<String>,
         authorizedRoot: WorkspaceEntity? = null,
+        isAuthorized: () -> Boolean = { true },
     ): ToolWorkspaceAccess<SessionScope.Persistent> {
         val selected = selectedRootIds.toSet()
         val owner = scope
@@ -220,18 +260,13 @@ class AndroidWorkspaceStore(
             override val scope = owner
 
             override suspend fun read(file: WorkspaceFileRef): InputStream {
-                ensureOwner(scope)
-                require(file.workspaceId in selected)
                 requireCurrentGrant(file.workspaceId)
                 return readCurrent(file).inputStream()
             }
 
             override suspend fun stage(opId: String, target: WorkspaceFileRef, content: InputStream): ToolDraftRef = gate.withLock {
-                ensureOwner(scope)
-                require(target.workspaceId in selected)
                 val bytes = withContext(Dispatchers.IO) { readWorkspaceBytes(content) }
-                val workspace = root(target.workspaceId) ?: throw IOException("Workspace unavailable")
-                if (authorizedRoot != null && authorizedRoot != workspace) throw SecurityException("Workspace grant changed")
+                val workspace = requireCurrentGrant(target.workspaceId)
                 val draft = if (workspace.backendKind == "Managed") {
                     val head = dao.head(workspace.workspaceId, target.resourceId)?.takeIf { it.present }
                         ?: throw IOException("Target no longer exists")
@@ -242,12 +277,87 @@ class AndroidWorkspaceStore(
                 ToolDraftRef(draft.opId, draft.proposedHash.hex, draft.opId)
             }
 
-            private suspend fun requireCurrentGrant(workspaceId: String) {
-                if (authorizedRoot != null && authorizedRoot != root(workspaceId)) {
-                    throw SecurityException("Workspace grant changed")
+            override suspend fun list(workspaceId: String, directoryId: String?): List<WorkspaceTreeEntry> {
+                val root = requireCurrentGrant(workspaceId)
+                val parents = if (root.backendKind == "Managed") managedDirectoryParts(directoryId ?: MANAGED_ROOT) else null
+                return files(workspaceId, directoryId).map { entry ->
+                    val path = parents?.let { (it + entry.name).joinToString("/") }
+                    WorkspaceTreeEntry(entry.resourceId, entry.name, entry.directory, entry.byteCount, path)
                 }
             }
+
+            override suspend fun writeText(
+                workspaceId: String, path: String, bytes: ByteArray, callId: String,
+            ): ManagedWorkspaceWriteReceipt? = gate.withLock {
+                val root = requireCurrentGrant(workspaceId)
+                if (authorizedRoot != root || root.backendKind != "Managed") {
+                    throw SecurityException("Text writes require an explicitly selected managed workspace")
+                }
+                writeManagedText(scope, workspaceId, path, bytes, callId, isAuthorized)
+            }
+
+            private suspend fun requireCurrentGrant(workspaceId: String): WorkspaceEntity {
+                ensureOwner(scope)
+                val root = root(workspaceId) ?: throw IOException("Workspace unavailable")
+                if (workspaceId !in selected || !isAuthorized() || root.grantState != "Granted" ||
+                    (authorizedRoot != null && authorizedRoot != root)
+                ) {
+                    throw SecurityException("Workspace grant changed")
+                }
+                return root
+            }
         }
+    }
+
+    private suspend fun writeManagedText(
+        scope: SessionScope.Persistent, workspaceId: String, path: String, bytes: ByteArray, callId: String,
+        isAuthorized: () -> Boolean,
+    ): ManagedWorkspaceWriteReceipt? {
+        val parts = requireNotNull(managedWorkspacePathParts(path))
+        require(callId.isNotBlank() && bytes.size <= ManagedWorkspaceTextLimit && managedWorkspaceIsText(bytes))
+        val slot = ManagedSlot(workspaceId, managedDirectoryId(parts.dropLast(1)), parts.last())
+        val proposed = workspaceSha256(bytes)
+        val token = "agent-write:${workspaceSha256("${scope.turn.turnId}\u0000$callId".encodeToByteArray()).hex}"
+        dao.receipt(token)?.let { replay ->
+            val operation = ownedOperation(scope, replay.opId)
+            if (replay.postHash != proposed.hex || decodeVersion(replay.postVersion).slot != slot) {
+                throw SecurityException("Workspace write replay has a different target or content")
+            }
+            blobs.read(proposed)
+            checkManagedBinding(isAuthorized)
+            return ManagedWorkspaceWriteReceipt(replay.opId, token, proposed.hex, operation.baseHash)
+        }
+        val before = managedVersion(slot)
+        val previous = dao.fileOpForTarget(scope.turn.turnId, workspaceId, managedLocator(slot))
+        if (previous != null && (previous.undoState != null || when (previous.commitState) {
+                "Draft" -> previous.baseVersion != encodeVersion(before)
+                "AppliedVerified" -> previous.postVersion != encodeVersion(before)
+                else -> true
+            })) return null
+        val beforeBytes = before.contentHash?.let { blobs.read(it) }
+        require(beforeBytes == null || beforeBytes.size <= ManagedWorkspaceTextLimit && managedWorkspaceIsText(beforeBytes))
+        if (blobs.save(bytes) != proposed) throw IOException("Workspace candidate failed SHA-256 verification")
+
+        return database.withTransaction {
+            ensureOwner(scope)
+            if (version(slot) != before || !managedPathAvailable(slot)) return@withTransaction null
+            checkManagedBinding(isAuthorized)
+            val operation = previous ?: managedOperation(scope, id(), before, proposed)
+            val after = replaceVersion(before, proposed, preserveObject = before.contentHash != null)
+            dao.putFileOp(operation.copy(
+                proposedExists = true, proposedHash = proposed.hex, proposedBlob = proposed.hex,
+                postVersion = encodeVersion(after), postHash = proposed.hex, commitState = "AppliedVerified",
+            ))
+            dao.putReceipt(receipt(token, operation.opId, "${encodeVersion(before)}/${proposed.hex}", before, after))
+            if (version(slot) != after) throw IOException("Workspace version failed readback")
+            checkManagedBinding(isAuthorized)
+            ManagedWorkspaceWriteReceipt(operation.opId, token, proposed.hex, operation.baseHash)
+        }
+    }
+
+    private suspend fun checkManagedBinding(isAuthorized: () -> Boolean) {
+        currentCoroutineContext().ensureActive()
+        if (!isAuthorized()) throw SecurityException("Managed workspace binding was withdrawn")
     }
 
     override suspend fun stage(scope: SessionScope.Persistent, opId: String, content: InputStream): DraftRef = gate.withLock {
@@ -300,7 +410,7 @@ class AndroidWorkspaceStore(
 
         val applied = database.withTransaction {
             val fresh = version(expected.slot)
-            if (fresh != expected) return@withTransaction null
+            if (fresh != expected || (proposed != null && !managedPathAvailable(expected.slot))) return@withTransaction null
             val previous = dao.fileOp(request.opId)
             val operation = previous ?: managedOperation(request.scope, request.opId, expected, proposed)
             if (operation.turnId != request.scope.turn.turnId || operation.baseVersion != encodeVersion(expected) ||
@@ -506,19 +616,30 @@ class AndroidWorkspaceStore(
     ) = WorkspaceFileOpEntity(
         opId, scope.turn.turnId, version.slot.workspaceId, dao.nextOrdinal(scope.turn.turnId),
         if (proposed == null) "Delete" else if (version.contentHash == null) "Create" else "Replace",
-        managedLocator(version.slot), version.slot.nameKey, version.slot.parentId,
+        managedLocator(version.slot), (managedDirectoryParts(version.slot.parentId).orEmpty() + version.slot.nameKey).joinToString("/"),
+        version.slot.parentId,
         version.contentHash != null, encodeVersion(version), version.contentHash?.hex, version.contentHash?.hex,
         proposed != null, proposed?.hex, proposed?.hex,
     )
 
     private suspend fun version(slot: ManagedSlot): ManagedVersion {
-        require(safeWorkspaceName(slot.nameKey) && slot.parentId == MANAGED_ROOT)
+        require(safeWorkspaceName(slot.nameKey) && managedDirectoryParts(slot.parentId) != null)
         if (dao.root(slot.workspaceId)?.backendKind != "Managed") throw IOException("Managed workspace unavailable")
         val binding = dao.slot(slot.workspaceId, slot.parentId, slot.nameKey)
         val head = binding?.occupantId?.let { dao.head(slot.workspaceId, it) ?: throw IOException("Invalid managed binding") }
         return ManagedVersion(
             slot, binding?.slotGeneration ?: 0, head?.objectId, head?.generation, head?.blobHash?.let(::Sha256),
         )
+    }
+
+    private suspend fun managedPathAvailable(slot: ManagedSlot): Boolean {
+        val directories = requireNotNull(managedDirectoryParts(slot.parentId))
+        for ((index, name) in directories.withIndex()) {
+            val ancestor = ManagedSlot(slot.workspaceId, managedDirectoryId(directories.take(index)), name)
+            if (version(ancestor).contentHash != null) return false
+        }
+        val directory = managedDirectoryId(directories + slot.nameKey)
+        return !dao.managedDirectoryExists(slot.workspaceId, directory, "$directory/")
     }
 
     private suspend fun replaceVersion(before: ManagedVersion, hash: Sha256?, preserveObject: Boolean): ManagedVersion {
@@ -572,7 +693,9 @@ class AndroidWorkspaceStore(
             return UndoItem.Skipped(id, UndoConflict.MissingBaseline)
         }
         val undoReceipt = database.withTransaction {
-            if (version(expected.slot) != expected) return@withTransaction null
+            if (version(expected.slot) != expected || (baseline.contentHash != null && !managedPathAvailable(expected.slot))) {
+                return@withTransaction null
+            }
             val restored = replaceVersion(expected, baseline.contentHash, preserveObject = true)
             val receipt = receipt(token, id, operation.postVersion, expected, restored)
             dao.putReceipt(receipt)
@@ -698,13 +821,30 @@ class AndroidWorkspaceStore(
 
     private fun WorkspaceEntity.document(id: String) = SafDocument(workspaceId, requireNotNull(authority), requireNotNull(rootDocumentId), id)
     private fun managedLocator(slot: ManagedSlot) = "${slot.parentId}/${slot.nameKey}"
+
+    private fun managedDirectoryId(parts: List<String>) =
+        if (parts.isEmpty()) MANAGED_ROOT else MANAGED_DIRECTORY + parts.joinToString("/")
+
+    private fun managedDirectoryParts(id: String): List<String>? = when {
+        id == MANAGED_ROOT -> emptyList()
+        id.startsWith(MANAGED_DIRECTORY) -> managedWorkspacePathParts(id.removePrefix(MANAGED_DIRECTORY))
+        else -> null
+    }
+
+    private fun managedWorkspace(id: String, name: String) =
+        WorkspaceEntity(id, "Managed", name, null, null, null, 0, "Granted", "ConditionalAtomic", "1", now())
+
     private fun id() = UUID.randomUUID().toString()
     private fun now() = System.currentTimeMillis()
 
     private fun mime(fileName: String): String = android.webkit.MimeTypeMap.getSingleton()
         .getMimeTypeFromExtension(fileName.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
 
-    companion object { const val MANAGED_ROOT = "root" }
+    companion object {
+        const val MANAGED_ROOT = "root"
+        private const val DEFAULT_MANAGED_ID = "managed-default"
+        private const val MANAGED_DIRECTORY = "dir:"
+    }
 }
 
 @Serializable

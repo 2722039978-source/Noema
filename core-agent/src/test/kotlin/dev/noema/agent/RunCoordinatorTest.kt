@@ -65,6 +65,31 @@ class RunCoordinatorTest {
     }
 
     @Test
+    fun aProviderFailureWithoutHttpMetadataStillUsesClearChineseGuidance() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.Failed(StreamFailure.Provider)) }
+        val coordinator = fixture.coordinator(this)
+        requireNotNull(coordinator.start(input)).join()
+        assertEquals(AgentTurnState.Failed(RunFailure.Provider, "模型服务未完成请求，请检查模型配置后重试"),
+            coordinator.status.value.state)
+    }
+
+    @Test
+    fun rejectedApiKeyShowsTheProviderStatusWhileMissingLocalCredentialRemainsPaused() = runBlocking {
+        val http = ModelHttpFailure(401, "invalid_api_key", null, null, false, null, false)
+        val rejected = Fixture { flowOf(LlmStreamEvent.Failed(StreamFailure.Authentication, http = http)) }
+        val failed = rejected.coordinator(this)
+        requireNotNull(failed.start(input)).join()
+        assertEquals(AgentTurnState.Failed(RunFailure.Provider, "API Key 无效、已过期或无权访问该模型（HTTP 401）"),
+            failed.status.value.state)
+        assertEquals(1, rejected.requestCount)
+
+        val unavailable = Fixture { flowOf(LlmStreamEvent.Failed(StreamFailure.Authentication)) }
+        val paused = unavailable.coordinator(this)
+        requireNotNull(paused.start(input)).join()
+        assertEquals(PauseReason.MissingCredential, (paused.status.value.state as AgentTurnState.Paused).reason)
+    }
+
+    @Test
     fun sealedCallsUseOnlyFrozenAliasesAndNeverReplayAnAlreadyDispatchedCall() = runBlocking {
         val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call))) }
         val coordinator = fixture.coordinator(this)

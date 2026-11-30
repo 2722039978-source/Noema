@@ -67,6 +67,8 @@ import androidx.compose.ui.unit.dp
 import dev.noema.agent.ReasoningEffort
 import dev.noema.agent.httpsOrigin
 import dev.noema.design.IconGlyph
+import dev.noema.design.NoemaAction
+import dev.noema.design.NoemaActionVariant
 import dev.noema.design.NoemaColors
 import dev.noema.design.NoemaIcon
 import dev.noema.design.NoemaSettingsGroup
@@ -96,6 +98,10 @@ internal fun ConversationScreen(
     onSubmitWithImages: (suspend (String, List<ConversationImage>) -> Boolean)? = null,
     onConversationImage: ConversationImageLoader? = null,
     onRetryTurn: ((String) -> Unit)? = null,
+    onCheckModelConfig: ((String?) -> Unit)? = null,
+    workspaceCapsule: (@Composable () -> Unit)? = null,
+    onRenameConversation: (suspend (String, String) -> Boolean)? = null,
+    onDeleteConversation: (suspend (String) -> Boolean)? = null,
 ) {
     val temporary = state.temporary
     val conversation = state.conversation(conversationId)
@@ -134,7 +140,8 @@ internal fun ConversationScreen(
                     val select: (DeepLinkTarget) -> Unit = { route ->
                         closeThen { onOpen(route) }
                     }
-                    TaskDrawer(state.history, conversationId, { closeThen(newConversation) }, select)
+                    TaskDrawer(state.history, conversationId, { closeThen(newConversation) }, select,
+                        onRenameConversation, onDeleteConversation)
                 }
             }
         },
@@ -176,7 +183,16 @@ internal fun ConversationScreen(
                         style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
                 }
             } else {
-                ActiveModelPill(state.model?.profile?.modelId) { onOpen(DeepLinkTarget.Connections) }
+                Row(
+                    Modifier.widthIn(max = NoemaSpacing.ReadingWidth).fillMaxWidth().padding(horizontal = NoemaSpacing.Small),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.weight(1f, fill = false)) {
+                        ActiveModelPill(state.model?.profile?.modelId) { onOpen(DeepLinkTarget.Connections) }
+                    }
+                    if (workspaceCapsule != null) Box(Modifier.weight(1f, fill = false)) { workspaceCapsule() }
+                }
             }
             val historyError = state.historyError?.takeIf { conversation == null }
             if (historyError != null || (isMissing && !state.loadingHistory)) {
@@ -198,6 +214,7 @@ internal fun ConversationScreen(
                         cameraTrigger++
                     },
                     onToggleTemporary = onToggleTemporary,
+                    onConfigure = if (!temporary && state.model == null) ({ onOpen(DeepLinkTarget.Connections) }) else null,
                 )
             } else {
                 ConversationTranscriptView(
@@ -212,6 +229,7 @@ internal fun ConversationScreen(
                     onResumeTurn = onResumeTurn,
                     onConversationImage = onConversationImage,
                     onRetryTurn = onRetryTurn,
+                    onCheckModelConfig = onCheckModelConfig,
                 )
             }
             key(temporary, conversationId, composerEpoch) {
@@ -287,6 +305,7 @@ private fun ConversationWelcome(
     onPrompt: (String) -> Unit,
     onPhoto: () -> Unit,
     onToggleTemporary: () -> Unit,
+    onConfigure: (() -> Unit)? = null,
 ) {
     Box(modifier, contentAlignment = Alignment.Center) {
         Column(
@@ -297,6 +316,14 @@ private fun ConversationWelcome(
         ) {
             Image(painterResource(R.drawable.ic_noema_brand), null, Modifier.size(64.dp))
             Text("今天想从哪里开始？", style = NoemaTypography.Display, color = NoemaColors.Ink)
+            if (onConfigure != null) {
+                NoemaSettingsGroup {
+                    NoemaSettingsRow("只需一步，粘入 API Key 即可开聊", icon = NoemaIcon.Key)
+                    NoemaAction("立即配置模型", onConfigure, NoemaActionVariant.Primary,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = NoemaSpacing.Medium)
+                            .padding(bottom = NoemaSpacing.Medium))
+                }
+            }
             if (!temporary) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
@@ -343,6 +370,8 @@ private fun TaskDrawer(
     conversationId: String?,
     onNewConversation: () -> Unit,
     onOpen: (DeepLinkTarget) -> Unit,
+    onRename: (suspend (String, String) -> Boolean)?,
+    onDelete: (suspend (String) -> Boolean)?,
 ) {
     val query = remember { TextFieldState() }
     val search = query.text.toString().trim()
@@ -375,7 +404,8 @@ private fun TaskDrawer(
             DrawerAction("新对话", onClick = onNewConversation)
             FlavorDrawerItems(onOpen)
             DrawerItem("图像与产物库", DeepLinkTarget.Library, onOpen)
-            DrawerItem("授权工作区", DeepLinkTarget.Workspaces, onOpen)
+            DrawerItem("工作区", DeepLinkTarget.Workspaces, onOpen)
+            NoemaSettingsRow("记忆区块", icon = NoemaIcon.Memory, onClick = { onOpen(DeepLinkTarget.MemoryBlocks) })
             DrawerItem("模型与远程 MCP", DeepLinkTarget.Connections, onOpen)
         }
         if (visibleHistory.isNotEmpty()) {
@@ -393,8 +423,13 @@ private fun TaskDrawer(
             }
         }
         items(visibleHistory, key = ConversationHistoryItem::conversationId) { item ->
-            DrawerAction(item.title, selected = item.conversationId == conversationId) {
-                onOpen(DeepLinkTarget.Chat(item.conversationId))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    DrawerAction(item.title, selected = item.conversationId == conversationId) {
+                        onOpen(DeepLinkTarget.Chat(item.conversationId))
+                    }
+                }
+                if (onRename != null && onDelete != null) ConversationHistoryActions(item, onRename, onDelete)
             }
         }
     }

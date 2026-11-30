@@ -58,6 +58,7 @@ data class StoredTurn(
     val cards: List<CardReadResult>,
     val attachments: List<ModelAttachment> = emptyList(),
     val toolsDisabled: Boolean = false,
+    val memorySnapshotId: String? = null,
 )
 
 data class StoredConversation(
@@ -269,6 +270,38 @@ class RoomPersistentSessionStore(
         dao.conversation(id)?.let { readConversation(it) }
     }
 
+    suspend fun renameConversation(id: String, newTitle: String): Boolean {
+        val trimmed = newTitle.trim()
+        return trimmed.isNotEmpty() && trimmed.length <= 160 && dao.renameConversation(id, trimmed) == 1
+    }
+
+    suspend fun deleteConversation(id: String): Boolean = database.withTransaction {
+        if (dao.conversation(id) == null || dao.hasInFlightWorkspaceEffect(id)) return@withTransaction false
+        // Remove audit and turn resources in dependency order. The workspace's current files
+        // have their own identities and remain available independently of chat history.
+        dao.deleteRunEvents(id)
+        dao.deleteSummaries(id)
+        dao.deleteInvocations(id)
+        dao.deleteApprovals(id)
+        dao.deleteEffectReceipts(id)
+        dao.deleteRuns(id)
+        dao.deleteMessages(id)
+        dao.deleteCards(id)
+        dao.deleteArtifacts(id)
+        dao.deleteCuaAudits(id)
+        dao.deleteWorkspaceBatchItems(id)
+        dao.deleteWorkspaceBatches(id)
+        dao.deleteWorkspaceBackups(id)
+        dao.deleteProviderReceipts(id)
+        dao.deleteWorkspaceOperations(id)
+        dao.deleteTurns(id)
+        dao.deleteConversation(id) == 1
+    }
+
+    suspend fun rememberMemorySnapshot(scope: SessionScope.Persistent, snapshotId: String?) = database.withTransaction {
+        if (owns(scope)) dao.setMemorySnapshot(scope.turn.turnId, snapshotId)
+    }
+
     suspend fun turnAudit(turnId: String): StoredTurn? = database.withTransaction {
         dao.turn(turnId)?.let { readTurn(it) }
     }
@@ -425,7 +458,7 @@ class RoomPersistentSessionStore(
         val profile = entity.modelProfileJson?.let { stored -> runCatching { SessionJournalCodec.model(stored) }.getOrNull() }
         val attachments = dao.images(entity.turnId).map { turnImageAttachment(it.attachmentId, it.mime) }
         return StoredTurn(scope, input, ReasoningEffort(entity.effortPermille / 1000f), profile,
-            decodeCheckpoint(run, scope), events, cards, attachments, entity.toolsDisabled)
+            decodeCheckpoint(run, scope), events, cards, attachments, entity.toolsDisabled, entity.memorySnapshotId)
     }
 
     private companion object {

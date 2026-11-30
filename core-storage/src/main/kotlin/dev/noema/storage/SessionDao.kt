@@ -7,6 +7,10 @@ import androidx.room.Update
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
+private const val ConversationTurns = "(SELECT turnId FROM `turn` WHERE conversationId = :id)"
+private const val ConversationRuns = "(SELECT runId FROM run WHERE turnId IN $ConversationTurns)"
+private const val ConversationFileOperations = "(SELECT opId FROM file_op WHERE turnId IN $ConversationTurns)"
+
 @Dao
 interface SessionDao {
     @Insert suspend fun insert(conversation: ConversationEntity)
@@ -30,6 +34,66 @@ interface SessionDao {
 
     @Query("UPDATE conversation SET lastActiveAt = :at WHERE conversationId = :id")
     suspend fun touch(id: String, at: Long)
+
+    @Query("UPDATE conversation SET title = :title WHERE conversationId = :id AND archivedAt IS NULL")
+    suspend fun renameConversation(id: String, title: String): Int
+
+    @Query("DELETE FROM conversation WHERE conversationId = :id")
+    suspend fun deleteConversation(id: String): Int
+
+    @Query("SELECT EXISTS(SELECT 1 FROM file_op WHERE turnId IN $ConversationTurns AND (commitState = 'Applying' OR undoState = 'Undoing'))")
+    suspend fun hasInFlightWorkspaceEffect(id: String): Boolean
+
+    @Query("DELETE FROM run_event WHERE runId IN $ConversationRuns")
+    suspend fun deleteRunEvents(id: String)
+
+    @Query("DELETE FROM context_summary WHERE runId IN $ConversationRuns")
+    suspend fun deleteSummaries(id: String)
+
+    @Query("DELETE FROM invocation WHERE runId IN $ConversationRuns")
+    suspend fun deleteInvocations(id: String)
+
+    @Query("DELETE FROM approval WHERE runId IN $ConversationRuns")
+    suspend fun deleteApprovals(id: String)
+
+    @Query("DELETE FROM effect_receipt WHERE runId IN $ConversationRuns")
+    suspend fun deleteEffectReceipts(id: String)
+
+    @Query("DELETE FROM run WHERE turnId IN $ConversationTurns")
+    suspend fun deleteRuns(id: String)
+
+    @Query("DELETE FROM message WHERE turnId IN $ConversationTurns")
+    suspend fun deleteMessages(id: String)
+
+    @Query("DELETE FROM card WHERE turnId IN $ConversationTurns")
+    suspend fun deleteCards(id: String)
+
+    @Query("DELETE FROM artifact WHERE turnId IN $ConversationTurns")
+    suspend fun deleteArtifacts(id: String)
+
+    @Query("DELETE FROM cua_audit WHERE turnId IN $ConversationTurns")
+    suspend fun deleteCuaAudits(id: String)
+
+    @Query("DELETE FROM batch_item WHERE opId IN $ConversationFileOperations OR batchId IN (SELECT batchId FROM batch WHERE turnId IN $ConversationTurns)")
+    suspend fun deleteWorkspaceBatchItems(id: String)
+
+    @Query("DELETE FROM batch WHERE turnId IN $ConversationTurns")
+    suspend fun deleteWorkspaceBatches(id: String)
+
+    @Query("DELETE FROM saf_overwrite WHERE opId IN $ConversationFileOperations")
+    suspend fun deleteWorkspaceBackups(id: String)
+
+    @Query("DELETE FROM provider_receipt WHERE opId IN $ConversationFileOperations")
+    suspend fun deleteProviderReceipts(id: String)
+
+    @Query("DELETE FROM file_op WHERE turnId IN $ConversationTurns")
+    suspend fun deleteWorkspaceOperations(id: String)
+
+    @Query("DELETE FROM `turn` WHERE conversationId = :id")
+    suspend fun deleteTurns(id: String)
+
+    @Query("UPDATE `turn` SET memorySnapshotId = :snapshotId WHERE turnId = :turnId")
+    suspend fun setMemorySnapshot(turnId: String, snapshotId: String?)
 
     @Query("SELECT COALESCE(MAX(ordinal), -1) FROM `turn` WHERE conversationId = :id")
     suspend fun lastOrdinal(id: String): Int

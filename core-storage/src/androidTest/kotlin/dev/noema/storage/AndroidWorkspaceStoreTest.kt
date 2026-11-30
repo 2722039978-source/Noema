@@ -23,6 +23,82 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class AndroidWorkspaceStoreTest {
     @Test
+    fun managedAgentWritesNestedFilesAndUndoRestoresTheOriginalWithoutReplaying() = runBlocking {
+        withFixture { database, context ->
+            val workspace = AndroidWorkspaceStore(context, database)
+            val sessions = RoomPersistentSessionStore(database, workspace)
+            val root = workspace.ensureDefaultManaged()
+            assertEquals(root, workspace.ensureDefaultManaged())
+            val path = "pages/index.html"
+            val firstTurn = sessions.open()
+            val first = workspace.access(firstTurn, setOf(root.workspaceId), root)
+            val original = "<p>baseline</p>".encodeToByteArray()
+            val written = requireNotNull(first.writeText(root.workspaceId, path, original, "create"))
+            val directory = first.list(root.workspaceId, null).single()
+            assertTrue(directory.directory)
+            assertEquals("pages", directory.name)
+            val entry = first.list(root.workspaceId, directory.resourceId).single()
+            val ref = WorkspaceFileRef(root.workspaceId, entry.resourceId)
+            assertEquals(original.size.toLong(), entry.byteCount)
+            assertArrayEquals(original, first.read(ref).use { it.readBytes() })
+
+            val owner = sessions.open()
+            var authorized = true
+            val access = workspace.access(owner, setOf(root.workspaceId), root) { authorized }
+            val intermediate = "<p>edit one</p>".encodeToByteArray()
+            val last = "<p>edit two</p>".encodeToByteArray()
+            val edit = requireNotNull(access.writeText(root.workspaceId, path, intermediate, "edit-one"))
+            val latest = requireNotNull(access.writeText(root.workspaceId, path, last, "edit-two"))
+            assertEquals(edit.opId, latest.opId)
+            assertEquals(written.sha256, latest.baseHash)
+            assertEquals(latest, access.writeText(root.workspaceId, path, last, "edit-two"))
+            assertTrue(workspace.verifiesSource(owner, root, WorkspaceContentSource(ref, written.sha256)))
+            assertArrayEquals(last, access.read(ref).use { it.readBytes() })
+
+            authorized = false
+            val revoked = runCatching { access.writeText(root.workspaceId, path, original, "denied") }
+            assertTrue(revoked.exceptionOrNull() is SecurityException)
+            val token = UUID.randomUUID().toString()
+            val plan = workspace.turnOperations(owner)
+            val undo = workspace.undoTurn(owner, token, workspace.approvals.approveUndo(owner, token, plan))
+            assertTrue(undo.items.single() is UndoItem.Restored)
+            assertArrayEquals(original, first.read(ref).use { it.readBytes() })
+        }
+    }
+
+    @Test
+    fun managedAgentWriteRollsBackWhenBindingChangesAtCommit() = runBlocking {
+        withFixture { database, context ->
+            val workspace = AndroidWorkspaceStore(context, database)
+            val sessions = RoomPersistentSessionStore(database, workspace)
+            val root = workspace.ensureDefaultManaged()
+            val owner = sessions.open()
+            var checks = 0
+            val access = workspace.access(owner, setOf(root.workspaceId), root) { ++checks < 3 }
+            val denied = runCatching { access.writeText(root.workspaceId, "pages/index.html", "<p>late</p>".encodeToByteArray(), "late") }
+            assertTrue(denied.exceptionOrNull() is SecurityException)
+            assertTrue(workspace.files(root.workspaceId, null).isEmpty())
+            assertTrue(workspace.turnOperations(owner).isEmpty())
+        }
+    }
+
+    @Test
+    fun managedNestedPathsRejectFileDirectoryConflictsAndPreserveCurrentVersion() = runBlocking {
+        withFixture { database, context ->
+            val workspace = AndroidWorkspaceStore(context, database)
+            val root = workspace.ensureDefaultManaged()
+            val owner = RoomPersistentSessionStore(database, workspace).open()
+            val access = workspace.access(owner, setOf(root.workspaceId), root)
+            val bytes = "valid text".encodeToByteArray()
+            assertTrue(access.writeText(root.workspaceId, "pages/index.html", bytes, "file") != null)
+            assertEquals(null, access.writeText(root.workspaceId, "pages", bytes, "folder-conflict"))
+            assertEquals(null, access.writeText(root.workspaceId, "pages/index.html/style.css", bytes, "ancestor-conflict"))
+            assertTrue(runCatching { access.writeText(root.workspaceId, "/wrong", bytes, "absolute") }.isFailure)
+            assertEquals(1, workspace.turnOperations(owner).size)
+        }
+    }
+
+    @Test
     fun workspaceArtifactKeepsTheActualParentsAndChangedBytesInvalidateTheirProof() = runBlocking {
         withFixture { database, context ->
             val workspace = AndroidWorkspaceStore(context, database)

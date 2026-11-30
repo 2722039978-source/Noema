@@ -158,7 +158,7 @@ class ConversationRuntimeTest {
         val credentials = ModelCredentialProvider { null }
         val official = (ModelProfileDraft().validated(profileId = "official") as ModelDraftValidation.Valid).profile
         val compatible = (ModelProfileDraft(ModelProvider.CompatibleChat, "gateway", apiBase = "https://gateway.example/v1",
-            window = "16384").validated(profileId = "compat") as ModelDraftValidation.Valid).profile
+            window = "16384", output = "4096").validated(profileId = "compat") as ModelDraftValidation.Valid).profile
         val approved = compatible.copy(temporaryApproval = temporaryApprovalFingerprint(requireNotNull(compatible.capabilities()).profile))
         fun offered(vararg rows: dev.noema.storage.ModelProfileEntity) = rows.map { row ->
             ConfiguredConversationModel(row.title, row.profileId == "official", requireNotNull(row.toConnection(credentials)))

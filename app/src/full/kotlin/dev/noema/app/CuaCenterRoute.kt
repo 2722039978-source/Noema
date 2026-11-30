@@ -10,15 +10,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
@@ -28,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,9 +45,16 @@ import dev.noema.cua.CuaProjectionFailure
 import dev.noema.cua.CuaProjectionState
 import dev.noema.cua.CuaRuntime
 import dev.noema.cua.StopReason
+import dev.noema.design.NoemaAction
+import dev.noema.design.NoemaActionVariant
 import dev.noema.design.NoemaColors
+import dev.noema.design.NoemaIcon
+import dev.noema.design.NoemaSettingsGroup
+import dev.noema.design.NoemaSettingsRow
 import dev.noema.design.NoemaSpacing
 import dev.noema.design.NoemaTypography
+import dev.noema.design.StatusPill
+import dev.noema.design.StatusTone
 import dev.noema.skills.DeepLinkTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -68,6 +73,8 @@ internal fun CuaCenterRoute(
     val model by app.conversations.state.collectAsStateWithLifecycle()
     var readiness by remember { mutableStateOf(CuaRuntime.readiness(app)) }
     var targets by remember { mutableStateOf<List<CuaEligibleTarget>>(emptyList()) }
+    var refreshingTargets by remember { mutableStateOf(true) }
+    var targetRefresh by remember { mutableIntStateOf(0) }
     var selected by remember { mutableStateOf(state.targetPackage) }
     var showTargets by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
@@ -99,9 +106,17 @@ internal fun CuaCenterRoute(
         owner.lifecycle.addObserver(listener)
         onDispose { owner.lifecycle.removeObserver(listener) }
     }
-    LaunchedEffect(state.phase, showTargets) {
-        readiness = CuaRuntime.readiness(app)
-        targets = withContext(Dispatchers.IO) { CuaRuntime.launchableTargets(app) }
+    LaunchedEffect(state.phase) { readiness = CuaRuntime.readiness(app) }
+    LaunchedEffect(lifecycleState, targetRefresh) {
+        if (lifecycleState != Lifecycle.State.RESUMED) return@LaunchedEffect
+        refreshingTargets = true
+        try {
+            targets = withContext(Dispatchers.IO) {
+                runCatching { CuaRuntime.launchableTargets(app) }.getOrDefault(emptyList())
+            }
+        } finally {
+            refreshingTargets = false
+        }
     }
     LaunchedEffect(projection) {
         val ready = projection as? CuaProjectionState.Ready
@@ -123,6 +138,7 @@ internal fun CuaCenterRoute(
 
     fun openSystem(intent: Intent) {
         val activity = app.foregroundActivity ?: return
+        if (activity.lifecycle.currentState != Lifecycle.State.RESUMED) return
         try { activity.startActivity(intent) } catch (_: ActivityNotFoundException) {
             status = "系统未提供此设置入口"
         } catch (_: SecurityException) {
@@ -131,58 +147,80 @@ internal fun CuaCenterRoute(
     }
 
     SettingsPage("读屏与操控", leave) {
-        Column(Modifier.fillMaxWidth().background(NoemaColors.Surface, RoundedCornerShape(20.dp)).padding(NoemaSpacing.Content),
-            verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-            Text("系统级读屏悬浮窗", style = NoemaTypography.Title)
-            Text("只观察你选择的应用。敏感输入和未知控件先在本机裁剪。", style = NoemaTypography.BodySmall)
-            Text("本轮模型目的地 ${model.model?.profile?.endpoint?.let(::httpsOrigin) ?: "尚未选择"}",
+        NoemaSettingsGroup {
+            NoemaSettingsRow(
+                "只观察你选择的应用",
+                "敏感输入和未知控件先在本机裁剪。向模型发送脱敏内容需要单独确认。",
+                NoemaIcon.Shield,
+            )
+            Text("模型目的地 ${model.model?.profile?.endpoint?.let(::httpsOrigin) ?: "尚未选择"}",
+                Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Medium),
                 style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
-            Text("向模型发送脱敏节点需要单独确认。", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
-            Text("从本页开启后，只授权来源对话下一次可见提交的任务。", style = NoemaTypography.Micro,
-                color = NoemaColors.InkMuted)
         }
 
-        CuaPermission("无障碍", readiness.accessibilityConnected, "打开无障碍设置") {
+        CuaPermission("1. 无障碍", "在无障碍设置中启用 Noema 读屏服务。",
+            NoemaIcon.Search, readiness.accessibilityConnected, "打开无障碍设置") {
             openSystem(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
-        CuaPermission("悬浮窗", readiness.overlayAllowed, "打开悬浮窗设置") {
+        CuaPermission("2. 悬浮窗", "在目标应用上保留可见的停止按钮。",
+            NoemaIcon.Model, readiness.overlayAllowed, "打开悬浮窗设置") {
             openSystem(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:${app.packageName}".toUri()))
         }
-        CuaPermission("通知急停", readiness.notificationsAvailable, "开启通知") {
+        CuaPermission(
+            "3. 通知急停",
+            if (readiness.volumeKeyObserved) "可从通知停止，已收到音量减键急停事件。"
+            else "可从通知停止，音量减键急停尚未在此设备验证。",
+            NoemaIcon.Bell, readiness.notificationsAvailable, "开启通知",
+        ) {
             if (Build.VERSION.SDK_INT >= 33 && app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             ) notification.launch(Manifest.permission.POST_NOTIFICATIONS)
             else openSystem(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, app.packageName))
         }
-        Text(
-            if (readiness.volumeKeyObserved) "音量减键急停已收到设备事件" else "音量减键急停尚未在此设备验证",
-            style = NoemaTypography.Micro, color = NoemaColors.InkMuted,
-        )
-        HorizontalDivider(color = NoemaColors.Hairline)
-        Text("目标应用", style = NoemaTypography.Title)
-        if (target != null) Text("${target.label} · ${target.packageName}", style = NoemaTypography.BodySmall)
-        if (state.targetPackage != null && selected != state.targetPackage && running) {
-            Text("当前会话仍绑定 ${state.targetPackage}", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-            OutlinedButton(enabled = !running, onClick = { showTargets = true }) { Text("选择应用") }
-            Button(
-                enabled = lifecycleState == Lifecycle.State.RESUMED && origin != null && target != null &&
-                    !running && readiness.accessibilityConnected && readiness.overlayAllowed &&
-                    readiness.notificationsAvailable && readiness.unlocked,
-                onClick = {
-                    if (owner.lifecycle.currentState != Lifecycle.State.RESUMED) return@Button
-                    val chosen = target ?: return@Button
-                    val source = origin ?: return@Button
-                    status = if (host.arm(chosen.packageName, source)) "请在悬浮窗确认能看到红色停止键" else "无法开启本次限定会话"
+        NoemaSettingsGroup("4. 选应用启动") {
+            NoemaSettingsRow(
+                target?.label ?: "选择本次观察的应用",
+                target?.packageName ?: "将权限授予当前对话的下一次可见提交。",
+                NoemaIcon.Folder,
+                onClick = if (running) null else {
+                    {
+                        refreshingTargets = true
+                        targetRefresh++
+                        showTargets = true
+                    }
                 },
-            ) { Text("开启悬浮窗") }
-            if (running) OutlinedButton(onClick = { CuaRuntime.stopNow(StopReason.User) }) {
-                Text("停止", color = NoemaColors.Danger)
+            )
+            Column(
+                Modifier.padding(horizontal = NoemaSpacing.Content, vertical = NoemaSpacing.Small),
+                verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
+            ) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
+                    NoemaAction(
+                        label = "开启悬浮窗",
+                        variant = NoemaActionVariant.Primary,
+                        enabled = lifecycleState == Lifecycle.State.RESUMED && origin != null && target != null &&
+                            !running && readiness.accessibilityConnected && readiness.overlayAllowed &&
+                            readiness.notificationsAvailable && readiness.unlocked,
+                        onClick = {
+                            if (owner.lifecycle.currentState != Lifecycle.State.RESUMED) return@NoemaAction
+                            val chosen = target ?: return@NoemaAction
+                            val source = origin ?: return@NoemaAction
+                            status = if (host.arm(chosen.packageName, source)) "请在悬浮窗确认能看到红色停止键"
+                            else "无法开启，请核对系统授权与所选应用的分身状态"
+                        },
+                    )
+                    if (running) NoemaAction("停止", { CuaRuntime.stopNow(StopReason.User) }, NoemaActionVariant.Danger)
+                }
+                Text(cuaPhaseLabel(state.phase), style = NoemaTypography.BodySmall)
+                if (state.targetPackage != null && selected != state.targetPackage && running) {
+                    Text("当前会话绑定 ${state.targetPackage}", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+                }
+                if (origin == null && !running) {
+                    Text("请从普通对话的任务抽屉进入后启动。", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+                }
+                status?.let { Text(it, style = NoemaTypography.Micro, color = NoemaColors.InkMuted) }
             }
         }
-        Text(cuaPhaseLabel(state.phase), style = NoemaTypography.BodySmall)
-        status?.let { Text(it, style = NoemaTypography.Micro, color = NoemaColors.InkMuted) }
         if (state.phase == CuaPhase.Observing) state.targetPackage?.let { active ->
             OutlinedButton(onClick = { app.packageManager.getLaunchIntentForPackage(active)?.let(::openSystem) }) {
                 Text("打开目标应用")
@@ -226,31 +264,38 @@ internal fun CuaCenterRoute(
         }
     }
 
-    if (showTargets) AlertDialog(
-        onDismissRequest = { showTargets = false },
-        title = { Text("选择本次观察的应用") },
-        text = {
-            androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 380.dp)) {
-                items(targets.size, key = { targets[it].packageName }) { index ->
-                    val item = targets[index]
-                    TextButton(onClick = { selected = item.packageName; showTargets = false }) {
-                        Column(Modifier.fillMaxWidth()) {
-                            Text(item.label)
-                            Text(item.packageName, style = NoemaTypography.Micro)
-                        }
-                    }
-                }
-            }
+    if (showTargets) CuaTargetPicker(
+        targets, refreshingTargets,
+        onDismiss = { showTargets = false },
+        onSelect = { packageName ->
+            selected = packageName
+            showTargets = false
         },
-        confirmButton = { TextButton(onClick = { showTargets = false }) { Text("关闭") } },
+        onOpenPermissions = {
+            openSystem(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${app.packageName}".toUri()))
+        },
+        onRefresh = {
+            refreshingTargets = true
+            targetRefresh++
+        },
     )
 }
 
 @Composable
-private fun CuaPermission(label: String, available: Boolean, action: String, open: () -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text("$label · ${if (available) "已就绪" else "需设置"}", style = NoemaTypography.Action)
-        if (!available) TextButton(onClick = open) { Text(action) }
+private fun CuaPermission(
+    label: String,
+    instructions: String,
+    icon: NoemaIcon,
+    available: Boolean,
+    action: String,
+    open: () -> Unit,
+) {
+    NoemaSettingsGroup(label) {
+        NoemaSettingsRow(instructions, icon = icon) {
+            StatusPill(if (available) "已就绪" else "需设置", if (available) StatusTone.Ready else StatusTone.Pending)
+        }
+        if (!available) NoemaAction(action, open,
+            modifier = Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Small))
     }
 }
 

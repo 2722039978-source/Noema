@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.Application
 import android.app.KeyguardManager
 import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
 import dev.noema.agent.AgentTurnState
 import dev.noema.agent.CancelReason
 import dev.noema.agent.ModelProfile
@@ -17,8 +19,11 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 /** All lifecycle and notification commands enter on the main thread. */
-internal class TaskForegroundHost(private val app: NoemaApplication, private val scope: CoroutineScope) :
-    Application.ActivityLifecycleCallbacks {
+internal class TaskForegroundHost(
+    private val app: NoemaApplication,
+    private val scope: CoroutineScope,
+    private val startService: (Activity, String) -> Boolean = UserTaskForegroundService.Companion::startFromVisible,
+) : Application.ActivityLifecycleCallbacks {
     private class Task(
         val owner: SessionScope,
         val run: RunCoordinator<*>,
@@ -56,6 +61,7 @@ internal class TaskForegroundHost(private val app: NoemaApplication, private val
         tasks[task.id] = task
         scope.launch {
             run.status.takeWhile { status ->
+                if (tasks[task.id] !== task) return@takeWhile false
                 applyState(task, status.state)
                 !status.state.taskSettled()
             }.collect { }
@@ -96,10 +102,10 @@ internal class TaskForegroundHost(private val app: NoemaApplication, private val
                 task.foregroundId = leaseId
                 task.reply?.refresh(UUID.randomUUID().toString())
                 mutableNotice.value = task.notice(stage)
-                if (!UserTaskForegroundService.startFromVisible(activity, leaseId)) serviceLost(leaseId)
+                if (!startService(activity, leaseId)) serviceLost(leaseId)
             }
         }
-        if (!task.serviceRunning && !hasVisibleOwner(task.temporary)) task.run.pauseForBackground()
+        pauseIfUnhosted(task)
     }
 
     fun admitService(leaseId: String): Boolean {
@@ -120,9 +126,7 @@ internal class TaskForegroundHost(private val app: NoemaApplication, private val
         val task = taskForLease(leaseId) ?: return
         if (!task.serviceRequested && !task.serviceRunning) return
         retireForeground(task)
-        if (!hasVisibleOwner(task.temporary) && task.run.status.value.state.noticeStage() != null) {
-            task.run.pauseForBackground()
-        }
+        pauseIfUnhosted(task)
     }
 
     fun stopFromNotification(leaseId: String) {
@@ -140,6 +144,16 @@ internal class TaskForegroundHost(private val app: NoemaApplication, private val
     }
 
     fun consumeOpenRequest(conversationId: String) { mutableOpenRequest.compareAndSet(conversationId, null) }
+
+    fun forgetConversation(conversationId: String) {
+        queued.remove(conversationId)
+        consumeOpenRequest(conversationId)
+        tasks.values.filter { !it.temporary && it.owner.turn.conversationId == conversationId }.forEach { task ->
+            tasks.remove(task.id)
+            clearWaiting(task)
+            retireForeground(task)
+        }
+    }
 
     fun enqueueNotificationReply(leaseId: String, epoch: Long, nonce: String, text: String): Boolean {
         val task = taskForLease(leaseId)?.takeIf { notice.value?.leaseId == leaseId && !it.temporary &&
@@ -197,8 +211,25 @@ internal class TaskForegroundHost(private val app: NoemaApplication, private val
     )
 
     private fun taskForLease(id: String) = tasks.values.firstOrNull { it.foregroundId == id }
-    private fun visibleOwner(temporary: Boolean): Activity? = resumed.lastOrNull { it.matches(temporary) }
-    private fun hasVisibleOwner(temporary: Boolean): Boolean = started.any { it.matches(temporary) }
+    private fun visibleOwner(temporary: Boolean): Activity? =
+        findOwner(temporary, resumed, Lifecycle.State.RESUMED)
+
+    private fun hasVisibleOwner(temporary: Boolean): Boolean =
+        findOwner(temporary, started, Lifecycle.State.STARTED) != null
+
+    private fun findOwner(temporary: Boolean, observed: Set<Activity>, minimumState: Lifecycle.State): Activity? {
+        val live = if (temporary) app.foregroundTemporaryActivity else app.foregroundActivity
+        return resolveTaskOwner(observed.lastOrNull { it.matches(temporary) }, live, minimumState) { activity ->
+            (activity as? ComponentActivity)?.takeUnless { it.isDestroyed }?.lifecycle?.currentState
+        }
+    }
+
+    private fun pauseIfUnhosted(task: Task) {
+        if (!task.serviceRunning && !hasVisibleOwner(task.temporary) && task.run.status.value.state.noticeStage() != null) {
+            task.run.pauseForBackground()
+        }
+    }
+
     private fun Activity.matches(temporary: Boolean) =
         if (temporary) this is TemporaryChatActivity else this is MainActivity
 
@@ -210,16 +241,19 @@ internal class TaskForegroundHost(private val app: NoemaApplication, private val
     override fun onActivityPaused(activity: Activity) { resumed.remove(activity) }
     override fun onActivityStopped(activity: Activity) {
         started.remove(activity)
-        tasks.values.toList().forEach { task ->
-            if (!task.serviceRunning && !hasVisibleOwner(task.temporary) && task.run.status.value.state.noticeStage() != null) {
-                task.run.pauseForBackground()
-            }
-        }
+        tasks.values.toList().forEach(::pauseIfUnhosted)
     }
     override fun onActivityDestroyed(activity: Activity) { resumed.remove(activity); started.remove(activity) }
     override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
 }
+
+internal fun <Owner> resolveTaskOwner(
+    fromCallbacks: Owner?,
+    live: Owner?,
+    minimumState: Lifecycle.State,
+    lifecycleState: (Owner) -> Lifecycle.State?,
+): Owner? = fromCallbacks ?: live?.takeIf { lifecycleState(it)?.isAtLeast(minimumState) == true }
 
 private fun AgentTurnState.noticeStage(): TaskNoticeStage? = when (this) {
     AgentTurnState.Input -> TaskNoticeStage.Preparing

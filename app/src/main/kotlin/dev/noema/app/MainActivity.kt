@@ -35,16 +35,21 @@ class MainActivity : ComponentActivity() {
         app.taskForeground.openFromNotification(lease)
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as NoemaApplication).foregroundActivity = this
+    }
+
     override fun onResume() {
         super.onResume()
         preferHighestRefreshRate()
         (application as NoemaApplication).foregroundActivity = this
     }
 
-    override fun onPause() {
+    override fun onStop() {
         val app = application as NoemaApplication
         if (app.foregroundActivity === this) app.foregroundActivity = null
-        super.onPause()
+        super.onStop()
     }
 }
 

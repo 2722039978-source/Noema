@@ -226,16 +226,11 @@ class RunCoordinator<S : SessionScope>(
                         delay((terminal.retryAfterMs ?: (retries * 250L)).coerceIn(0, MAX_RETRY_WAIT_MS))
                         continue
                     }
-                    if (terminal.reason == StreamFailure.Authentication) {
+                    if (terminal.reason == StreamFailure.Authentication && terminal.http == null) {
                         change(AgentTurnState.Paused(PauseReason.MissingCredential, ResumeStage.Reasoning, null))
                     } else {
                         val failure = if (terminal.reason in PROTOCOL_FAILURES) RunFailure.Protocol else RunFailure.Provider
-                        val message = when (terminal.reason) {
-                            StreamFailure.ProxyAuthentication -> HttpsConnectionFailure.ProxyAuthentication.userMessage
-                            StreamFailure.Tls -> HttpsConnectionFailure.Tls.userMessage
-                            else -> "模型流未成功完成 · ${terminal.reason}"
-                        }
-                        change(AgentTurnState.Failed(failure, message))
+                        change(AgentTurnState.Failed(failure, terminal.userMessage()))
                     }
                     return
                 }

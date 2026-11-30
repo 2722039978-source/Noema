@@ -100,7 +100,23 @@ sealed interface LlmStreamEvent {
     data class TextDelta(val text: String) : LlmStreamEvent
     data class PublicSummary(val text: String) : LlmStreamEvent
     data class Completed(val sealedCalls: List<ProviderCall>, val continuationRef: ContinuationRef? = null) : LlmStreamEvent
-    data class Failed(val reason: StreamFailure, val retryAfterMs: Long? = null) : LlmStreamEvent
+    data class Failed(
+        val reason: StreamFailure,
+        val retryAfterMs: Long? = null,
+        val http: ModelHttpFailure? = null,
+    ) : LlmStreamEvent {
+        fun userMessage(): String = http?.userMessage() ?: when (reason) {
+            StreamFailure.Authentication -> "请检查 API Key 是否可用，以及是否有权访问所选模型"
+            StreamFailure.ProxyAuthentication -> HttpsConnectionFailure.ProxyAuthentication.userMessage
+            StreamFailure.Tls -> HttpsConnectionFailure.Tls.userMessage
+            StreamFailure.Network -> "无法连接模型服务，请检查网络和服务地址后重试"
+            StreamFailure.RateLimited -> "请求过于频繁或额度超限，请稍后重试"
+            StreamFailure.Malformed -> "模型服务返回了无法识别的数据，请检查服务地址和协议"
+            StreamFailure.Truncated -> "模型没有完整发送回复，请重试或检查输出预算"
+            StreamFailure.Filtered -> "模型服务拦截了本次回复，请调整输入后重试"
+            StreamFailure.Provider -> "模型服务未完成请求，请检查模型配置后重试"
+        }
+    }
 }
 
 /** Cold, one request per collection. Cancellation closes the transport.

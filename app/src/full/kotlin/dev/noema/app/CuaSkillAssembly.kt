@@ -159,7 +159,7 @@ private suspend fun NoemaApplication.saveCuaAudit(
 }
 
 internal fun NoemaApplication.cuaTargetLabel(packageName: String): String =
-    CuaRuntime.launchableTargets(this).firstOrNull { it.packageName == packageName }?.label ?: packageName
+    CuaRuntime.launchableTargets(this, packageName).firstOrNull()?.label ?: packageName
 
 private fun cuaUnavailable() = SkillResult.Failure(
     SkillFailureCode.Unavailable, "当前会话缺少有效的脱敏快照或窗口读取授权", ToolEffectState.NotDispatched,

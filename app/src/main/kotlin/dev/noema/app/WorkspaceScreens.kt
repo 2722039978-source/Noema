@@ -55,7 +55,7 @@ import dev.noema.workspace.WorkspaceDiffLine
 import kotlinx.coroutines.launch
 
 internal enum class WorkspaceRootCapability { Managed, SafReadOnly, SafWritable, Revoked }
-internal enum class WorkspaceDraftAction { Publish, SaveCopy, Overwrite }
+internal enum class WorkspaceDraftAction { Publish, SaveCopy, Overwrite, Undo }
 
 internal data class WorkspaceRootItem(
     val workspaceId: String,
@@ -126,16 +126,16 @@ internal fun WorkspacesScreen(
     onCreateManaged: () -> Unit,
     onReauthorize: (String) -> Unit,
 ) {
-    WorkspacePage("授权工作区", onBack) {
+    WorkspacePage("工作区", onBack) {
         item {
             NoemaSettingsGroup("添加工作区") {
                 ActionRow(Modifier.padding(NoemaSpacing.Medium)) {
-                    NoemaAction("选择目录", onChooseSaf, NoemaActionVariant.Primary)
-                    NoemaAction("新建自管工作区", onCreateManaged)
+                    NoemaAction("新建自管工作区", onCreateManaged, NoemaActionVariant.Primary)
+                    NoemaAction("选择系统目录", onChooseSaf)
                 }
             }
         }
-        item { WorkspaceSection("已授权的工作区") }
+        item { WorkspaceSection("项目与目录") }
         if (roots.isEmpty()) item { WorkspaceMessage("暂无已授权的工作区") }
         items(roots, key = WorkspaceRootItem::workspaceId) { root ->
             NoemaSettingsGroup {
@@ -153,10 +153,43 @@ internal fun WorkspacesScreen(
 }
 
 @Composable
+internal fun ManagedWorkspaceNameDialog(onDismiss: () -> Unit, onCreate: suspend (String) -> Boolean) {
+    val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf("") }
+    var working by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { if (!working) onDismiss() },
+        title = { Text("新建自管工作区") },
+        text = {
+            OutlinedTextField(name, {
+                if (it.length <= 64) {
+                    name = it
+                    error = false
+                }
+            },
+                label = { Text("项目名称") }, singleLine = true, enabled = !working, isError = error,
+                supportingText = if (error) ({ Text("无法创建工作区，请检查名称和可用存储") }) else null,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                working = true
+                scope.launch {
+                    try { error = !onCreate(name) } finally { working = false }
+                }
+            }, enabled = name.isNotBlank() && !working) { Text("创建") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !working) { Text("取消") } },
+    )
+}
+
+@Composable
 internal fun WorkspaceFilesScreen(
     model: WorkspaceFilesModel?,
     onBack: () -> Unit,
     onSelectDirectory: (String?) -> Unit,
+    onOpenFile: (WorkspaceEntryItem) -> Unit = {},
     onOpenDraft: (String) -> Unit,
     onOpenAudit: (String) -> Unit,
     onDraftAction: (String, WorkspaceDraftAction) -> Unit,
@@ -182,7 +215,7 @@ internal fun WorkspaceFilesScreen(
                 model.feedback?.let { WorkspaceHint(it, Modifier.padding(horizontal = NoemaSpacing.Content)) }
                 if (onUseForNextTask != null || model.root.canReauthorize || canCreate) {
                     ActionRow(Modifier.padding(NoemaSpacing.Medium)) {
-                        if (onUseForNextTask != null) NoemaAction("下一轮使用此工作区", onUseForNextTask)
+                        if (onUseForNextTask != null) NoemaAction("下一轮使用此目录（一次）", onUseForNextTask)
                         if (model.root.canReauthorize) NoemaAction("重新授权", onReauthorize, NoemaActionVariant.Primary)
                         if (canCreate) NoemaAction("新建文本草稿", { editingDraft = true }, NoemaActionVariant.Primary)
                     }
@@ -205,7 +238,7 @@ internal fun WorkspaceFilesScreen(
             }
         }
         if (model.drafts.isNotEmpty()) {
-            item { WorkspaceSection("草稿队列") }
+            item { WorkspaceSection("草稿与改动") }
             items(model.drafts, key = { "draft:${it.summary.opId}" }) { draft ->
                 DraftRow(draft, onOpenDraft, onOpenAudit, onDraftAction)
             }
@@ -214,8 +247,8 @@ internal fun WorkspaceFilesScreen(
         if (model.entries.isEmpty()) item { WorkspaceMessage("暂无可查看的文件") }
         items(model.entries, key = { "file:${it.resourceId}" }) { file ->
             val subtitle = if (file.isDirectory) "目录" else file.byteCount?.let { "$it 字节" } ?: "文件"
-            val open = file.takeIf(WorkspaceEntryItem::isDirectory)?.let { directory ->
-                { onSelectDirectory(directory.resourceId) }
+            val open = {
+                if (file.isDirectory) onSelectDirectory(file.resourceId) else onOpenFile(file)
             }
             NoemaSettingsGroup {
                 NoemaSettingsRow(
@@ -324,6 +357,9 @@ private fun DraftRow(
             }
             if (WorkspaceDraftAction.SaveCopy in draft.actions) {
                 NoemaAction("另存新文件", { onDraftAction(opId, WorkspaceDraftAction.SaveCopy) }, NoemaActionVariant.Primary)
+            }
+            if (WorkspaceDraftAction.Undo in draft.actions) {
+                NoemaAction("撤销本轮改动", { onDraftAction(opId, WorkspaceDraftAction.Undo) })
             }
             NoemaAction("本轮审计", { onOpenAudit(draft.turnId) })
             if (WorkspaceDraftAction.Overwrite in draft.actions) {

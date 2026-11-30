@@ -108,7 +108,7 @@ internal enum class ModelProvider(
 ) {
     DeepSeek("DeepSeek", LlmProtocol.DeepSeekChat, "https://api.deepseek.com/chat/completions", listOf("deepseek-flash", "deepseek-v4-pro")),
     OpenAi("OpenAI", LlmProtocol.OpenAiResponses, "https://api.openai.com/v1/responses", listOf("gpt-6.2-sol", "gpt-5.4")),
-    Anthropic("Anthropic", LlmProtocol.AnthropicMessages, "https://api.anthropic.com/v1/messages", listOf("claude-sonnet-5-5", "claude-sonnet-4-6")),
+    Anthropic("Claude", LlmProtocol.AnthropicMessages, "https://api.anthropic.com/v1/messages", listOf("claude-sonnet-5-5", "claude-sonnet-4-6")),
     CompatibleChat("兼容 Chat", LlmProtocol.OpenAiChat, null),
     CompatibleResponses("兼容 Responses", LlmProtocol.OpenAiResponses, null),
     ;
@@ -121,14 +121,20 @@ internal enum class ModelProvider(
         LlmProtocol.AnthropicMessages -> "/messages"
     }
 
-    fun defaultDraft(modelId: String = suggested): ModelProfileDraft {
-        val limits = verifiedModelLimits(this, modelId)
-        return ModelProfileDraft(
-            provider = this,
-            modelId = modelId,
-            apiBase = officialEndpoint.orEmpty(),
-            window = (limits?.let { minOf(it.window, DEFAULT_PRESET_WINDOW) } ?: DEFAULT_COMPATIBLE_WINDOW).toString(),
-        )
+    fun defaultDraft(modelId: String = suggested): ModelProfileDraft =
+        ModelProfileDraft(provider = this, modelId = modelId, apiBase = officialEndpoint.orEmpty())
+
+    fun setupDestination(profile: ModelProfile): ModelDestinationPolicy =
+        if (compatible) ModelDestinationPolicy(setOf(profile)) else ModelDestinationPolicy()
+
+    fun allowsConfiguredEndpoint(profile: ModelProfile): Boolean {
+        if (profile.protocol != protocol) return false
+        val policy = setupDestination(profile)
+        return if (compatible) {
+            profile.endpoint.rawPath.endsWith(suffix) && !policy.allowsOfficial(profile) && policy.allows(profile)
+        } else {
+            profile.endpoint.toString() == officialEndpoint && policy.allowsOfficial(profile)
+        }
     }
 }
 
@@ -183,8 +189,8 @@ internal data class ModelProfileDraft(
     val modelId: String = provider.suggested,
     val title: String = "",
     val apiBase: String = "",
-    val window: String = verifiedModelLimits(provider, modelId)?.window?.toString().orEmpty(),
-    val output: String = "4096",
+    val window: String = defaultWindow(provider, modelId).toString(),
+    val output: String = defaultOutput(provider, modelId).toString(),
     val supportsTools: Boolean = verifiedModelLimits(provider, modelId) != null,
     val manualThinking: Boolean = false,
     val supportsImages: Boolean = verifiedModelLimits(provider, modelId)?.supportsImages == true,
@@ -248,6 +254,11 @@ internal data class ModelProfileDraft(
         }.getOrNull()
     }
 
+    fun discoveryProfile(): ModelProfile? = endpoint()?.let { uri ->
+        ModelProfile("model-list", "settings", "model-discovery", uri, provider.protocol)
+            .takeIf(provider::allowsConfiguredEndpoint)
+    }
+
     private fun invalid(message: String) = ModelDraftValidation.Invalid(message)
 }
 
@@ -276,13 +287,7 @@ internal fun ModelProfileEntity.capabilities(): ModelCapabilities? = runCatching
     require(profileId.isNotBlank() && revision.isNotBlank() && validModelId(modelId))
     require(origin == httpsOrigin(endpointUri))
     require(validBudget(kind.protocol, window, outputTokens, limits?.maxOutput ?: window))
-    if (kind.compatible) {
-        require(endpointUri.rawPath.endsWith(kind.suffix))
-        val policy = ModelDestinationPolicy(setOf(profile))
-        require(!policy.allowsOfficial(profile) && policy.allows(profile))
-    } else {
-        require(endpointUri.toString() == kind.officialEndpoint && ModelDestinationPolicy().allowsOfficial(profile))
-    }
+    require(kind.allowsConfiguredEndpoint(profile))
     if (limits != null) {
         require(capabilityVersion == OFFICIAL_CAPABILITIES && window <= limits.window && (!supportsImages || limits.supportsImages))
         require(mode == limits.reasoning || (mode == ModelReasoningMode.AnthropicManual && limits.manualThinking && outputTokens >= 2048))
@@ -367,8 +372,16 @@ private fun validBudget(protocol: LlmProtocol, window: Int, output: Int, max: In
 }
 
 private const val PINNED_ANTHROPIC_OUTPUT = 128_000
-private const val DEFAULT_PRESET_WINDOW = 65_536
-private const val DEFAULT_COMPATIBLE_WINDOW = 32_768
+private fun defaultWindow(provider: ModelProvider, modelId: String): Int {
+    val preferred = if (provider.compatible) 128_000 else 200_000
+    return verifiedModelLimits(provider, modelId)?.window?.coerceAtMost(preferred) ?: preferred
+}
+
+private fun defaultOutput(provider: ModelProvider, modelId: String): Int {
+    val preferred = if (provider.compatible) 16_384 else 32_768
+    return verifiedModelLimits(provider, modelId)?.maxOutput?.coerceAtMost(preferred) ?: preferred
+}
+
 private const val OFFICIAL_CAPABILITIES = "official-2026-11-29"
 private const val LOCAL_CAPABILITIES = "configured-1"
 

@@ -29,6 +29,10 @@
             android:name=".TemporaryChatActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".ModelSettingsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
         <service
             android:name=".UserTaskForegroundService"
             android:exported="false"

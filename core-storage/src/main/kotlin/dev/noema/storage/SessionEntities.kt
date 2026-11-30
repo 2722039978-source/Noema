@@ -31,6 +31,7 @@ data class TurnEntity(
     val modelProfileJson: String?,
     val effortPermille: Int,
     @ColumnInfo(defaultValue = "0") val toolsDisabled: Boolean = false,
+    val memorySnapshotId: String? = null,
 )
 
 @Entity(

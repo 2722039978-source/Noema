@@ -21,13 +21,12 @@ import dev.noema.skills.PreviewKind
 import dev.noema.skills.SkillUiPayload
 import dev.noema.storage.StoredConversation
 import dev.noema.storage.fileCard
+import dev.noema.workspace.WorkspaceDiff
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
 
 internal fun Context.verifiedFileUri(file: File): Uri =
     FileProvider.getUriForFile(this, "$packageName.files", file)
@@ -116,13 +115,18 @@ private suspend fun loadArtifact(app: NoemaApplication, id: String): ArtifactPre
     val artifact = app.artifacts.open(id)
     if (artifact != null) {
         val file = artifact.entry.fileCard()
-        val preview = officePreview(file.mime, artifact.bytes) ?: when (file.previewKind) {
-            PreviewKind.Text -> withContext(Dispatchers.Default) {
-                ArtifactPreviewContent.Text(Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE)
-                    .decode(ByteBuffer.wrap(artifact.bytes, 0, minOf(artifact.bytes.size, 256 * 1024))).toString())
+        val html = isHtmlPreview(file.displayName, file.mime)
+        val preview = officePreview(file.mime, artifact.bytes) ?: when {
+            file.previewKind == PreviewKind.Image ->
+                artifact.entry.galleryId?.let { ArtifactPreviewContent.Image(it, id) } ?: ArtifactPreviewContent.Binary
+            else -> withContext(Dispatchers.Default) {
+                val truncated = artifact.bytes.size > SourceFilePreviewMaxBytes
+                val previewBytes = if (truncated) artifact.bytes.copyOf(SourceFilePreviewMaxBytes) else artifact.bytes
+                val decoded = WorkspaceDiff.readText(previewBytes)
+                val text = decoded ?: if (file.previewKind == PreviewKind.Text) previewBytes.decodeToString() else null
+                text?.let { ArtifactPreviewContent.Text(it, html && !truncated && decoded != null, truncated) }
+                    ?: ArtifactPreviewContent.Binary
             }
-            PreviewKind.Image -> artifact.entry.galleryId?.let { ArtifactPreviewContent.Image(it, id) } ?: ArtifactPreviewContent.Binary
-            else -> ArtifactPreviewContent.Binary
         }
         return ArtifactPreviewModel(file.displayName, preview, file,
             DeepLinkTarget.TurnAudit(artifact.entry.turnId, artifact.entry.callId), artifact.entry.opId, canOpenExternally = true)

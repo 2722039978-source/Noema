@@ -57,7 +57,10 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import dev.noema.agent.AgentTurnState
 import dev.noema.agent.DeliveryOutcome
+import dev.noema.agent.LlmStreamEvent
 import dev.noema.agent.PauseReason
+import dev.noema.agent.RunFailure
+import dev.noema.agent.StreamFailure
 import dev.noema.design.IconGlyph
 import dev.noema.design.NoemaAction
 import dev.noema.design.NoemaActionVariant
@@ -89,6 +92,7 @@ internal fun ConversationTranscriptView(
     onResumeTurn: ((String) -> Unit)? = null,
     onConversationImage: ConversationImageLoader? = null,
     onRetryTurn: ((String) -> Unit)? = null,
+    onCheckModelConfig: ((String?) -> Unit)? = null,
 ) = key(temporary, conversationId) {
     val scroll = if (temporary) remember { LazyListState() } else rememberLazyListState()
     val following = if (temporary) remember { mutableStateOf(true) } else rememberSaveable { mutableStateOf(true) }
@@ -157,6 +161,9 @@ internal fun ConversationTranscriptView(
             ArtifactThumbnail(galleryId, image, placement, onImage)
         }
     val copy = if (temporary) null else transcriptClipboard()
+    val openModelConfig: ((String?) -> Unit)? = onCheckModelConfig ?: if (!temporary) {
+        { id -> onOpen(if (id == null) DeepLinkTarget.Connections else DeepLinkTarget.ModelDetail(id)) }
+    } else null
     Box(modifier) {
         LazyColumn(
             Modifier.fillMaxSize().nestedScroll(manualScroll),
@@ -166,11 +173,14 @@ internal fun ConversationTranscriptView(
         ) {
             items(turns, key = { "turn:${it.turnId}" }) { turn ->
                 val latest = turn.turnId == turns.lastOrNull()?.turnId
+                val checkConfig: (() -> Unit)? = openModelConfig?.let { callback -> { callback(turn.modelProfile?.profileId) } }
+                val failure = (turn.state as? AgentTurnState.Failed)?.takeIf { it.isModelFailure }
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium)) {
                     UserBubble(turn, onConversationImage)
                     ThinkingCapsule(turn)
+                    if (failure != null) ModelFailureCard(failure, checkConfig)
                     if (latest && turn.state is AgentTurnState.Paused) {
-                        PausedTurn(turn, temporary, onOpen, onResumeTurn)
+                        PausedTurn(turn, temporary, onOpen, onResumeTurn, checkConfig)
                     }
                     if (conversationId != null) {
                         turn.cards.forEach { card ->
@@ -258,12 +268,18 @@ private fun PausedTurn(
     temporary: Boolean,
     onOpen: (DeepLinkTarget) -> Unit,
     onResumeTurn: ((String) -> Unit)?,
+    onCheckModelConfig: (() -> Unit)?,
 ) {
     val reason = (turn.state as AgentTurnState.Paused).reason
+    val config = onCheckModelConfig?.takeIf {
+        reason == PauseReason.MissingCredential || reason == PauseReason.ModelRequestEncoding || reason == PauseReason.Budget
+    }
     Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
+            if (config != null) NoemaAction("检查模型配置", config, NoemaActionVariant.Primary)
             if (onResumeTurn != null && reason != PauseReason.ModelContinuationUnavailable) {
-                NoemaAction("继续任务", { onResumeTurn(turn.turnId) }, NoemaActionVariant.Primary)
+                NoemaAction("继续任务", { onResumeTurn(turn.turnId) },
+                    if (config == null) NoemaActionVariant.Primary else NoemaActionVariant.Outlined)
             }
             if (!temporary && (reason == PauseReason.EffectUnknown || reason == PauseReason.ModelContinuationUnavailable ||
                     turn.resumeMessage != null)) {
@@ -278,6 +294,23 @@ private fun PausedTurn(
         guidance?.let { Text(it, color = NoemaColors.InkMuted, style = NoemaTypography.BodySmall) }
     }
 }
+
+@Composable
+private fun ModelFailureCard(state: AgentTurnState.Failed, onCheckModelConfig: (() -> Unit)?) {
+    val oldPrefix = "模型流未成功完成 · "
+    val legacyReason = StreamFailure.entries.firstOrNull { state.safeMessage == oldPrefix + it.name }
+    val message = legacyReason?.let { LlmStreamEvent.Failed(it).userMessage() }
+        ?: state.safeMessage.ifBlank { LlmStreamEvent.Failed(StreamFailure.Provider).userMessage() }
+    Surface(Modifier.fillMaxWidth(), color = StatusTone.Danger.background, shape = NoemaShapes.Card) {
+        Column(Modifier.padding(NoemaSpacing.Content), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
+            Text(message, style = NoemaTypography.BodySmall, color = StatusTone.Danger.foreground)
+            if (onCheckModelConfig != null) NoemaAction("检查模型配置", onCheckModelConfig, NoemaActionVariant.Primary)
+        }
+    }
+}
+
+private val AgentTurnState.Failed.isModelFailure: Boolean
+    get() = reason == RunFailure.Provider || reason == RunFailure.Protocol
 
 @Composable
 private fun ResponseActions(turn: ConversationTurn, copy: ((String) -> Unit)?, retry: ((String) -> Unit)?) {
@@ -378,7 +411,7 @@ private fun turnStatus(state: AgentTurnState): String = when (state) {
     is AgentTurnState.AwaitingApproval -> "等待本机确认"
     is AgentTurnState.Delivered -> if (state.outcome == DeliveryOutcome.Completed) "已完成" else "部分完成"
     is AgentTurnState.Cancelled -> "已停止"
-    is AgentTurnState.Failed -> state.safeMessage.ifBlank { "运行失败" }
+    is AgentTurnState.Failed -> if (state.isModelFailure) "模型请求失败" else state.safeMessage.ifBlank { "运行失败" }
     is AgentTurnState.Paused -> when (state.reason) {
         PauseReason.User -> "已暂停"
         PauseReason.MissingCredential -> "等待配置模型或密钥"

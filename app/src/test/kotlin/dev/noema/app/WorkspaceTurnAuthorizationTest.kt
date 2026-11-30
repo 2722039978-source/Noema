@@ -1,10 +1,16 @@
 package dev.noema.app
 
+import dev.noema.agent.AgentTurnState
 import dev.noema.skills.SessionScope
 import dev.noema.skills.TurnRef
 import dev.noema.storage.WorkspaceEntity
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WorkspaceTurnAuthorizationTest {
@@ -61,5 +67,71 @@ class WorkspaceTurnAuthorizationTest {
         approvals.grant(home, root)
         assertEquals(root, approvals.consume(home, registered, requireNotNull(approvals.pendingFor(home)), root))
         assertNull(approvals.pendingFor(home))
+    }
+
+    @Test
+    fun managedBindingFollowsTheConversationAndRevokesOlderAuthority() {
+        val managed = root.copy(backendKind = "Managed", treeUri = null, authority = null, rootDocumentId = null)
+        val approvals = WorkspaceTurnAuthorization()
+        val home = VisibleConversationPage("home", null) { true }
+        assertTrue(approvals.bindManaged(home, managed))
+        val selection = requireNotNull(approvals.managedFor(home))
+        assertTrue(selection.autoApprove)
+        val attached = requireNotNull(approvals.attachManaged(home, registered, selection, managed))
+        assertNull(approvals.managedFor(home))
+        approvals.retainPage(null)
+        assertEquals(attached, approvals.managedFor(VisibleConversationPage("restored", "chat") { true }))
+        assertNull(approvals.managedFor(VisibleConversationPage("other", "other") { true }))
+
+        assertTrue(approvals.setAutomatic(page, false))
+        assertFalse(approvals.isCurrent("chat", attached))
+        val manual = requireNotNull(approvals.managedFor(page))
+        assertFalse(manual.autoApprove)
+        assertTrue(approvals.isCurrent("chat", manual))
+        assertTrue(approvals.unbind(page))
+        assertFalse(approvals.isCurrent("chat", manual))
+        assertNull(approvals.managedFor(page))
+    }
+
+    @Test
+    fun safNeverAcquiresManagedPermissionsAndStillNeedsTheVisiblePage() {
+        val approvals = WorkspaceTurnAuthorization()
+        assertFalse(approvals.bindManaged(page, root))
+        approvals.grant(page, root)
+        assertNull(approvals.managedFor(page))
+        assertNull(approvals.pendingFor(null))
+        assertEquals(root, approvals.consume(page, registered, requireNotNull(approvals.pendingFor(page)), root))
+        assertNull(approvals.pendingFor(page))
+    }
+
+    @Test
+    fun conversationRuntimeReusesManagedBindingAcrossVisibleRoundsAndHonorsUnbind() = runBlocking {
+        val managed = root.copy(backendKind = "Managed", treeUri = null, authority = null, rootDocumentId = null)
+        val approvals = WorkspaceTurnAuthorization()
+        val runtime = ConversationRuntime(temporary = false, parent = this,
+            workspaceAuthorization = approvals, workspaceRoot = { managed.takeIf { root -> root.workspaceId == it } })
+        try {
+            val home = VisibleConversationPage("home", null) { true }
+            assertTrue(approvals.bindManaged(home, managed))
+            val id = requireNotNull(runtime.submit(null, "first", home))
+            val chat = VisibleConversationPage("chat-page", id) { true }
+            withTimeout(2_000) { runtime.state.first { it.conversation(id)?.turns?.last()?.state is AgentTurnState.Paused } }
+            runtime.retainWorkspacePage(null)
+            assertEquals(id, runtime.submit(id, "second", chat))
+            withTimeout(2_000) {
+                runtime.state.first { state ->
+                    val turns = state.conversation(id)?.turns.orEmpty()
+                    turns.size == 2 && turns.last().state is AgentTurnState.Paused
+                }
+            }
+            val turns = requireNotNull(runtime.state.value.conversation(id)).turns
+            assertEquals(listOf(managed, managed), turns.map { it.workspace })
+            assertTrue(turns[0].managedBinding === turns[1].managedBinding)
+            assertTrue(approvals.unbind(chat))
+            assertEquals(id, runtime.submit(id, "third", chat))
+            assertNull(runtime.state.value.conversation(id)?.turns?.last()?.workspace)
+        } finally {
+            runtime.close()
+        }
     }
 }

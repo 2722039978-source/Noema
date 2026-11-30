@@ -100,7 +100,11 @@ flowchart LR
 
 DeepSeek 推荐 `deepseek-flash` 和 `deepseek-v4-pro`。`deepseek-chat` 与 `deepseek-reasoner` 显示迁移提示。官方 HTTPS 主机上的 `/v1` 与 `/v1/chat/completions` 在本地规范化至 `/chat/completions`。有查询、片段、用户信息或自定义端口的输入会被拒。 [DeepSeek API](https://api-docs.deepseek.com/)
 
+新建官方档案默认给 200,000 上下文和 32,768 输出 token，分别受已知模型上限约束。兼容中转默认 128,000 和 16,384。模型设置的测试按钮使用与聊天相同的 HTTPS 传输和目标检查，只发送固定探测文本。兼容端点的模型清单从同一 HTTPS 服务根获取。
+
 所有模型请求以 Noema 身份系统提示开头，其中携带实际请求的模型 ID。启用推理与工具的 DeepSeek 官方 Chat 请求把已完成的文本问答作为用户级参考上下文串入。当前轮工具调用保留官方协议要求的原生 assistant/tool 配对，以及同一轮内存续传字段。协议参数编码失败与工具续传缺失分别提示，授权失败仍使用原来的授权状态。 [DeepSeek 思考模式与工具调用](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)
+
+普通轮从 Room 读取启用且非空的记忆区块，将有界快照标记为本地资料来源。快照经过 `ModelDisclosureScope` 的来源与目标检查。历史回复依赖的记忆快照与当前快照一致时，才可作为已授权参考。临时轮跳过记忆读取和工具装配。
 
 共用输入为 `effortPermille`（0…1000，拖动连续、传输取最近千分位）。分界是 250、560、840，等于分界归入高一档。四个快捷定位为 120、420、720、1000。默认初值 Standard=420。每份能力档案给出完整的四档有效值或 fixed/unsupported、`windowTokens`、输出上限、工具支持、协议版本。L3-3 和思考胶囊详情可读出实际参数。拖动只改下一次提交，不能改写在跑请求。
 
@@ -122,7 +126,7 @@ SSE 按 UTF-8 增量解码，支持 LF/CRLF/CR、BOM、多行 data 拼接、注�
 
 模型配置页将「保存并启用」提交到同一个 Room 事务。输入新 Key 或切换 HTTPS origin 时，先写入独立凭据绑定，再提交新配置与激活选择。事务未提交时保留原配置及其凭据，提交后清理旧绑定。硬件保护不可用时按现有可信确认流程选择存储方式。
 
-**前台宿主（D3）。** 从可见 Activity 的用户动作启动。API 26+ 建通知渠道并及时 startForeground。28+ 声明基础 FOREGROUND_SERVICE，34+ 声明实际服务类型和对应权限。用户启动的通用长任务使用有真实用途说明的 specialUse 与 FOREGROUND_SERVICE_SPECIAL_USE，Manifest 用 PROPERTY_SPECIAL_USE_FGS_SUBTYPE 描述用户可见的 Agent 任务，按分发渠道声明/审核。仅 full 在用户发起抓帧时单独取得 MediaProjection 同意并启用 mediaProjection FGS，退出捕获立即释放。首版 Agent 运行宿主仅声明 specialUse，抓帧服务单独声明 mediaProjection。启动受限、类型不适用或失去运行资格时落安全检查点，退回前台继续。不循环拉活、不在开机广播中启动任务。结束即取消常驻通知。 [前台服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types) · [Android 15 行为变化](https://developer.android.com/about/versions/15/behavior-changes-15)
+**前台宿主（D3）。** 从可见 Activity 的用户动作启动。API 26+ 建通知渠道并及时 startForeground。28+ 声明基础 FOREGROUND_SERVICE，34+ 声明实际服务类型和对应权限。用户启动的通用长任务使用有真实用途说明的 specialUse 与 FOREGROUND_SERVICE_SPECIAL_USE，Manifest 用 PROPERTY_SPECIAL_USE_FGS_SUBTYPE 描述用户可见的 Agent 任务，按分发渠道声明/审核。仅 full 在用户发起抓帧时单独取得 MediaProjection 同意并启用 mediaProjection FGS，退出捕获立即释放。Agent 运行宿主声明 specialUse，抓帧服务单独声明 mediaProjection。应用启动时注册 Activity 生命周期回调，并用宿主窗口的实时生命周期状态兜底。宿主可见时继续执行。宿主不可见且前台服务不可用时保存安全检查点，等待返回前台继续。不循环拉活、不在开机广播中启动任务。结束即取消常驻通知。 [前台服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types) · [Android 15 行为变化](https://developer.android.com/about/versions/15/behavior-changes-15)
 
 通知按阶段与已验证项显示进度，未知工作量显示不定进度。停止动作使用显式 immutable PendingIntent。RemoteInput 仅限普通轮，使用单用途显式 mutable PendingIntent（API 31+）、不可导出接收器、轮次/epoch/一次性 nonce，解锁后接受限长文本作为新输入排队。绝不解释成批准、恢复或改权限。临时轮通知只含通用状态和停止。13+ 请求 POST_NOTIFICATIONS。拒绝时 FGS 仍有系统通知义务，但通知栏快捷回复/停止可能不可见，CUA 启动条件另见安全规格。小米/HyperOS 的后台回收、悬浮窗授权、通知可见性纳入实机验收。 [通知权限](https://developer.android.com/develop/ui/compose/notifications/notification-permission) · [通知与快捷回复](https://developer.android.com/develop/ui/compose/notifications/create-notification)
 

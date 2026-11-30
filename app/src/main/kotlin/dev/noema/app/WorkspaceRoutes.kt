@@ -2,8 +2,15 @@ package dev.noema.app
 
 import android.app.Activity
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -12,11 +19,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.noema.design.NoemaColors
+import dev.noema.design.NoemaSettingsGroup
+import dev.noema.design.NoemaSpacing
+import dev.noema.design.NoemaTypography
 import dev.noema.agent.AgentEvent
 import dev.noema.agent.AgentTurnState
 import dev.noema.agent.JournalUpdate
@@ -57,6 +69,7 @@ internal fun AuthorizedWorkspaceList(store: AndroidWorkspaceStore, onBack: () ->
     val scope = rememberCoroutineScope()
     val roots by remember(store) { store.roots() }.collectAsStateWithLifecycle(initialValue = emptyList())
     var refreshed by remember { mutableStateOf<List<WorkspaceEntity>?>(null) }
+    var createManaged by remember { mutableStateOf(false) }
     LaunchedEffect(roots) { refreshed = roots }
     LifecycleResumeEffect(store) {
         val check = scope.launch { refreshed = store.roots().first() }
@@ -68,9 +81,16 @@ internal fun AuthorizedWorkspaceList(store: AndroidWorkspaceStore, onBack: () ->
         onBack = onBack,
         onOpenRoot = onOpen,
         onChooseSaf = choose,
-        onCreateManaged = { scope.launch { store.addManaged("自管工作区") } },
+        onCreateManaged = { createManaged = true },
         onReauthorize = { choose() },
     )
+    if (createManaged) ManagedWorkspaceNameDialog(onDismiss = { createManaged = false }, onCreate = { name ->
+        attemptWorkspace { store.addManaged(name) }.fold(onSuccess = { root ->
+            createManaged = false
+            onOpen(root.workspaceId)
+            true
+        }, onFailure = { false })
+    })
 }
 
 @Composable
@@ -89,6 +109,7 @@ internal fun WorkspaceFilesRoute(
     var model by remember(destination) { mutableStateOf<WorkspaceFilesModel?>(null) }
     var pending by remember(destination) { mutableStateOf<WorkspaceAction?>(null) }
     var running by remember(destination) { mutableStateOf<WorkspaceAction?>(null) }
+    var previewFile by remember(destination) { mutableStateOf<WorkspaceEntryItem?>(null) }
     val choose = workspaceTreePicker(store) { generation++ }
     LifecycleResumeEffect(destination.workspaceId) {
         generation++
@@ -117,7 +138,9 @@ internal fun WorkspaceFilesRoute(
                     val snapshot = store.snapshotDraft(turn.scope, operation.opId)
                     withContext(Dispatchers.Default) { WorkspaceDiff.compare(snapshot.before, snapshot.after) }
                 }.getOrNull() as? WorkspaceComparison.Text
-                val actions = if (operation.commitState != "Draft") emptySet() else when (rootItem.capability) {
+                val actions = if (rootItem.capability == WorkspaceRootCapability.Managed &&
+                    operation.commitState == "AppliedVerified" && operation.undoState == null
+                ) setOf(WorkspaceDraftAction.Undo) else if (operation.commitState != "Draft") emptySet() else when (rootItem.capability) {
                     WorkspaceRootCapability.Managed -> setOf(WorkspaceDraftAction.Publish)
                     WorkspaceRootCapability.SafWritable -> buildSet {
                         if (store.canCreateCopy(root)) add(WorkspaceDraftAction.SaveCopy)
@@ -138,6 +161,10 @@ internal fun WorkspaceFilesRoute(
         model = WorkspaceFilesModel(rootItem, files.map { WorkspaceEntryItem(it.resourceId, it.name, it.directory, it.byteCount) },
             drafts, if (breadcrumbs.isEmpty()) emptyList() else listOf(WorkspaceBreadcrumb(null, rootItem.name)) + breadcrumbs)
     }
+    previewFile?.let { file ->
+        WorkspaceFilePreviewRoute(store, destination.workspaceId, file, onBack = { previewFile = null })
+        return
+    }
     WorkspaceFilesScreen(
         model = model?.copy(feedback = feedback),
         onBack = onBack,
@@ -150,6 +177,7 @@ internal fun WorkspaceFilesRoute(
                     ?.let { breadcrumbs + WorkspaceBreadcrumb(it.resourceId, it.name) } ?: breadcrumbs
             }
         },
+        onOpenFile = { file -> previewFile = file },
         onOpenDraft = { onOpen(DeepLinkTarget.Diff(it)) },
         onOpenAudit = { onOpen(DeepLinkTarget.TurnAudit(it)) },
         onDraftAction = { opId, action ->
@@ -219,7 +247,9 @@ internal fun WorkspaceFilesRoute(
                 )
             }
         } else null,
-        onUseForNextTask = if (onUseForNextTask != null && model?.root?.capability?.let { it != WorkspaceRootCapability.Revoked } == true) {
+        onUseForNextTask = if (onUseForNextTask != null &&
+            model?.root?.capability in setOf(WorkspaceRootCapability.SafReadOnly, WorkspaceRootCapability.SafWritable)
+        ) {
             {
                 scope.launch {
                     val granted = attemptWorkspace { store.root(destination.workspaceId) }.getOrNull()
@@ -230,6 +260,36 @@ internal fun WorkspaceFilesRoute(
             }
         } else null,
     )
+}
+
+@Composable
+private fun WorkspaceFilePreviewRoute(
+    store: AndroidWorkspaceStore, workspaceId: String, file: WorkspaceEntryItem, onBack: () -> Unit,
+) {
+    var loading by remember(workspaceId, file.resourceId) { mutableStateOf(true) }
+    var text by remember(workspaceId, file.resourceId) { mutableStateOf<String?>(null) }
+    BackHandler(onBack = onBack)
+    LaunchedEffect(workspaceId, file.resourceId) {
+        text = attemptWorkspace {
+            val bytes = store.readPreview(workspaceId, file.resourceId, SourceFilePreviewMaxBytes)
+            withContext(Dispatchers.Default) { bytes?.let(WorkspaceDiff::readText) }
+        }.getOrNull()
+        loading = false
+    }
+    DestinationPage(file.name, onBack) {
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(NoemaSpacing.Content),
+            verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium)) {
+            item {
+                val source = text
+                if (source != null) NoemaSettingsGroup("文件预览") { SourceFilePreview(file.name, source, isHtmlPreview(file.name)) }
+                else Text(when {
+                    loading -> "正在读取文件"
+                    file.byteCount?.let { it > SourceFilePreviewMaxBytes } == true -> "文件超过 512 KiB 的本地预览上限"
+                    else -> "当前文件不是可预览的文本，或访问权限已失效"
+                }, Modifier.padding(NoemaSpacing.Small), color = NoemaColors.InkMuted, style = NoemaTypography.BodySmall)
+            }
+        }
+    }
 }
 
 @Composable
@@ -400,6 +460,7 @@ private suspend fun initialWorkspaceAction(app: NoemaApplication, opId: String, 
     val digests = listOf(entry.displayName, "原 SHA-256 ${entry.baseHash ?: "不存在"}", "候选 SHA-256 ${entry.proposedHash ?: "删除"}")
     val approvals = store.approvals
     return when (action) {
+        WorkspaceDraftAction.Undo -> checkNotNull(initialUndoAction(app, entry.turnId))
         WorkspaceDraftAction.Publish -> {
             val mutation = store.managedMutation(scope, opId)
             val proposed = when (mutation) {

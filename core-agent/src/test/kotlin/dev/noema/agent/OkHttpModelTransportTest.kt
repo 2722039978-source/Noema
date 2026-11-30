@@ -166,11 +166,109 @@ class OkHttpModelTransportTest {
                 val client = client(input.profile, ModelEgressGate { _, _ -> true })
                 assertTrue(client.stream(input.granted()).toList().single() is LlmStreamEvent.Failed)
                 assertTrue(client.stream(input.granted()).toList().single() is LlmStreamEvent.Failed)
-                assertEquals(
-                    LlmStreamEvent.Failed(StreamFailure.RateLimited, retryAfterMs = 2000),
-                    client.stream(input.granted()).toList().single(),
-                )
+                val limited = client.stream(input.granted()).toList().single() as LlmStreamEvent.Failed
+                assertEquals(StreamFailure.RateLimited, limited.reason)
+                assertEquals(2000L, limited.retryAfterMs)
+                assertEquals(429, limited.http?.statusCode)
                 assertEquals(3, server.requestCount)
+                assertEquals(0, redirect.requestCount)
+            }
+        }
+    }
+
+    @Test fun nonSuccessJsonExposesOnlyReviewedDiagnosticsAndNeverEchoesCredentialsOrBody() = runBlocking {
+        server().use { server ->
+            val input = draft(server.url("/v1/responses").toUri())
+            val client = client(input.profile, ModelEgressGate { _, _ -> true })
+            suspend fun fail(code: Int, body: String): LlmStreamEvent.Failed {
+                server.enqueue(MockResponse().setResponseCode(code).setBody(body))
+                return client.stream(input.granted()).toList().single() as LlmStreamEvent.Failed
+            }
+            val invalid = fail(400, """{"error":{"code":"model_not_found","type":"invalid_request_error","message":"The model does not exist. Bearer test-token. Body contains hello."}}""")
+            val http = requireNotNull(invalid.http)
+            assertEquals(400, http.statusCode)
+            assertEquals("model_not_found", http.errorCode)
+            assertEquals("invalid_request_error", http.errorType)
+            assertTrue(invalid.userMessage().contains("模型 ID「model」不存在或不可用"))
+            assertFalse(invalid.toString().contains("test-token"))
+            assertFalse(invalid.toString().contains("hello"))
+            val parameters = fail(400, """{"error":{"type":"invalid_request_error","message":"This response format is not supported by the model."}}""")
+            assertTrue(parameters.userMessage().contains("请求参数不符合服务商要求（HTTP 400）"))
+            for ((status, diagnosis) in listOf(401 to "API Key 无效", 403 to "API Key 无效",
+                402 to "余额不足", 404 to "接口地址不正确", 429 to "请求过于频繁")) {
+                val unknown = fail(status, """{"error":{"code":"test-token","type":"hello","message":"hello test-token"}}""")
+                assertEquals(status, unknown.http?.statusCode)
+                assertNull(unknown.http?.errorCode)
+                assertNull(unknown.http?.errorType)
+                assertTrue(unknown.userMessage().contains(diagnosis) && unknown.userMessage().contains("HTTP $status"))
+            }
+            val overloaded = fail(503, """{"error":{"type":"overloaded_error","message":"Service overloaded ${"x".repeat(600)}"}}""")
+            assertTrue(overloaded.userMessage().contains("HTTP 503"))
+            assertTrue(overloaded.userMessage().contains("负载过高"))
+            assertTrue(overloaded.http?.summary.orEmpty().length <= 240)
+            val nonJson = fail(500, "<h1>hello test-token</h1>" + "x".repeat(20_000))
+            assertNull(nonJson.http?.errorCode)
+            assertFalse(nonJson.userMessage().contains("hello"))
+            assertTrue(nonJson.userMessage().contains("HTTP 500"))
+        }
+    }
+
+    @Test fun setupProbeStreamsOnlyTheFixedConnectionCheckAndNeverRetries() = runBlocking {
+        server().use { server ->
+            val input = draft(server.url("/relay/v1/responses").toUri())
+            val profile = input.profile
+            val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+            val destination = ModelDestinationPolicy(setOf(profile))
+            val credential = ModelCredential("test-token") { true }
+            val setup = ModelSetupClient(network)
+            assertTrue(setup.probe(capability, ModelDestinationPolicy(), credential) { true } is ModelProbeResult.Failed)
+            assertTrue(setup.probe(capability, destination, credential) { false } is ModelProbeResult.Failed)
+            var checks = 0
+            assertTrue(setup.probe(capability, destination, credential) { ++checks == 1 } is ModelProbeResult.Failed)
+            assertEquals(0, server.requestCount)
+
+            server.enqueue(sse("""{"type":"response.completed","response":{"status":"completed","output":[]}}"""))
+            val result = setup.probe(capability, destination, credential) { true } as ModelProbeResult.Connected
+            assertTrue(result.elapsedMs >= 0)
+            val request = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+            assertEquals("POST", request.method)
+            assertEquals("/relay/v1/responses", request.path)
+            assertEquals("Bearer test-token", request.getHeader("Authorization"))
+            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+            assertEquals("true", body.getValue("stream").jsonPrimitive.content)
+            assertEquals("128", body.getValue("max_output_tokens").jsonPrimitive.content)
+            assertEquals(1, body.getValue("input").jsonArray.size)
+            assertFalse("tools" in body)
+
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "0"))
+            val rejected = setup.probe(capability, destination, credential) { true } as ModelProbeResult.Failed
+            assertTrue(rejected.message.contains("HTTP 429"))
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun setupListsModelIdsOnTheSameApprovedOriginWithoutRedirectingTheKey() = runBlocking {
+        server().use { server ->
+            server().use { redirect ->
+                val profile = draft(server.url("/relay/v1/responses").toUri()).profile
+                val destination = ModelDestinationPolicy(setOf(profile))
+                val credential = ModelCredential("test-token") { true }
+                val setup = ModelSetupClient(network)
+                assertTrue(setup.listModels(profile, destination, ModelCredential("test-token") { false }) { true } is ModelListResult.Failed)
+                assertTrue(setup.listModels(profile.copy(revision = "changed"), destination, credential) { true } is ModelListResult.Failed)
+                assertEquals(0, server.requestCount)
+
+                server.enqueue(MockResponse().setBody("""{"data":[{"id":"vendor/model"},{"id":"model-a"},{"id":"test-token"},{"id":"model-a"},{"id":"\u202eunsafe"}]}"""))
+                val models = setup.listModels(profile, destination, credential) { true } as ModelListResult.Loaded
+                assertEquals(listOf("vendor/model", "model-a"), models.modelIds)
+                val request = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+                assertEquals("GET", request.method)
+                assertEquals("/relay/v1/models", request.path)
+                assertEquals("Bearer test-token", request.getHeader("Authorization"))
+
+                server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", redirect.url("/leak")))
+                val denied = setup.listModels(profile, destination, credential) { true } as ModelListResult.Failed
+                assertTrue(denied.message.contains("HTTP 302"))
                 assertEquals(0, redirect.requestCount)
             }
         }

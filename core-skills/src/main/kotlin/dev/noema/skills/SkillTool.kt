@@ -37,11 +37,20 @@ data class WorkspaceContentSource(val file: WorkspaceFileRef, val sha256: String
 fun workspaceRootSource(workspaceId: String): String = "workspace-root:$workspaceId"
 data class ToolDraftRef(val opId: String, val sha256: String, val previewRef: String)
 
-/** Narrow upstream capability for the workspace toolpack. Publication goes back through the coordinator. */
+data class WorkspaceTreeEntry(
+    val resourceId: String, val name: String, val directory: Boolean, val byteCount: Long?, val path: String? = null,
+)
+data class ManagedWorkspaceWriteReceipt(val opId: String, val receiptRef: String, val sha256: String, val baseHash: String?)
+
+/** Narrow upstream capability for the workspace toolpack. Writes require a live managed-workspace grant. */
 interface ToolWorkspaceAccess<out S : SessionScope> {
     val scope: S
     suspend fun read(file: WorkspaceFileRef): java.io.InputStream
     suspend fun stage(opId: String, target: WorkspaceFileRef, content: java.io.InputStream): ToolDraftRef
+    suspend fun list(workspaceId: String, directoryId: String?): List<WorkspaceTreeEntry> =
+        throw SecurityException("Workspace listing is unavailable in this session")
+    suspend fun writeText(workspaceId: String, path: String, bytes: ByteArray, callId: String): ManagedWorkspaceWriteReceipt? =
+        throw SecurityException("Workspace writing is unavailable in this session")
 }
 
 data class ModelResult(

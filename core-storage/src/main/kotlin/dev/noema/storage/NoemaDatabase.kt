@@ -10,11 +10,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import dev.noema.skills.SessionScope
 
 @Database(
-    version = 7,
+    version = 8,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3),
         AutoMigration(from = 3, to = 4), AutoMigration(from = 5, to = 6), AutoMigration(from = 6, to = 7),
+        AutoMigration(from = 7, to = 8, spec = SeedMemoryMigration::class),
     ],
     entities = [
         ConversationEntity::class, TurnEntity::class, RunEntity::class, RunEventEntity::class,
@@ -23,6 +24,7 @@ import dev.noema.skills.SessionScope
         WorkspaceFileOpEntity::class, WorkspaceBatchEntity::class, WorkspaceBatchItemEntity::class,
         SafOverwriteEntity::class, ManagedHeadEntity::class, ManagedNameSlotEntity::class, ProviderReceiptEntity::class,
         ArtifactEntity::class, ModelProfileEntity::class, McpServerEntity::class, CuaAuditEntity::class, TurnImageEntity::class,
+        MemoryBlockEntity::class,
     ],
 )
 abstract class NoemaDatabase : RoomDatabase() {
@@ -32,6 +34,7 @@ abstract class NoemaDatabase : RoomDatabase() {
     abstract fun modelProfileDao(): ModelProfileDao
     abstract fun mcpServerDao(): McpServerDao
     abstract fun cuaAuditDao(): CuaAuditDao
+    abstract fun memoryBlockDao(): MemoryBlockDao
 
     suspend fun ownsPersistentTurn(scope: SessionScope.Persistent): Boolean = scope.turn.let { turn ->
         sessionDao().ownedRun(turn.conversationId, turn.turnId, turn.runId) != null
@@ -43,6 +46,7 @@ abstract class NoemaDatabase : RoomDatabase() {
         fun open(context: Context, name: String = DefaultName): NoemaDatabase =
             Room.databaseBuilder(context.applicationContext, NoemaDatabase::class.java, name)
                 .addMigrations(KeepSafBackupHistory)
+                .addCallback(SeedMemoryOnCreate)
                 .build()
     }
 }

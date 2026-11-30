@@ -61,7 +61,7 @@ object WorkspaceDiff {
         return WorkspaceComparison.Text(base, proposed, aligned)
     }
 
-    internal fun readText(bytes: ByteArray): String? {
+    fun readText(bytes: ByteArray): String? {
         val (charset, bom) = when {
             bytes.startsWith(0xEF, 0xBB, 0xBF) -> Charsets.UTF_8 to 3
             bytes.startsWith(0xFF, 0xFE) -> Charsets.UTF_16LE to 2

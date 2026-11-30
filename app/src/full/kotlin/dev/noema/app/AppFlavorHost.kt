@@ -2,6 +2,7 @@ package dev.noema.app
 
 import android.app.Activity
 import android.content.Intent
+import androidx.lifecycle.Lifecycle
 import dev.noema.cua.CuaAuditRecord
 import dev.noema.cua.CuaOverlayControl
 import dev.noema.cua.CuaOverlayController
@@ -67,7 +68,9 @@ internal class AppFlavorHost(private val app: NoemaApplication, scope: Coroutine
 
     fun arm(targetPackage: String, origin: VisibleConversationPage): Boolean {
         val activity = app.foregroundActivity ?: return false
-        if (!activity.hasWindowFocus() || activity.isFinishing || activity.isDestroyed) return false
+        if (activity.lifecycle.currentState != Lifecycle.State.RESUMED ||
+            !activity.hasWindowFocus() || activity.isFinishing || activity.isDestroyed
+        ) return false
         val session = CuaRuntime.prepare(app, targetPackage, origin.id, origin.conversationId) ?: return false
         if (overlay.show(session, CuaRuntime.state.value.displayId)) return true
         CuaRuntime.stopNow(StopReason.PermissionLost)

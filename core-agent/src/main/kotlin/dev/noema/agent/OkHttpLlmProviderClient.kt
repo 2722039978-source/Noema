@@ -26,10 +26,6 @@ import okhttp3.RequestBody
 import okhttp3.Response
 import okio.BufferedSink
 import java.io.IOException
-import java.time.Instant
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
-import java.time.format.DateTimeParseException
 import java.util.Locale
 import kotlin.coroutines.resumeWithException
 
@@ -66,6 +62,18 @@ class ModelDestinationPolicy(
 
     fun allowsOfficial(profile: ModelProfile): Boolean =
         validatedUrl(profile)?.let { isOfficial(profile.protocol, it) } == true
+
+    internal fun modelListUrl(profile: ModelProfile): HttpUrl? {
+        if (!allows(profile)) return null
+        val url = validatedUrl(profile) ?: return null
+        val suffix = when (profile.protocol) {
+            LlmProtocol.OpenAiResponses -> "/responses"
+            LlmProtocol.OpenAiChat, LlmProtocol.DeepSeekChat -> "/chat/completions"
+            LlmProtocol.AnthropicMessages -> "/messages"
+        }
+        if (!url.encodedPath.endsWith(suffix)) return null
+        return url.newBuilder().encodedPath(url.encodedPath.removeSuffix(suffix) + "/models").build()
+    }
 
     private fun validatedUrl(profile: ModelProfile): HttpUrl? {
         val endpoint = profile.endpoint
@@ -139,9 +147,7 @@ class OkHttpLlmProviderClient internal constructor(
             return@flow
         }
 
-        val credential = credentialProvider.credentialFor(prepared.snapshot.profile)?.takeIf {
-            it.secret.isNotEmpty() && it.secret.length <= 8192 && it.secret.all { ch -> ch in '!'..'~' }
-        }
+        val credential = credentialProvider.credentialFor(prepared.snapshot.profile)?.takeIf { it.secret.isWireCredential() }
         if (credential == null) {
             emit(LlmStreamEvent.Failed(StreamFailure.Authentication))
             return@flow
@@ -164,7 +170,10 @@ class OkHttpLlmProviderClient internal constructor(
                     }
                     call.awaitResponse().use { response ->
                         if (!response.isSuccessful) {
-                            emit(response.failure())
+                            val failure = withContext(Dispatchers.IO) {
+                                response.modelFailure(prepared.snapshot.profile, credential.secret)
+                            }
+                            emit(failure)
                             return@use
                         }
                         val body = response.body
@@ -206,14 +215,7 @@ class OkHttpLlmProviderClient internal constructor(
         .url(prepared.snapshot.profile.endpoint.toString())
         .header("Accept", "text/event-stream")
         .header("Cache-Control", "no-store")
-        .apply {
-            if (protocol == LlmProtocol.AnthropicMessages) {
-                header("x-api-key", secret)
-                header("anthropic-version", "2023-06-01")
-            } else {
-                header("Authorization", "Bearer $secret")
-            }
-        }
+        .modelAuthentication(protocol, secret)
         .post(ApprovedBody(prepared.bytes))
         .build()
 
@@ -228,7 +230,18 @@ class OkHttpLlmProviderClient internal constructor(
     }
 }
 
-private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { continuation ->
+internal fun String.isWireCredential(): Boolean = length in 1..8192 && all { it in '!'..'~' }
+
+internal fun Request.Builder.modelAuthentication(protocol: LlmProtocol, secret: String): Request.Builder = apply {
+    if (protocol == LlmProtocol.AnthropicMessages) {
+        header("x-api-key", secret)
+        header("anthropic-version", "2023-06-01")
+    } else {
+        header("Authorization", "Bearer $secret")
+    }
+}
+
+internal suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { continuation ->
     continuation.invokeOnCancellation { cancel() }
     if (continuation.isActive) enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
@@ -243,24 +256,3 @@ private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine
 
 private fun isEventStream(response: Response): Boolean =
     response.header("Content-Type")?.substringBefore(';')?.trim().equals("text/event-stream", ignoreCase = true)
-
-private fun Response.failure(): LlmStreamEvent.Failed = when (code) {
-    401, 403 -> LlmStreamEvent.Failed(StreamFailure.Authentication)
-    407 -> LlmStreamEvent.Failed(StreamFailure.ProxyAuthentication)
-    429 -> LlmStreamEvent.Failed(StreamFailure.RateLimited, retryAfterMillis(header("Retry-After")))
-    408, 502, 503, 504 -> LlmStreamEvent.Failed(StreamFailure.Network, retryAfterMillis(header("Retry-After")))
-    else -> LlmStreamEvent.Failed(StreamFailure.Provider)
-}
-
-private fun retryAfterMillis(value: String?): Long? {
-    val header = value?.trim() ?: return null
-    header.toLongOrNull()?.let { return it.coerceIn(0, Long.MAX_VALUE / 1000) * 1000 }
-    return try {
-        val deadline = ZonedDateTime.parse(header, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()
-        (deadline.toEpochMilli() - Instant.now().toEpochMilli()).coerceAtLeast(0)
-    } catch (_: DateTimeParseException) {
-        null
-    } catch (_: ArithmeticException) {
-        null
-    }
-}

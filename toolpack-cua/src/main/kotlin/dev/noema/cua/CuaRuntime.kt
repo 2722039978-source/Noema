@@ -77,9 +77,9 @@ object CuaRuntime {
             local?.unlocked() == true, volumeObserved)
     }
 
-    fun launchableTargets(context: Context): List<CuaEligibleTarget> = synchronized(gate) {
+    fun launchableTargets(context: Context, packageName: String? = null): List<CuaEligibleTarget> = synchronized(gate) {
         platform?.takeIf { it.context.packageName == context.packageName }
-    }?.targets().orEmpty()
+    }?.targets(packageName).orEmpty()
 
     fun prepare(context: Context, targetPackage: String, pageId: String, conversationId: String?): String? = synchronized(gate) {
         if (Looper.myLooper() != Looper.getMainLooper()) return null

@@ -5,6 +5,7 @@ import dev.noema.skills.ChangeKind
 import dev.noema.skills.DiffRepresentation
 import dev.noema.skills.DiffStatus
 import dev.noema.skills.LocationState
+import dev.noema.skills.ManagedWorkspaceTextLimit
 import dev.noema.skills.ModelResult
 import dev.noema.skills.SessionScope
 import dev.noema.skills.SkillFailureCode
@@ -19,11 +20,17 @@ import dev.noema.skills.ToolWorkspaceAccess
 import dev.noema.skills.Verification
 import dev.noema.skills.WorkspaceFileRef
 import dev.noema.skills.WorkspaceContentSource
+import dev.noema.skills.managedWorkspaceIsText
+import dev.noema.skills.managedWorkspacePathParts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -52,7 +59,7 @@ interface WorkspaceToolOutput {
 }
 
 @Serializable
-data class WorkspaceReadArguments(val workspaceId: String, val resourceId: String)
+data class WorkspaceReadArguments(val workspaceId: String, val resourceId: String, val offset: Int = 0)
 
 class WorkspaceReadTool(override val key: SkillKey, private val output: WorkspaceToolOutput) : SkillTool<WorkspaceReadArguments> {
     override val arguments = WorkspaceReadArguments.serializer()
@@ -60,21 +67,134 @@ class WorkspaceReadTool(override val key: SkillKey, private val output: Workspac
     override suspend fun execute(
         arguments: WorkspaceReadArguments, context: ToolExecutionContext<*>,
     ): SkillResult = withWorkspace(context, key) { workspace ->
-        require(arguments.workspaceId.isNotBlank() && arguments.resourceId.isNotBlank())
+        require(arguments.workspaceId.isNotBlank() && arguments.resourceId.isNotBlank() && arguments.offset >= 0)
         val ref = WorkspaceFileRef(arguments.workspaceId, arguments.resourceId)
         val entry = output.describe(context.scope, ref)?.takeIf { it.ref == ref }
             ?: return@withWorkspace failure(SkillFailureCode.Unavailable, "此文件不可访问")
         val bytes = workspace.readBounded(ref)
         val readable = WorkspaceDiff.readText(bytes)
+        val excerpt = readable?.let { text ->
+            val start = arguments.offset
+            require(start <= text.length && (start == text.length || !Character.isLowSurrogate(text[start])))
+            val end = text.offsetByCodePoints(start, minOf(1_800, text.codePointCount(start, text.length)))
+            if (text.isEmpty()) "文件为空"
+            else buildString {
+                appendLine(text.substring(start, end))
+                if (end < text.length) append("继续读取请传入 offset=$end")
+            }
+        }
         val sources = listOf(WorkspaceContentSource(ref, bytes.digest().sha256))
         val artifact = output.recordArtifact(
-            context, ref.workspaceId, entry.displayName, if (readable == null) "application/octet-stream" else "text/plain",
+            context, ref.workspaceId, entry.displayName, when {
+                readable == null -> "application/octet-stream"
+                entry.displayName.substringAfterLast('.').lowercase() in setOf("html", "htm") -> "text/html"
+                else -> "text/plain"
+            },
             bytes, sources,
         )
-        artifact?.verifiedResult(bytes.digest(), context, readable?.let {
-            it.takeIf(String::isNotEmpty)?.prefix(1000) ?: "文件为空"
-        } ?: "已读取二进制文件", sources)
+        artifact?.verifiedResult(bytes.digest(), context, excerpt ?: "已读取二进制文件", sources)
             ?: failure(SkillFailureCode.VerificationFailed, "文件产物回读校验失败")
+    }
+}
+
+@Serializable
+data class WorkspaceListArguments(val workspaceId: String, val directoryId: String? = null, val offset: Int = 0)
+
+class WorkspaceListTool(override val key: SkillKey, private val output: WorkspaceToolOutput) : SkillTool<WorkspaceListArguments> {
+    override val arguments = WorkspaceListArguments.serializer()
+
+    override suspend fun execute(
+        arguments: WorkspaceListArguments, context: ToolExecutionContext<*>,
+    ): SkillResult = withWorkspace(context, key) { workspace ->
+        if (context.scope !is SessionScope.Persistent) {
+            return@withWorkspace failure(SkillFailureCode.Denied, "临时对话不能列出工作区")
+        }
+        require(arguments.workspaceId.isNotBlank() && arguments.directoryId?.isBlank() != true && arguments.offset >= 0)
+        val pending = ArrayDeque<Directory>()
+        pending.add(Directory(arguments.directoryId, "", 0))
+        val seen = mutableSetOf<String?>()
+        val entries = mutableListOf<JsonObject>()
+        var availableBytes = 7_400
+        var truncated = false
+        var nextOffset: Int? = null
+        var index = 0
+        listing@ while (pending.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val directory = pending.removeFirst()
+            if (!seen.add(directory.id)) continue
+            for (entry in workspace.list(arguments.workspaceId, directory.id)) {
+                if (entry.resourceId.length > 1024) {
+                    truncated = true
+                    continue
+                }
+                val name = entry.name.replace('\r', ' ').replace('\n', ' ')
+                val relativePath = entry.path ?: if (directory.path.isEmpty()) name else "${directory.path}/$name"
+                if (entry.directory && directory.depth < 5) {
+                    pending.add(Directory(entry.resourceId, relativePath, directory.depth + 1))
+                } else if (entry.directory) truncated = true
+                if (index++ < arguments.offset) continue
+                val row = buildJsonObject {
+                    put("resourceId", entry.resourceId)
+                    put("path", relativePath)
+                    put("directory", entry.directory)
+                    entry.byteCount?.let { put("byteCount", it) }
+                }
+                availableBytes -= row.toString().encodeToByteArray().size + 1
+                if (availableBytes < 0) {
+                    nextOffset = index - 1
+                    break@listing
+                }
+                entries.add(row)
+            }
+        }
+        val facts = buildJsonObject {
+            put("entries", JsonArray(entries))
+            put("truncated", truncated || nextOffset != null)
+            nextOffset?.let { put("nextOffset", it) }
+        }.toString()
+        val bytes = facts.encodeToByteArray()
+        output.recordArtifact(context, arguments.workspaceId, "工作区文件清单.json", "application/json", bytes, emptyList())
+            ?.verifiedResult(bytes.digest(), context, facts, emptyList())
+            ?: failure(SkillFailureCode.VerificationFailed, "工作区清单回读校验失败")
+    }
+
+    private data class Directory(val id: String?, val path: String, val depth: Int)
+}
+
+@Serializable
+data class WorkspaceWriteArguments(val workspaceId: String, val path: String, val content: String)
+
+class WorkspaceWriteTool(override val key: SkillKey, private val output: WorkspaceToolOutput) : SkillTool<WorkspaceWriteArguments> {
+    override val arguments = WorkspaceWriteArguments.serializer()
+
+    override suspend fun execute(
+        arguments: WorkspaceWriteArguments, context: ToolExecutionContext<*>,
+    ): SkillResult = withWorkspace(context, key) { workspace ->
+        if (context.scope !is SessionScope.Persistent) {
+            return@withWorkspace failure(SkillFailureCode.Denied, "临时对话不能写入工作区")
+        }
+        require(arguments.workspaceId.isNotBlank() && managedWorkspacePathParts(arguments.path) != null)
+        val bytes = arguments.content.encodeToByteArray(throwOnInvalidSequence = true)
+        if (bytes.size > ManagedWorkspaceTextLimit) throw WorkspaceLimit()
+        require(managedWorkspaceIsText(bytes))
+        val receipt = workspace.writeText(arguments.workspaceId, arguments.path, bytes, context.callId)
+            ?: return@withWorkspace failure(SkillFailureCode.VerificationFailed, "文件已经改变或路径与目录冲突，请重新读取后再决定")
+        if (receipt.sha256 != bytes.digest().sha256 || receipt.opId.isBlank() || receipt.receiptRef.isBlank()) {
+            return@withWorkspace SkillResult.Failure(SkillFailureCode.EffectUnknown,
+                "写入回执无法核对，请查看整轮审计", ToolEffectState.EffectUnknown)
+        }
+        val comparison = try {
+            output.compareDraft(context.scope, ToolDraftRef(receipt.opId, receipt.sha256, receipt.opId)) as? WorkspaceComparison.Text
+        } catch (_: IOException) {
+            null
+        }
+        val summary = SkillUiPayload.CodeDiffSummary(
+            arguments.workspaceId, receipt.opId, if (receipt.baseHash == null) ChangeKind.Create else ChangeKind.Replace,
+            receipt.baseHash, receipt.sha256, comparison?.addedLines, comparison?.removedLines,
+            if (comparison == null) DiffRepresentation.Binary else DiffRepresentation.Text, DiffStatus.AppliedVerified,
+        )
+        success(context, summary, receipt.receiptRef, "workspace-write:${receipt.receiptRef}",
+            "已写入并核验 ${arguments.path}（${bytes.size} 字节），可在工作区或本轮审计撤销。", emptyList())
     }
 }
 

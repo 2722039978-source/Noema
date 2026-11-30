@@ -9,12 +9,15 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.os.Build
 import android.os.PowerManager
 import android.os.Process
+import android.os.UserHandle
 import android.os.UserManager
 import android.provider.Settings
 
@@ -66,28 +69,16 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
 
     fun dismiss() { notifications?.cancel(NOTIFICATION_ID) }
 
-    fun targets(): List<CuaEligibleTarget> = runCatching {
-        val owner = Process.myUserHandle()
-        val launcher = launcherApps ?: return emptyList()
-        // Accessibility windows do not disclose the owner Android profile. In a multi-profile environment
-        // the same package name can refer to several applications, so refuse an unverifiable owner.
-        if (launcher.profiles.any { it != owner }) return emptyList()
-        launcher.getActivityList(null, owner).filter {
-            it.user == owner && eligibleName(context, it.componentName.packageName) && it.applicationInfo.enabled
-        }.map {
-            CuaEligibleTarget(it.componentName.packageName,
-                it.label.toString().filterNot(Char::isISOControl).take(60).ifBlank { it.componentName.packageName })
-        }.distinctBy(CuaEligibleTarget::packageName).sortedBy(CuaEligibleTarget::label)
-    }.getOrDefault(emptyList())
+    fun targets(packageName: String?): List<CuaEligibleTarget> = ownerCandidates(packageName).map { candidate ->
+        val name = candidate.application.packageName
+        val label = runCatching { candidate.label().toString() }.getOrDefault(name)
+        CuaEligibleTarget(name, label.filterNot(Char::isISOControl).take(60).ifBlank { name })
+    }.sortedBy(CuaEligibleTarget::label)
 
     @Suppress("DEPRECATION") // API 26–27 can only query GET_SIGNATURES, and API 28–32 use int flags.
     fun targetIdentity(packageName: String): InstalledTarget? = runCatching {
-        val owner = Process.myUserHandle()
-        val launcher = launcherApps ?: return null
-        if (!eligibleName(context, packageName) || launcher.profiles.any { it != owner }) return null
-        val items = launcher.getActivityList(packageName, owner)
-        val app = items.firstOrNull { it.user == owner && it.componentName.packageName == packageName &&
-            it.applicationInfo.enabled }?.applicationInfo ?: return null
+        if (!eligibleName(context, packageName)) return null
+        val app = ownerCandidates(packageName, requireProfileCheck = true).singleOrNull()?.application ?: return null
         val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
         val info = if (Build.VERSION.SDK_INT >= 33) {
             context.packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
@@ -97,6 +88,79 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
         if (signers.isNullOrEmpty()) return null
         InstalledTarget(packageName, app.uid, info.lastUpdateTime, signers.toSet())
     }.getOrNull()
+
+    private data class LauncherCandidate(val application: ApplicationInfo, val label: () -> CharSequence)
+
+    private fun ownerCandidates(
+        packageName: String? = null,
+        requireProfileCheck: Boolean = false,
+    ): List<LauncherCandidate> {
+        val owner = Process.myUserHandle()
+        val launcher = launcherApps
+        val primary = launcherActivities(packageName, owner).mapNotNull { activity ->
+            val app = activity.applicationInfo
+            if (activity.user == owner && app.packageName == activity.componentName.packageName &&
+                eligibleApplication(app, owner, packageName)
+            ) LauncherCandidate(app) { activity.label } else null
+        }
+        val profiles = runCatching { launcher?.profiles }.getOrNull()
+            ?: context.getSystemService(UserManager::class.java)?.let { users ->
+                runCatching { users.userProfiles }.getOrDefault(emptyList())
+            }.orEmpty()
+        val otherProfiles = profiles.filter { it != owner }
+        val otherLaunchers = otherProfiles.flatMap { profile ->
+            launcherActivities(packageName, profile).filter { it.user == profile }.map { it.componentName.packageName }
+        }.toSet()
+        // Accessibility identifies a package, while matching apps across profiles can expose different content.
+        return selectCuaTargets(primary, { packageManagerCandidates(packageName, owner) },
+            packageName = { it.application.packageName }) { name ->
+            name in otherLaunchers || otherProfiles.any { profile ->
+                if (launcher == null) requireProfileCheck
+                else installedInProfile(launcher, name, profile, requireProfileCheck)
+            }
+        }
+    }
+
+    private fun launcherActivities(packageName: String?, user: UserHandle): List<LauncherActivityInfo> =
+        runCatching { launcherApps?.getActivityList(packageName, user).orEmpty() }.getOrDefault(emptyList())
+
+    @Suppress("DEPRECATION") // Android 26–32 require the int-flags overload.
+    private fun packageManagerCandidates(packageName: String?, owner: UserHandle): List<LauncherCandidate> {
+        val manager = context.packageManager
+        val request = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(packageName)
+        val activities = runCatching {
+            if (Build.VERSION.SDK_INT >= 33) manager.queryIntentActivities(request, PackageManager.ResolveInfoFlags.of(0))
+            else manager.queryIntentActivities(request, 0)
+        }.getOrDefault(emptyList())
+        return activities.mapNotNull { result ->
+            val activity = result.activityInfo ?: return@mapNotNull null
+            val app = activity.applicationInfo ?: return@mapNotNull null
+            if (activity.enabled && activity.exported && activity.packageName == app.packageName &&
+                eligibleApplication(app, owner, packageName)
+            ) LauncherCandidate(app) { result.loadLabel(manager) } else null
+        }
+    }
+
+    private fun installedInProfile(
+        launcher: LauncherApps,
+        packageName: String,
+        user: UserHandle,
+        requireProfileCheck: Boolean,
+    ): Boolean = try {
+        val app = launcher.getApplicationInfo(packageName, PackageManager.MATCH_DISABLED_COMPONENTS, user)
+        app != null && app.packageName == packageName && app.flags and ApplicationInfo.FLAG_INSTALLED != 0 &&
+            UserHandle.getUserHandleForUid(app.uid) == user
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
+    } catch (_: RuntimeException) {
+        // A confirmed conflict hides the picker entry. An unverified identity cannot arm or continue a run.
+        requireProfileCheck
+    }
+
+    private fun eligibleApplication(app: ApplicationInfo, owner: UserHandle, packageName: String?) =
+        app.enabled && app.flags and ApplicationInfo.FLAG_INSTALLED != 0 &&
+            (packageName == null || app.packageName == packageName) &&
+            UserHandle.getUserHandleForUid(app.uid) == owner && eligibleName(context, app.packageName)
 
     private fun eligibleName(context: Context, pkg: String): Boolean {
         val normalName = pkg.length in 3..200 && pkg.matches(Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+"))
@@ -112,6 +176,13 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
             "com.bitwarden.android", "com.agilebits.onepassword", "com.x8bit.bitwarden")
     }
 }
+
+internal fun <App> selectCuaTargets(
+    launcher: List<App>,
+    fallback: () -> List<App>,
+    packageName: (App) -> String,
+    isConflict: (String) -> Boolean,
+): List<App> = launcher.ifEmpty(fallback).distinctBy(packageName).filterNot { isConflict(packageName(it)) }
 
 internal data class InstalledTarget(
     val packageName: String, val uid: Int, val lastUpdateUtcMs: Long, val signers: Set<Signature>,

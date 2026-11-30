@@ -1,6 +1,7 @@
 package dev.noema.workspace
 
 import dev.noema.skills.ExecutionGrantRef
+import dev.noema.skills.DiffStatus
 import dev.noema.skills.LocationState
 import dev.noema.skills.PreviewKind
 import dev.noema.skills.SessionScope
@@ -15,6 +16,8 @@ import dev.noema.skills.TurnRef
 import dev.noema.skills.Verification
 import dev.noema.skills.WorkspaceFileRef
 import dev.noema.skills.WorkspaceContentSource
+import dev.noema.skills.WorkspaceTreeEntry
+import dev.noema.skills.ManagedWorkspaceWriteReceipt
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -69,6 +72,35 @@ class WorkspaceToolsTest {
         assertNull(ports.staged)
     }
 
+    @Test fun listingReturnsScopedTreeWithStableIdsRelativePathsAndSizes() = runBlocking {
+        val ports = Ports()
+        val result = WorkspaceListTool(key, ports).execute(WorkspaceListArguments("root"), context(ports)) as SkillResult.Success
+        assertTrue(result.modelResult.facts.contains("pages/source.txt"))
+        assertTrue(result.modelResult.facts.contains("\"resourceId\":\"resource\""))
+        assertTrue(result.modelResult.facts.contains("\"byteCount\":${original.size}"))
+        assertEquals(result.modelResult.facts, ports.lastArtifact)
+        assertEquals(0, ports.readCalls)
+    }
+
+    @Test fun managedWriteUsesStableCallAndReportsVerifiedDiff() = runBlocking {
+        val ports = Ports()
+        val command = WorkspaceWriteArguments("root", "pages/index.html", "<p>one</p>")
+        val result = WorkspaceWriteTool(key, ports).execute(command, context(ports)) as SkillResult.Success
+        val diff = result.cards.single().payload as SkillUiPayload.CodeDiffSummary
+        assertEquals(DiffStatus.AppliedVerified, diff.status)
+        assertEquals(command.content.encodeToByteArray().digest().sha256, diff.proposedHash)
+        assertEquals("call", ports.writeCall)
+    }
+
+    @Test fun managedWriteRejectsTraversalBinaryContentAndOversizedUtf8BeforeDispatch() = runBlocking {
+        val ports = Ports()
+        val tool = WorkspaceWriteTool(key, ports)
+        for ((path, text) in listOf("../private.txt" to "text", "index.html" to "unsafe\u0000", "index.html" to "字".repeat(44_000))) {
+            assertTrue(tool.execute(WorkspaceWriteArguments("root", path, text), context(ports)) is SkillResult.Failure)
+        }
+        assertNull(ports.writeCall)
+    }
+
     private fun context(ports: Ports, key: SkillKey = this.key) =
         ToolExecutionContext(scope, "call", key, ExecutionGrantRef("grant", "call", 1), 1, ports, setOf("exact-input"))
 
@@ -81,6 +113,7 @@ class WorkspaceToolsTest {
         var lastSources = emptyList<WorkspaceContentSource>()
         var lastWorkspaceId: String? = null
         var lastInputs = emptySet<String>()
+        var writeCall: String? = null
 
         override suspend fun read(file: WorkspaceFileRef): InputStream {
             check(file == this@WorkspaceToolsTest.file)
@@ -93,6 +126,16 @@ class WorkspaceToolsTest {
             val bytes = content.readBytes()
             staged = bytes
             return ToolDraftRef(opId, bytes.digest().sha256, "preview")
+        }
+
+        override suspend fun list(workspaceId: String, directoryId: String?) =
+            if (directoryId == null) listOf(WorkspaceTreeEntry("pages", "pages", true, null))
+            else listOf(WorkspaceTreeEntry(file.resourceId, "source.txt", false, original.size.toLong()))
+
+        override suspend fun writeText(workspaceId: String, path: String, bytes: ByteArray, callId: String): ManagedWorkspaceWriteReceipt {
+            writeCall = callId
+            staged = bytes
+            return ManagedWorkspaceWriteReceipt("op", "receipt", bytes.digest().sha256, original.digest().sha256)
         }
 
         override suspend fun describe(scope: SessionScope, ref: WorkspaceFileRef) = SearchableWorkspaceFile(ref, "source.txt")

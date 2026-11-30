@@ -13,6 +13,7 @@ sealed interface DeepLinkTarget {
     @Serializable @SerialName("CuaCenter") data object CuaCenter : DeepLinkTarget
     @Serializable @SerialName("Library") data object Library : DeepLinkTarget
     @Serializable @SerialName("Workspaces") data object Workspaces : DeepLinkTarget
+    @Serializable @SerialName("MemoryBlocks") data object MemoryBlocks : DeepLinkTarget
     @Serializable @SerialName("Connections") data object Connections : DeepLinkTarget
 
     @Serializable @SerialName("ArtifactPreview") data class ArtifactPreview(val artifactId: String) : DeepLinkTarget

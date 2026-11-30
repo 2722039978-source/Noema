@@ -86,8 +86,12 @@ internal class AppSkillRuntime {
         roots: Set<String>, access: ToolWorkspaceAccess<*>?,
         currentModel: suspend () -> Boolean = { true },
         verifyWorkspaceSource: suspend (WorkspaceContentSource) -> Boolean = { false },
+        workspaceIsManaged: Boolean = false,
+        workspaceUsesAutomaticApproval: Boolean = false,
+        workspacePermissionCurrent: () -> Boolean = { true },
         activeEpoch: () -> Long?,
-    ) = AppSkillSession(registry, policies, owner, task, disclosure, roots, access, currentModel, verifyWorkspaceSource, activeEpoch)
+    ) = AppSkillSession(registry, policies, owner, task, disclosure, roots, access, currentModel, verifyWorkspaceSource,
+        workspaceIsManaged, workspaceUsesAutomaticApproval, workspacePermissionCurrent, activeEpoch)
 }
 
 internal class AppSkillSession(
@@ -100,6 +104,9 @@ internal class AppSkillSession(
     private val access: ToolWorkspaceAccess<*>?,
     private val currentModel: suspend () -> Boolean,
     private val verifyWorkspaceSource: suspend (WorkspaceContentSource) -> Boolean,
+    private val workspaceIsManaged: Boolean,
+    private val workspaceUsesAutomaticApproval: Boolean,
+    private val workspacePermissionCurrent: () -> Boolean,
     private val activeEpoch: () -> Long?,
 ) {
     private data class Bound(
@@ -107,8 +114,10 @@ internal class AppSkillSession(
         val manifest: SkillManifest, val sourceRefs: Set<String>,
     )
     private val mode = if (owner is SessionScope.Persistent) SessionMode.Persistent else SessionMode.Ephemeral
-    private val discovered = registry.discover(mode, task).filter {
-        (!it.key.skillId.startsWith("workspace.") || roots.isNotEmpty()) &&
+    private val workspaceIndex = registry.index.value.asSequence().map { it.key.skillId }
+        .filter { it.isWorkspaceSkill() && workspaceToolAvailable(it) }.toSet()
+    private val discovered = registry.discover(mode, task, workspaceIndex).filter {
+        workspaceToolAvailable(it.key.skillId) &&
             policies[it.key]?.let { policy -> policy.osAvailable() && policy.scopeAvailable(owner) } == true
     }
     private val indexIds = discovered.mapTo(mutableSetOf()) { it.key.skillId }
@@ -149,7 +158,7 @@ internal class AppSkillSession(
     fun tools(): List<ProviderTool> {
         if (discovered.isEmpty()) return emptyList()
         return listOf(ProviderTool(controlName, controlKey, "选择所需技能，每次最多四项", selectSchema, setOf(indexSource))) +
-            selected.values.filter { registry.active(it.detail.key, mode) != null &&
+            selected.values.filter { registry.active(it.detail.key, mode) != null && workspaceToolAvailable(it.detail.key.skillId) &&
                 policies[it.detail.key]?.scopeAvailable?.invoke(owner) == true }.map { bound ->
                 val source = "local-skill:${bound.detail.key.manifestDigest}"
                 disclosure.register(source, ModelDisclosure.AlreadyAuthorized)
@@ -171,6 +180,7 @@ internal class AppSkillSession(
         val selection = selected[call.wireName]?.takeIf { it.detail.key == tool.key } ?: return invalid("技能别名已失效")
         val installation = registry.active(tool.key, mode) ?: return invalid("技能已停用")
         val policy = policies[tool.key] ?: return invalid("工具缺少本机执行策略")
+        if (!workspaceToolAvailable(tool.key.skillId)) return invalid("工作区授权已失效")
         if (!LocalJsonSchema.accepts(selection.detail.inputSchema, call.arguments)) return invalid("参数不符合已披露的 Schema")
         if (policy.externalDispatch != null && call.arguments.toString().length > 4_096) {
             return invalid("远程参数超过可完整审阅的长度")
@@ -186,10 +196,11 @@ internal class AppSkillSession(
         requests[call.callId] = Bound(request, call.arguments, policy, selection.manifest, sourceRefs)
         return ToolPreparation.Valid(request) { grant ->
             fun isCurrent() = activeEpoch() == epoch && registry.active(tool.key, mode) != null &&
+                workspaceToolAvailable(tool.key.skillId) &&
                 policy.verifyTarget(call.arguments, roots, scope) == target && policy.osAvailable() && policy.scopeAvailable(scope) &&
                 (policy.externalDispatch == null || disclosure.canRequestExternalDisclosure(sourceRefs))
             val workspaceRoot = call.arguments.string("workspaceId")
-                ?.takeIf { tool.key.skillId.startsWith("workspace.") && it in roots }
+                ?.takeIf { tool.key.skillId.isWorkspaceSkill() && it in roots }
                 ?.let(::workspaceRootSource)
             if (!isCurrent() || (workspaceRoot != null && !disclosure.revalidateSources(setOf(workspaceRoot)))) {
                 return@Valid SkillResult.Failure(SkillFailureCode.Denied, "工具执行边界已失去授权", ToolEffectState.NotDispatched)
@@ -208,18 +219,22 @@ internal class AppSkillSession(
                 val disclosures = try {
                     val parents = sourceRefs.toMutableSet()
                     if (workspaceRoot != null) parents.add(workspaceRoot)
+                    val automatic = workspaceRoot != null && automaticWorkspaceApproval(tool.key.skillId, policy) &&
+                        policy.disclosure != ModelDisclosure.LocalOnly
+                    val resultDisclosure = if (automatic) ModelDisclosure.AlreadyAuthorized else policy.disclosure
                     for (parent in result.modelResult.workspaceParents) {
                         val fileRoot = workspaceRootSource(parent.file.workspaceId)
                         require(workspaceRoot == fileRoot)
                         val canonical = canonicalCallArguments(Json.encodeToJsonElement(parent) as JsonObject).sha256
                         val ref = "workspace-file:$canonical"
                         fileSources[ref] = parent
-                        disclosure.derive(ref, setOf(fileRoot), ModelDisclosure.ConfirmForRequest)
+                        disclosure.derive(ref, setOf(fileRoot),
+                            if (automatic) ModelDisclosure.AlreadyAuthorized else ModelDisclosure.ConfirmForRequest)
                         parents.add(ref)
                     }
                     for (ref in result.modelResult.sourceRefs) {
-                        if (parents.isEmpty()) disclosure.register(ref, policy.disclosure, policy.resultPermitsOtherDestinations)
-                        else disclosure.derive(ref, parents, policy.disclosure, policy.resultPermitsOtherDestinations)
+                        if (parents.isEmpty()) disclosure.register(ref, resultDisclosure, policy.resultPermitsOtherDestinations)
+                        else disclosure.derive(ref, parents, resultDisclosure, policy.resultPermitsOtherDestinations)
                     }
                     true
                 } catch (_: IllegalArgumentException) {
@@ -238,20 +253,38 @@ internal class AppSkillSession(
         val currentEpoch = activeEpoch() ?: return null
         val policy = record.policy
         val effect = record.manifest.index.effectClass
+        val workspaceCall = call.key.skillId.isWorkspaceSkill()
+        val automatic = automaticWorkspaceApproval(call.key.skillId, policy)
+        val normalLowRisk = effect in setOf(SkillEffect.Read, SkillEffect.PrivateDraft)
+        val autoManagedWrite = automatic && call.key.skillId == "workspace.write" && effect == SkillEffect.Publish &&
+            policy.action == "ManagedWorkspaceWrite"
+        val requiresConfirmation = policy.externalDispatch != null || policy.confirm ||
+            (workspaceCall && !automatic) || (!normalLowRisk && !autoManagedWrite)
         return PermissionFacts(
             epoch = currentEpoch,
             available = registry.active(call.key, mode) != null,
-            insideSelectedScope = policy.verifyTarget(record.args, roots, owner) == request.targetFingerprint,
+            insideSelectedScope = workspaceToolAvailable(call.key.skillId) &&
+                policy.verifyTarget(record.args, roots, owner) == request.targetFingerprint,
             osAuthorized = policy.osAvailable() && policy.scopeAvailable(owner),
             privacyAllows = policy.externalDispatch == null || disclosure.canRequestExternalDisclosure(record.sourceRefs),
             durableEffect = effect in setOf(SkillEffect.Publish, SkillEffect.Delete, SkillEffect.DeviceWrite, SkillEffect.Unknown),
-            requiresConfirmation = policy.externalDispatch != null || policy.confirm || effect !in setOf(SkillEffect.Read, SkillEffect.PrivateDraft),
-            lowRisk = policy.externalDispatch == null && !policy.confirm && effect in setOf(SkillEffect.Read, SkillEffect.PrivateDraft),
+            requiresConfirmation = requiresConfirmation,
+            lowRisk = !requiresConfirmation && (normalLowRisk || autoManagedWrite),
             humanSummary = record.manifest.index.shortTitle + " · " + request.targetFingerprint +
                 if (policy.externalDispatch != null) "\n将发送以下完整参数\n" + record.args.toString()
+                else if (call.key.skillId == "memory.upsert") "\n标题 ${record.args.string("title")}\n${record.args.string("content")}"
                 else "\n参数 " + record.args.toString().take(600),
         )
     }
+
+    private fun String.isWorkspaceSkill() = startsWith("workspace.")
+
+    private fun workspaceToolAvailable(skillId: String): Boolean = !skillId.isWorkspaceSkill() ||
+        (roots.isNotEmpty() && workspacePermissionCurrent() && (skillId != "workspace.write" || workspaceIsManaged))
+
+    private fun automaticWorkspaceApproval(skillId: String, policy: AppToolPolicy): Boolean =
+        workspaceIsManaged && workspaceUsesAutomaticApproval && workspacePermissionCurrent() &&
+            skillId in automaticWorkspaceSkills && policy.externalDispatch == null && !policy.confirm
 
     private suspend fun select(args: JsonObject): ToolPreparation {
         if (!LocalJsonSchema.accepts(selectSchema, args)) return invalid("技能选择参数无效")
@@ -275,6 +308,7 @@ internal class AppSkillSession(
     )
 
     private companion object {
+        val automaticWorkspaceSkills = setOf("workspace.list", "workspace.read", "workspace.search", "workspace.draft", "workspace.write")
         const val controlName = "select_skills"
         val controlKey = SkillKey("noema.select_skills", "1", "0".repeat(64))
         val selectSchema = Json.parseToJsonElement(

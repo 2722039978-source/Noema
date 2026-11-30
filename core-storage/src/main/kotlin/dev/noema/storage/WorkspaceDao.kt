@@ -237,6 +237,15 @@ interface WorkspaceDao {
     @Query("SELECT * FROM document_head WHERE workspaceId = :workspaceId AND parentId = :parentId AND present ORDER BY nameKey")
     suspend fun files(workspaceId: String, parentId: String): List<ManagedHeadEntity>
 
+    @Query("SELECT DISTINCT parentId FROM document_head WHERE workspaceId = :workspaceId AND present AND substr(parentId, 1, length(:prefix)) = :prefix ORDER BY parentId")
+    suspend fun managedParentPaths(workspaceId: String, prefix: String): List<String>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM document_head WHERE workspaceId = :workspaceId AND present AND (parentId = :directory OR substr(parentId, 1, length(:prefix)) = :prefix))")
+    suspend fun managedDirectoryExists(workspaceId: String, directory: String, prefix: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM provider_receipt WHERE opId = :opId AND postHash = :hash)")
+    suspend fun operationHasVersion(opId: String, hash: String): Boolean
+
     @Query("SELECT * FROM name_slot WHERE workspaceId = :workspaceId AND parentId = :parentId AND nameKey = :nameKey")
     suspend fun slot(workspaceId: String, parentId: String, nameKey: String): ManagedNameSlotEntity?
 

@@ -25,8 +25,8 @@ class ModelProfileSettingsTest {
                 val row = profile(draft)
                 assertEquals(id, row.modelId)
                 assertEquals(provider.officialEndpoint, row.endpoint)
-                assertEquals(65_536, row.windowTokens)
-                assertEquals(4096, row.outputTokens)
+                assertEquals(200_000, row.windowTokens)
+                assertEquals(32_768, row.outputTokens)
                 assertTrue(row.supportsTools)
                 assertEquals(acceptsImages, row.supportsImages)
                 assertEquals(acceptsImages, row.capabilities()?.supportsImages)
@@ -64,6 +64,10 @@ class ModelProfileSettingsTest {
         val responses = ModelProvider.CompatibleResponses.defaultDraft("remote-model").copy(apiBase = chat.apiBase)
         assertEquals("https://gateway.example/v1/chat/completions", profile(chat).endpoint)
         assertEquals("https://gateway.example/v1/responses", profile(responses).endpoint)
+        for (draft in listOf(chat, responses)) {
+            assertEquals(128_000, profile(draft).windowTokens)
+            assertEquals(16_384, profile(draft).outputTokens)
+        }
         assertFalse(profile(responses).supportsImages)
         assertFalse(profile(responses).supportsTools)
         assertEquals(true, profile(responses.copy(supportsImages = true)).capabilities()?.supportsImages)
@@ -74,9 +78,25 @@ class ModelProfileSettingsTest {
     }
 
     @Test
+    fun modelDiscoveryAllowsAnEmptyModelIdButStillRequiresTheExactHttpsDestination() {
+        for (provider in listOf(ModelProvider.DeepSeek, ModelProvider.OpenAi, ModelProvider.Anthropic)) {
+            assertEquals(provider.officialEndpoint, provider.defaultDraft().discoveryProfile()?.endpoint.toString())
+        }
+        val relay = ModelProvider.CompatibleChat.defaultDraft().copy(apiBase = "https://gateway.example/team/v1/")
+        val discovery = requireNotNull(relay.discoveryProfile())
+        assertEquals("https://gateway.example/team/v1/chat/completions", discovery.endpoint.toString())
+        assertTrue(relay.validated() is ModelDraftValidation.Invalid)
+        assertNull(relay.copy(apiBase = "https://gateway.example/v1?key=secret").discoveryProfile())
+        assertNull(relay.copy(apiBase = "https://api.openai.com/v1").discoveryProfile())
+        assertNull(relay.copy(apiBase = "https://gateway.example/team/../v1").discoveryProfile())
+    }
+
+    @Test
     fun savedSettingsKeepLegacyBudgetsAndNeverInferImageSupportForExistingRows() {
-        val legacy = profile(ModelProfileDraft(ModelProvider.OpenAi, "gpt-6.2-sol")).copy(supportsImages = false)
+        val legacy = profile(ModelProfileDraft(ModelProvider.OpenAi, "gpt-6.2-sol", window = "1050000", output = "4096"))
+            .copy(supportsImages = false)
         assertEquals(1_050_000, legacy.capabilities()?.windowTokens)
+        assertEquals(4096, profile(legacy.editDraft()).outputTokens)
         assertFalse(legacy.editDraft().supportsImages)
         assertEquals(false, profile(legacy.editDraft()).capabilities()?.supportsImages)
 
@@ -92,7 +112,7 @@ class ModelProfileSettingsTest {
     fun officialProvidersUseFixedDestinationsAndModelSpecificEffort() {
         val openAi = profile(ModelProfileDraft(ModelProvider.OpenAi, "gpt-6.2-sol"))
         assertEquals("https://api.openai.com/v1/responses", openAi.endpoint)
-        assertEquals(1_050_000, openAi.windowTokens)
+        assertEquals(200_000, openAi.windowTokens)
         assertTrue(openAi.supportsTools)
         assertEquals(EffectiveReasoning.OpenAiEffort("xhigh"),
             openAi.capabilities()?.effective(ReasoningEffort(1f)))

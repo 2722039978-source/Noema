@@ -74,6 +74,9 @@ class TemporaryChatActivity : ComponentActivity() {
                         onStop = { runtime.stop(null) },
                         onResumeTurn = { turnId -> scope.launch { runtime.resumeVisible(null, turnId, page) } },
                         onSelectModel = runtime::selectTemporaryModel,
+                        onCheckModelConfig = { profileId ->
+                            startActivity(ModelSettingsActivity.intent(this@TemporaryChatActivity, profileId))
+                        },
                     )
                 }
             }
@@ -85,9 +88,20 @@ class TemporaryChatActivity : ComponentActivity() {
         outState.clear()
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as NoemaApplication).foregroundTemporaryActivity = this
+    }
+
     override fun onResume() {
         super.onResume()
         preferHighestRefreshRate()
+    }
+
+    override fun onStop() {
+        val app = application as NoemaApplication
+        if (app.foregroundTemporaryActivity === this) app.foregroundTemporaryActivity = null
+        super.onStop()
     }
 }
 

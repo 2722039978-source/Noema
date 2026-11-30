@@ -12,7 +12,7 @@
 |---|---|---|
 | 消息、摘要、工具参数/结果、卡片、审批、审计 | 按下述 Schema 保存已允许的投影 | 只进 RAM。禁止 Room（含 WAL/SHM/FTS）、DataStore、SharedPreferences、WorkManager 输入、分析 SDK、崩溃附件及 Logcat 写入内容或关联 ID。 |
 | 文件、图片、OOXML、Diff | 私有草稿，交付经条件写回或明确另存 | 全内存流、缩略图、解码和预览。禁 filesDir、cacheDir、磁盘图片缓存、POI 临时文件、FileProvider、分享/下载/导出。只有证实全链路内存运行的操作才开放。超预算提示缩小内容。 |
-| 系统与第三方效果 | 每项按授权及回执执行 | 禁日历、剪贴板读写、系统分享、工作区工具、CUA 服务与投屏、MCP。模型只使用核验过的官方地址或已逐项授权的兼容配置。可只读使用已有配置和凭据。目录授权或配置改动在普通设置完成。 |
+| 系统与第三方效果 | 每项按授权及回执执行 | 禁日历、剪贴板读写、系统分享、工作区工具、记忆区块、CUA 服务与投屏、MCP。模型只使用核验过的官方地址或已逐项授权的兼容配置。可只读使用已有配置和凭据。目录授权或配置改动在普通设置完成。 |
 | UI、通知、输入与传输 | 普通轮可恢复页面、可用快捷回复 | 独立窗口启用 FLAG_SECURE，禁最近任务预览、内容捕获、自动填充、保存输入/导航参数到 Bundle、SavedStateHandle、rememberSaveable 和回退栈持久化。键盘请求不学习。前台通知只含常量文案/停止，无 RemoteInput、正文或持久业务 ID。网络禁磁盘 HTTP 缓存、body 日志、请求队列重放，OpenAI Responses 显式 store=false，不创建服务端会话对象。 |
 
 临时模式约束 Noema 及其受控组件的本地持久化。页面显示当前请求将发往的 HTTPS origin，服务端按实际服务商的政策保留数据。应用不向系统输入法主动提交历史。切换模式创建空会话。退出及进程死亡取消 Job、释放引用、关闭流，敏感可变字节尽力清零。旋转只保留进程内 ViewModel。进程重建时以 SQLite 只读方式加载已有模型设置，历史与仍在运行的任务都从空白开始。
@@ -21,16 +21,18 @@
 
 临时输入框的剪贴板端口不持有系统句柄。长按和右键菜单探测在读取系统剪贴板描述前取消。硬键盘剪切、复制、粘贴、无障碍对应动作及输入法的剪贴板菜单命令均被拦截，普通输入和文字选择保留。抓取系统剪贴板接口的读、写次数，并用独立标记核对系统剪贴板、重建界面和应用目录。测试还须在普通输入框触发实际读写以验证计数探针有效。系统键盘自身提供的输入能力受系统及该输入法控制，Noema 请求关闭输入学习和全屏提取界面。
 
-## 2. Room v1 数据字典
+## 2. Room 数据字典
 
-“下一轮使用此工作区”由普通对话发起。选择目录后回到原 Home 或聊天页面，授权只驻内存并绑定该页面和会话。只有该页面可见时发起并成功登记的下一轮才消费授权。通知回复、其他聊天、取消或离开页面均无此权限。登记后核对目录授权快照，撤权或重新选择目录使旧快照失效。
+应用首次进入普通对话时创建「我的工作区」。用户可以从工作区胶囊选择或新建自管项目。绑定与免逐次确认偏好按 `conversationId` 保存在应用私有设置。Home 的待绑定选择在第一轮成功登记时转为对话绑定。切换、解绑或调整确认开关后，旧绑定授权失效。
+
+外部 SAF 目录的「下一轮使用此工作区」从普通对话发起。授权只驻内存并绑定原页面和会话。只有该页面可见时发起并成功登记的下一轮才消费授权。通知回复、其他聊天、取消或离开页面均无此权限。登记后核对目录授权快照，撤权或重新选择目录使旧快照失效。
 
 ID 默认为应用生成的 TEXT UUID，枚举存稳定 TEXT，毫秒/字节数/序号存 INTEGER，结构化公开数据用带版本的 UTF-8 JSON。`?` 允许 NULL。每个 `…Id` 指向相应父表，外部 provider/document/calendar ID 作为不透明字符串单独标识。时间用 UTC，展示时再转换。以下表仅接收普通轮。
 
 | 表与主键 | 主要字段、唯一性及用途 |
 |---|---|
 | conversation(conversationId) | createdAt, lastActiveAt, title, archivedAt?。索引 lastActiveAt 供 Drawer 分页。 |
-| turn(turnId) | conversationId, ordinal, createdAt, userIntentRef, profileId, profileVersion, effortPermille。UNIQUE(conversationId,ordinal)。 |
+| turn(turnId) | conversationId, ordinal, createdAt, userIntentRef, profileId, profileVersion, effortPermille, memorySnapshotId?。内存中的记忆请求快照以 SHA-256 标识。UNIQUE(conversationId,ordinal)。 |
 | run(runId) | turnId UNIQUE, state, reason?, resumePhase?, attempt, epoch, lastSeq, checkpointJson, startedAt, endedAt?。检查点仅含可公开续跑事实、未完成 call/op ID 和已核验回执。 |
 | run_event(runId,seq) | 复合 PK。kind, occurredAt, safeDataJson, callId?。状态转换、快照和 seq 同事务。索引 (runId,kind,seq)。 |
 | message(messageId) / context_summary(summaryId) | message 存 turnId, ordinal, role, visibleBody, completionState。UNIQUE(turnId,ordinal)。摘要存 runId, sourceRange, text, estimatorVersion。不存原始私有推理。 |
@@ -45,6 +47,7 @@ ID 默认为应用生成的 TEXT UUID，枚举存稳定 TEXT，毫秒/字节数/
 | node_snapshot(snapshotId) | turnId, callId, publicSummary, risk, createdAt, expiresAt?。只存白名单审计行/遮蔽计数，原始节点、原始截图、活跃句柄和像素不会入库。 |
 | data_source(sourceId) / source_edge(derivedSourceId,parentSourceId) | 记录媒体、消息、摘要或工具投影的来源及所有权，依赖边为复合 PK。每个可出站对象保存 sourceId。摘要和衍生文件保留其全部父源。历史允许披露的 origin、范围与期限只保留审计事实，新请求重新求值。 |
 | model_profile(profileId) / mcp_server(serverId) | 端点 origin、非秘密配置、能力版本、keyAliasRef、enabled。模型表的可空 `temporaryApproval` 仅记录精确配置身份的摘要。短时 session ID、认证头、API Key、活投屏凭据禁止落入这些表。 |
+| memory_block(blockId) | 唯一 key、title、content、enabled、updatedAt。Room 7→8 自动迁移。新建与升级时各初始化两个空白区块。只有启用且非空的内容参加普通轮的有界上下文。 |
 | document_head(workspaceId,objectId) / name_slot(workspaceId,parentId,nameKey) | 仅用于自管工作区。head 存 generation, exists, blobHash?, parentId, nameKey。slot 存 slotGeneration, occupantId?。名称按该后端公开的大小写/规范化规则唯一，空槽和墓碑保留代际以识别删除再新建。 |
 | provider_receipt(directionToken) | 自管写后端的幂等回执。存 opId, expectedFingerprint, objectId, preGeneration, postGeneration, slotGeneration, postExists, postHash?。与 head/slot 的条件变更在同一事务完成。 |
 
@@ -75,7 +78,7 @@ D1 提供“应用自管工作区”。其内容只写入私有不可变 blob，
 普通轮目录为 `filesDir/drafts/{turnId}/{opId}/`。路径片段只接受本地生成的 ID，显示文件名只作元数据。候选文件先在同一私有文件系统写临时件，计算原始字节 SHA-256 与长度、flush/fsync、关闭、原子改名，再发布引用。在支持的私有文件系统同步父目录元数据。长期撤销数据保存在 `filesDir/blobs/sha256/{前两位}/{完整哈希}` 的不可变 blob。校验通过后才能用 Room 引用。崩溃遗留的未引用临时件按恢复屏障回收。
 
 1. **取基线。** ConditionalAtomic 在同一稳定快照取得 identity、generation、exists 与原始字节，读流计算 baseHash 并保存 baseBlob。若版本在读取期间变化就重取。新增记录经验证的“命名槽空闲”及槽位版本。ReadOnly/通用 SAF 只有读流时，记录本次读到的原始字节、哈希与时间，baseVersion=NULL，标记 ObservedBytes，可用于草稿和 Diff。另存必须选择经独立核验、允许创建新文件的目的地。只读根不能作为写入目标，ObservedBytes 不能用作原位 CAS 的依据。空文件有 SHA，缺席无 SHA。二进制、BOM、编码和换行均按原字节哈希。
-2. **做草稿。** 所有工具只改私有候选，记录 proposedHash/proposedBlob。重复改同一对象在本轮折叠为一个 base→final 操作。同轮建后删可折叠为 NoChange。文本在 L4-1 给旧/新行号、上下文、增删。识别不了编码则切二进制哈希视图。禁止靠重放 Diff 恢复原文。
+2. **暂存或写入。** `workspace.draft` 只改私有候选，记录 proposedHash/proposedBlob。`workspace.write` 仅在会话绑定的自管根内创建或更新最多 128 KiB 的 UTF-8 文件，并从同一事务写入前像、版本和回执。重复改同一对象在本轮折叠为一个 base→final 操作。同轮建后删可折叠为 NoChange。文本在 L4-1 给旧/新行号、上下文和增删。识别不了编码则切二进制哈希视图。禁止靠重放 Diff 恢复原文。
 3. **批次预检与确认。** 冻结 op 顺序、根、身份、base/proposed 哈希、代际与权限，生成 batch 及审批摘要。预检先列出已知冲突。确认后每项在锁内再次校验，按 ordinal 提交。本地锁仅协调 Noema 自己。每次调用 provider 前先在 Room 将对应 item 和 directionToken 置 Applying。
 4. **条件发布。** Replace 用“当前代际/身份/baseHash 都吻合 → 发布 proposedBlob”。Create 用“原命名槽及槽代际吻合且仍为空 → 创建”。Delete 用“原对象与代际吻合 → 原子留下有代际的墓碑”。自管仓可先落不可变 blob，再在单个 SQLite 事务中条件更新逻辑 head、命名槽版本和 operation-token 回执，其中任一失败整项回滚。所有常规编辑也须经过同一提交入口。
 5. **写后回读。** 以实际返回的 documentId/URI 打开已提交版本，重新算 SHA 和长度，或验证删除的墓碑及代际。只有验证与预期相符才记 AppliedVerified，保存 postVersion、postHash、实际身份与时间。Office 还须重开 OOXML 校验对象。若提交后外部又改过，登记“提交后已变化”和两份证据，不触发修正性覆盖。

@@ -86,7 +86,7 @@ internal sealed interface ArtifactPreviewContent {
     data class Slides(val pages: List<List<String>>) : ArtifactPreviewContent
     data class Document(val paragraphs: List<String>, val tables: List<List<List<String>>> = emptyList()) : ArtifactPreviewContent
     data class Workbook(val sheets: List<ArtifactSheet>) : ArtifactPreviewContent
-    data class Text(val text: String) : ArtifactPreviewContent
+    data class Text(val text: String, val html: Boolean = false, val truncated: Boolean = false) : ArtifactPreviewContent
     data class Image(val galleryId: String, val assetId: String) : ArtifactPreviewContent
     data object Binary : ArtifactPreviewContent
 }
@@ -279,12 +279,8 @@ internal fun ArtifactPreviewScreen(
                 }
                 is ArtifactPreviewContent.Text -> item {
                     NoemaSettingsGroup("文件预览") {
-                        Text(
-                            content.text.ifEmpty { "空文件" },
-                            Modifier.padding(NoemaSpacing.Content),
-                            style = NoemaTypography.Code,
-                            color = NoemaColors.Ink,
-                        )
+                        if (content.truncated) ArtifactHint("显示并复制前 512 KiB", Modifier.padding(NoemaSpacing.Medium))
+                        SourceFilePreview(model.title, content.text, content.html)
                     }
                 }
                 is ArtifactPreviewContent.Image -> item {

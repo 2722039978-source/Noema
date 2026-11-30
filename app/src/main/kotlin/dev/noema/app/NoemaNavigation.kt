@@ -39,6 +39,7 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
     val auditRequest = app.flavorHost.auditRequests.collectAsStateWithLifecycle()
     val taskRequest = app.taskForeground.openRequests.collectAsStateWithLifecycle()
     val coroutine = rememberCoroutineScope()
+    val context = LocalContext.current
     val images = remember(app) { app.artifactImages() }
     val conversationImages = remember(runtime) { runtime.imageLoader() }
     var workspaceOrigin by remember { mutableStateOf<NavBackStackEntry?>(null) }
@@ -84,6 +85,18 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
             cuaOrigin = navController.currentBackStackEntry?.visiblePage(navController)?.takeIf { it.isVisible() }
         }
         if (target == DeepLinkTarget.Home) newConversation() else navController.open(target)
+    }
+    val deleteConversation: suspend (String) -> Boolean = { id ->
+        val deleted = runtime.deleteConversation(id)
+        val current = navController.currentBackStackEntry
+        if (deleted && current?.destination?.hasRoute<DeepLinkTarget.Chat>() == true &&
+            current.toRoute<DeepLinkTarget.Chat>().conversationId == id) newConversation()
+        deleted
+    }
+    val activated: (Long?) -> Unit = { elapsed ->
+        if (elapsed != null) Toast.makeText(context, "连接成功 · $elapsed ms", Toast.LENGTH_SHORT).show()
+        back()
+        if (navController.currentDestination?.hasRoute<DeepLinkTarget.Connections>() == true) back()
     }
     LaunchedEffect(auditRequest.value) {
         auditRequest.value?.let { id ->
@@ -136,6 +149,9 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
                 onSelectModel = { id -> coroutine.launch { app.models.select(id) } },
                 onImage = images,
                 onOpenCuaCenter = navController.liveCuaEntry()?.let { { open(DeepLinkTarget.CuaCenter) } },
+                workspaceCapsule = { WorkspaceBindingCapsule(app.workspaces, app.workspaceAuthorization, page) { open(DeepLinkTarget.Workspaces) } },
+                onRenameConversation = runtime::renameConversation,
+                onDeleteConversation = deleteConversation,
             )
             RunApprovalDialog(state.value.conversation(null), runtime, null)
         }
@@ -164,6 +180,9 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
                 onResumeTurn = { turnId -> coroutine.launch { runtime.resumeVisible(target.conversationId, turnId, page) } },
                 onImage = images,
                 onOpenCuaCenter = navController.liveCuaEntry()?.let { { open(DeepLinkTarget.CuaCenter) } },
+                workspaceCapsule = { WorkspaceBindingCapsule(app.workspaces, app.workspaceAuthorization, page) { open(DeepLinkTarget.Workspaces) } },
+                onRenameConversation = runtime::renameConversation,
+                onDeleteConversation = deleteConversation,
                 onOpenCalendar = { turnId, eventRef ->
                     coroutine.launch {
                         if (!page.isVisible()) return@launch
@@ -194,10 +213,14 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
         composable<DeepLinkTarget.Workspaces> {
             AuthorizedWorkspaceList(app.workspaces, back) { open(DeepLinkTarget.WorkspaceFiles(it)) }
         }
+        composable<DeepLinkTarget.MemoryBlocks> {
+            MemoryBlocksRoute(app.memoryBlocks, back)
+        }
         composable<DeepLinkTarget.Connections> {
             val servers = app.mcp.settings.collectAsStateWithLifecycle(emptyList())
             ConnectionOverview(app, back, modelSettings = {
-                ModelSettingsContent(app.models, app.credentials) { open(DeepLinkTarget.ModelDetail(it)) }
+                ModelSettingsContent(app.models, app.credentials,
+                    onOpenModel = { open(DeepLinkTarget.ModelDetail(it)) }, onActivated = activated)
             }, mcpSettings = {
                 McpSettingsSection(servers.value, app.credentials, app.mcp::save, app.mcp::probe,
                     app.mcp::setEnabled, app.mcp::remove, app.mcp::credentialChanged)
@@ -226,6 +249,7 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
         composable<DeepLinkTarget.ModelDetail> { entry ->
             val target = entry.toRoute<DeepLinkTarget.ModelDetail>()
             ModelDetailRoute(target.profileId, app.models, app.credentials, state.value.draftEffort, back,
+                onTestedActivation = { activated(it) },
                 onProfileReplaced = { newId ->
                     navController.navigate(DeepLinkTarget.ModelDetail(newId)) {
                         popUpTo<DeepLinkTarget.ModelDetail> { inclusive = true }
@@ -272,6 +296,7 @@ private fun NavHostController.open(target: DeepLinkTarget) {
         is DeepLinkTarget.Chat,
         DeepLinkTarget.Library,
         DeepLinkTarget.Workspaces,
+        DeepLinkTarget.MemoryBlocks,
         DeepLinkTarget.Connections,
         is DeepLinkTarget.ArtifactPreview,
         is DeepLinkTarget.WorkspaceFiles,
