@@ -31,8 +31,8 @@ class CuaSafetyContractTest {
 
     @Test fun sensitiveSubtreesArePrunedBeforeReadingFields() {
         val flags = listOf(NodeSensitivity(isPassword = true), NodeSensitivity(sensitiveInput = true),
-            NodeSensitivity(accessibilityDataSensitive = true), NodeSensitivity(editable = true),
-            NodeSensitivity())
+            NodeSensitivity(accessibilityDataSensitive = true), NodeSensitivity(editable = true, knownPublic = true),
+            NodeSensitivity(unsafeAncestor = true, knownPublic = true), NodeSensitivity())
         for (flag in flags) {
             val node = UiNodeSnapshot.project(flag, publicFields = { error("read private fields") },
                 children = { error("visited private children") })

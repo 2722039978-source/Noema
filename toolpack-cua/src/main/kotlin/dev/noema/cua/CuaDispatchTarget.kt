@@ -1,10 +1,9 @@
 package dev.noema.cua
 
-/** The exact owner, window generation and node examined before requesting a local approval. */
+/** The observed target window is usable only in the same task and generation. */
 internal data class CuaDispatchTarget(
     val request: CuaStepRequest,
     val snapshot: UiTreeSnapshot,
-    val candidate: LocalWindow.Candidate,
 ) {
     fun matches(
         current: CuaSessionView, task: CuaTaskAuthorization?, phase: CuaPhase,
@@ -15,9 +14,4 @@ internal data class CuaDispatchTarget(
         snapshot.snapshotId == request.snapshotId && snapshot.windowVersion == windowVersion &&
         task?.owns(request.owner) == true && request.step.runId == request.owner.turn.runId && request.callerActive()
 
-    fun matchesWindow(packageName: String, windowId: Int, displayId: Int, expectedDisplay: Int, unobscured: Boolean): Boolean =
-        unobscured && packageName == snapshot.packageName && windowId == snapshot.windowId && displayId == expectedDisplay
-
-    fun matchesCandidate(fresh: LocalWindow.Candidate): Boolean = fresh.fingerprint == candidate.fingerprint &&
-        fresh.effective(request.action, request.forward) == candidate.effective(request.action, request.forward)
 }

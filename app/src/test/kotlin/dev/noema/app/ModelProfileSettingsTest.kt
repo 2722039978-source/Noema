@@ -15,8 +15,7 @@ class ModelProfileSettingsTest {
     fun presetsFillVerifiedCapabilitiesAndConservativeEditableBudgets() {
         val examples = mapOf(
             ModelProvider.DeepSeek to mapOf("deepseek-flash" to true, "deepseek-v4-pro" to false),
-            ModelProvider.OpenAi to mapOf("gpt-6.2-sol" to true, "gpt-5.4" to true),
-            ModelProvider.Anthropic to mapOf("claude-sonnet-5-5" to true, "claude-sonnet-4-6" to true),
+            ModelProvider.OpenAi to mapOf("gpt-5.4-mini" to true, "gpt-5.4" to true, "gpt-6.2-sol" to true, "gpt-6.2-astra" to true),
         )
         for ((provider, models) in examples) {
             assertEquals(models.keys.toList(), provider.presetIds)
@@ -38,13 +37,34 @@ class ModelProfileSettingsTest {
                 assertEquals(false, reduced.editDraft().supportsImages)
             }
         }
+        assertEquals("deepseek-flash", ModelProvider.DeepSeek.defaultDraft().modelId)
+        assertEquals("gpt-5.4-mini", ModelProvider.OpenAi.defaultDraft().modelId)
         val noVision = ModelProvider.DeepSeek.defaultDraft("deepseek-v4-pro").copy(supportsImages = true)
         assertTrue(noVision.validated() is ModelDraftValidation.Invalid)
-        val beyondContext = ModelProvider.OpenAi.defaultDraft().copy(window = "1050001")
+        val beyondContext = ModelProvider.OpenAi.defaultDraft().copy(window = "400001")
         assertTrue(beyondContext.validated() is ModelDraftValidation.Invalid)
         val invalidNumber = ModelProvider.OpenAi.defaultDraft().copy(window = "no-budget")
         assertTrue(invalidNumber.validated() is ModelDraftValidation.Invalid)
         assertTrue(invalidNumber.copy(window = "").validated() is ModelDraftValidation.Invalid)
+    }
+
+    @Test
+    fun officialModelLimitsRejectValuesPastTheirIndividualCatalogCeilings() {
+        val models = listOf(
+            CatalogExample(ModelProvider.DeepSeek, "deepseek-flash", 1_048_576, 393_216),
+            CatalogExample(ModelProvider.DeepSeek, "deepseek-v4-pro", 1_048_576, 393_216),
+            CatalogExample(ModelProvider.OpenAi, "gpt-5.4-mini", 400_000, 128_000),
+            CatalogExample(ModelProvider.OpenAi, "gpt-5.4", 1_050_000, 128_000),
+            CatalogExample(ModelProvider.OpenAi, "gpt-6.2-sol", 1_050_000, 128_000),
+            CatalogExample(ModelProvider.OpenAi, "gpt-6.2-astra", 1_050_000, 128_000),
+        )
+        for ((provider, id, window, output) in models) {
+            val draft = provider.defaultDraft(id).copy(window = window.toString(), output = output.toString())
+            assertEquals(window, profile(draft).windowTokens)
+            assertEquals(output, profile(draft).outputTokens)
+            assertTrue(draft.copy(window = (window + 1).toString()).validated() is ModelDraftValidation.Invalid)
+            assertTrue(draft.copy(output = (output + 1).toString()).validated() is ModelDraftValidation.Invalid)
+        }
     }
 
     @Test
@@ -53,9 +73,8 @@ class ModelProfileSettingsTest {
         assertEquals("https://api.openai.com/v1/responses", profile(openAi.copy(apiBase = "https://API.openai.com:443/v1/")).endpoint)
         assertTrue(openAi.copy(apiBase = "https://relay.example/v1/responses").validated() is ModelDraftValidation.Invalid)
         assertTrue(openAi.copy(apiBase = "https://api.openai.com/other/responses").validated() is ModelDraftValidation.Invalid)
-        val anthropic = ModelProvider.Anthropic.defaultDraft()
-        assertEquals("https://api.anthropic.com/v1/messages", profile(anthropic.copy(apiBase = "https://api.anthropic.com/")).endpoint)
-        assertTrue(anthropic.copy(apiBase = "https://api.anthropic.com/v1/messages?key=value").validated() is ModelDraftValidation.Invalid)
+        assertTrue(ModelProvider.CompatibleChat.defaultDraft("a-model").copy(apiBase = "https://api.anthropic.com/v1").validated()
+            is ModelDraftValidation.Invalid)
     }
 
     @Test
@@ -79,7 +98,7 @@ class ModelProfileSettingsTest {
 
     @Test
     fun modelDiscoveryAllowsAnEmptyModelIdButStillRequiresTheExactHttpsDestination() {
-        for (provider in listOf(ModelProvider.DeepSeek, ModelProvider.OpenAi, ModelProvider.Anthropic)) {
+        for (provider in listOf(ModelProvider.DeepSeek, ModelProvider.OpenAi)) {
             assertEquals(provider.officialEndpoint, provider.defaultDraft().discoveryProfile()?.endpoint.toString())
         }
         val relay = ModelProvider.CompatibleChat.defaultDraft().copy(apiBase = "https://gateway.example/team/v1/")
@@ -100,6 +119,13 @@ class ModelProfileSettingsTest {
         assertFalse(legacy.editDraft().supportsImages)
         assertEquals(false, profile(legacy.editDraft()).capabilities()?.supportsImages)
 
+        val previousMini = legacy.copy(modelId = "gpt-5.4-mini", windowTokens = 200_000,
+            capabilityVersion = "configured-1", reasoningMode = "EndpointDefault", supportsTools = false)
+        assertEquals(EffectiveReasoning.EndpointDefault, previousMini.capabilities()?.effective(ReasoningEffort(1f)))
+        assertEquals(false, previousMini.capabilities()?.supportsImages)
+        assertEquals(false, previousMini.capabilities()?.supportsTools)
+        assertEquals(EffectiveReasoning.OpenAiEffort("xhigh"), profile(previousMini.editDraft()).capabilities()?.effective(ReasoningEffort(1f)))
+
         val unknownProvider = legacy.copy(provider = "UnknownProtocol", supportsTools = true, supportsImages = true)
         assertNull(unknownProvider.capabilities())
         val recovery = unknownProvider.editDraft()
@@ -117,17 +143,12 @@ class ModelProfileSettingsTest {
         assertEquals(EffectiveReasoning.OpenAiEffort("xhigh"),
             openAi.capabilities()?.effective(ReasoningEffort(1f)))
         assertNull(openAi.copy(endpoint = "https://other.example/v1/responses", origin = "https://other.example").capabilities())
-        assertNull(openAi.copy(reasoningMode = ModelReasoningMode.AnthropicAdaptive.name).capabilities())
+        assertNull(openAi.copy(reasoningMode = "AnthropicAdaptive").capabilities())
 
         val deepSeek = profile(ModelProfileDraft(ModelProvider.DeepSeek, "deepseek-flash"))
         assertEquals("https://api.deepseek.com/chat/completions", deepSeek.endpoint)
         assertEquals(EffectiveReasoning.DeepSeekThinking(true, "max"),
             deepSeek.capabilities()?.effective(ReasoningEffort(1f)))
-
-        val claude = profile(ModelProfileDraft(ModelProvider.Anthropic, "claude-sonnet-5-5"))
-        assertEquals("https://api.anthropic.com/v1/messages", claude.endpoint)
-        assertEquals(EffectiveReasoning.AnthropicAdaptive("max"),
-            claude.capabilities()?.effective(ReasoningEffort(1f)))
     }
 
     @Test
@@ -151,6 +172,19 @@ class ModelProfileSettingsTest {
     }
 
     @Test
+    fun onlyRecognizedGptModelsOnCompatibleResponsesDeclareReasoningForTheSetupProbe() {
+        val relay = "https://gateway.example/v1"
+        val model = ModelProvider.CompatibleResponses.defaultDraft("gpt-5.4-mini").copy(apiBase = relay)
+        val caps = requireNotNull(profile(model).capabilities())
+        assertEquals(EffectiveReasoning.EndpointDefault, caps.effective(ReasoningEffort(0f)))
+        assertEquals(EffectiveReasoning.OpenAiEffort("low"), caps.forSetupProbe(model.provider).effective(ReasoningEffort(0f)))
+        for (draft in listOf(model.copy(modelId = "other-model"), model.copy(provider = ModelProvider.CompatibleChat))) {
+            val declared = requireNotNull(profile(draft).capabilities()).forSetupProbe(draft.provider)
+            assertEquals(EffectiveReasoning.EndpointDefault, declared.effective(ReasoningEffort(0f)))
+        }
+    }
+
+    @Test
     fun deepSeekNormalizesOnlyExactOfficialLegacyPathsAndExplainsRetiredIds() {
         val draft = ModelProfileDraft(ModelProvider.DeepSeek)
         for (path in listOf("", "/", "/v1", "/v1/chat/completions", "/chat/completions")) {
@@ -165,6 +199,10 @@ class ModelProfileSettingsTest {
         for (id in listOf("deepseek-chat", "deepseek-reasoner")) {
             val invalid = draft.copy(modelId = id).validated() as ModelDraftValidation.Invalid
             assertTrue(invalid.message.contains("deepseek-flash") && invalid.message.contains("deepseek-v4-pro"))
+            for (provider in listOf(ModelProvider.CompatibleChat, ModelProvider.CompatibleResponses)) {
+                val relay = provider.defaultDraft(id).copy(apiBase = "https://gateway.example/v1")
+                assertEquals(id, profile(relay).modelId)
+            }
         }
     }
 
@@ -196,15 +234,22 @@ class ModelProfileSettingsTest {
     }
 
     @Test
-    fun legacyAnthropicManualBudgetAndUnknownModelHaveDistinctCapabilities() {
-        val manual = ModelProfileDraft(
-            ModelProvider.Anthropic, "claude-sonnet-4-6", output = "8192", manualThinking = true,
-        )
-        val known = profile(manual)
-        assertEquals(EffectiveReasoning.AnthropicBudget(4096), known.capabilities()?.effective(ReasoningEffort(.5f)))
-        assertTrue(manual.copy(output = "2047").validated() is ModelDraftValidation.Invalid)
-        assertTrue(manual.copy(output = "128001").validated() is ModelDraftValidation.Invalid)
+    fun aSavedAnthropicProfileCanBeReconfiguredWithoutRedirectingItsKey() {
+        val legacy = profile(ModelProvider.OpenAi.defaultDraft()).copy(provider = "Anthropic",
+            modelId = "claude-sonnet-4-6", endpoint = "https://api.anthropic.com/v1/messages",
+            origin = "https://api.anthropic.com", reasoningMode = "AnthropicManual")
+        assertNull(legacy.capabilities())
+        val draft = legacy.editDraft()
+        assertEquals(ModelProvider.CompatibleChat, draft.provider)
+        assertEquals("", draft.apiBase)
+        assertTrue(draft.validated() is ModelDraftValidation.Invalid)
+        val replacement = (draft.copy(apiBase = "https://gateway.example/v1").prepareSave(legacy) as ModelDraftValidation.Valid).profile
+        assertFalse(legacy.profileId == replacement.profileId)
+        assertEquals("https://gateway.example/v1/chat/completions", replacement.endpoint)
+    }
 
+    @Test
+    fun manuallyConfiguredOfficialModelUsesEndpointReasoningDefault() {
         val unknown = ModelProfileDraft(ModelProvider.OpenAi, "model-not-pinned", window = "65536")
         assertEquals(EffectiveReasoning.EndpointDefault, profile(unknown).capabilities()?.effective(ReasoningEffort(1f)))
         assertTrue(unknown.copy(window = "", output = "4000").validated() is ModelDraftValidation.Invalid)
@@ -212,4 +257,6 @@ class ModelProfileSettingsTest {
 
     private fun profile(draft: ModelProfileDraft) =
         (draft.validated(profileId = "profile-1", revision = "revision-1", updatedAt = 1) as ModelDraftValidation.Valid).profile
+
+    private data class CatalogExample(val provider: ModelProvider, val id: String, val window: Int, val output: Int)
 }

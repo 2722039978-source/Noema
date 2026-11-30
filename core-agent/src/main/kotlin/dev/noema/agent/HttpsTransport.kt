@@ -6,6 +6,7 @@ import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.CookieJar
 import okhttp3.EventListener
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -33,13 +34,21 @@ class HttpsTransport(base: OkHttpClient? = null) {
         .readTimeout(90, TimeUnit.SECONDS)
         .build()
 
-    suspend fun newCall(request: Request, observer: EventListener = EventListener.NONE): Call = withContext(Dispatchers.IO) {
+    suspend fun newCall(request: Request, observer: EventListener = EventListener.NONE): Call =
+        newCall(request, observer, null)
+
+    internal suspend fun newCall(request: Request, networkInterceptor: Interceptor): Call =
+        newCall(request, EventListener.NONE, networkInterceptor)
+
+    private suspend fun newCall(request: Request, observer: EventListener, networkInterceptor: Interceptor?): Call = withContext(Dispatchers.IO) {
         require(request.url.isHttps && request.body?.isOneShot() != false)
         val selector = configuredSelector ?: ProxySelector.getDefault()
         // Honor the OS preference, including explicit bypasses. Pin that route for the call so an
         // offered DIRECT fallback or an old pooled direct connection cannot bypass a chosen proxy.
         val route = selector?.select(request.url.toUri())?.firstOrNull() ?: Proxy.NO_PROXY
-        client.newBuilder().proxy(route).eventListener(observer).build().newCall(request)
+        val routedClient = client.newBuilder().proxy(route).eventListener(observer)
+        networkInterceptor?.let(routedClient::addNetworkInterceptor)
+        routedClient.build().newCall(request)
     }
 }
 

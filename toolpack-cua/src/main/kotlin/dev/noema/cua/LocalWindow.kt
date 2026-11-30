@@ -1,0 +1,264 @@
+package dev.noema.cua
+
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
+import dev.noema.skills.CuaActionClass
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.UUID
+
+internal class LocalWindow(
+    private val root: AccessibilityNodeInfo,
+    val packageName: String,
+    val windowId: Int,
+    val displayId: Int,
+    val bounds: Rect,
+    val unobscured: Boolean,
+    val coverage: List<NodeBounds> = emptyList(),
+) {
+    data class Candidate(
+        val path: List<Int>,
+        val identity: String,
+        val semanticKey: String,
+        val fingerprint: String,
+        val label: String,
+        val role: CuaNodeRole,
+        val bounds: NodeBounds?,
+        val clickable: Boolean,
+        val editable: Boolean,
+        val focused: Boolean,
+        val scrollDirections: Set<CuaSwipeDirection>,
+        val hazard: CuaActionClass?,
+    )
+
+    data class Collection(
+        val snapshot: UiTreeSnapshot,
+        val candidates: Map<String, Candidate>,
+        val hitCandidates: List<Candidate>,
+        val masked: List<CuaMaskedRegion>,
+        val redactedCount: Int,
+        val proofComplete: Boolean,
+        val screenHazard: CuaActionClass?,
+    ) {
+        fun rebound(expected: Candidate): String? {
+            val node = hitCandidates.singleOrNull { it.semanticKey == expected.semanticKey } ?: return null
+            return candidates.entries.firstOrNull { it.value === node }?.key
+        }
+    }
+
+    fun collect(sessionId: String, epoch: Long, windowVersion: Long, budgetMs: Long = COLLECTION_BUDGET_MS): Collection {
+        val candidates = linkedMapOf<String, Candidate>()
+        val hitCandidates = mutableListOf<Candidate>()
+        val masked = mutableListOf<CuaMaskedRegion>()
+        val seen = mutableSetOf<AccessibilityNodeInfo>()
+        var visibleRows = 0
+        var redacted = 0
+        var complete = true
+        var truncated = false
+        var screenHazard: CuaActionClass? = null
+        val deadline = SystemClock.uptimeMillis() + budgetMs
+
+        fun redacted(rectangle: NodeBounds?, path: List<Int>, sensitive: Boolean, emit: Boolean): UiNodeSnapshot? {
+            redacted++
+            if (rectangle != null) masked.add(CuaMaskedRegion(rectangle, path, sensitive))
+            else complete = false
+            return if (emit) UiNodeSnapshot.Redacted else null
+        }
+
+        fun visit(
+            node: AccessibilityNodeInfo, path: List<Int>, parents: String, parentHazard: CuaActionClass?,
+        ): UiNodeSnapshot? {
+            if (!seen.add(node)) return null
+            if (!node.isVisibleToUser) return null
+            val emit = visibleRows < MAX_PUBLIC_ROWS
+            if (emit) visibleRows++ else truncated = true
+            val rectangle = node.clippedBounds()
+            if (!hasOwner(node)) return redacted(rectangle, path, true, emit)
+            val metadata = node.metadata()
+            val role = CuaNodePolicy.role(metadata)
+            val resource = metadata.resourceName?.substringAfterLast('/')
+            val metadataHazard = CuaNodePolicy.hazard(resource, metadata.className)
+            fun rememberScreenHazard(hazard: CuaActionClass?) {
+                if (screenHazard == null && hazard in screenWideHazards &&
+                    (role == CuaNodeRole.Container || role == CuaNodeRole.Text || CuaNodePolicy.isCredential(resource))
+                ) screenHazard = hazard
+            }
+            rememberScreenHazard(metadataHazard)
+            val sensitivity = CuaNodePolicy.sensitivity(metadata)
+            if (sensitivity.redacted) {
+                val private = sensitivity.isPassword || sensitivity.sensitiveInput || sensitivity.accessibilityDataSensitive
+                return redacted(rectangle, path, private, emit)
+            }
+            val target = candidate(node, path, parents, metadata, rectangle, parentHazard, ::rememberScreenHazard)
+                ?: return redacted(rectangle, path, true, emit)
+            if (metadata.clickable || metadata.scrollable || metadata.editable || metadata.checkable) {
+                if (rectangle == null) complete = false
+                else if (!node.isEnabled) masked.add(CuaMaskedRegion(rectangle, path, false))
+            }
+            hitCandidates.add(target)
+            val fields = if (emit) {
+                val ref = "n" + (candidates.size + 1)
+                candidates[ref] = target
+                PublicNodeFields(ref, target.role.name, target.label, rectangle, target.clickable,
+                    target.scrollDirections.isNotEmpty(), target.editable, target.hazard != null)
+            } else null
+            val children = buildList {
+                val count = node.childCount
+                for (i in 0 until count) {
+                    if (seen.size >= MAX_SCAN_NODES || path.size + 1 >= MAX_DEPTH || SystemClock.uptimeMillis() >= deadline) {
+                        complete = false
+                        break
+                    }
+                    val child = node.getChild(i)
+                    if (child == null) {
+                        complete = false
+                        continue
+                    }
+                    if (child in seen) {
+                        child.release()
+                        continue
+                    }
+                    visit(child, path + i, target.identity, target.hazard)?.let(::add)
+                }
+            }
+            return fields?.let { UiNodeSnapshot.Visible(it, Collections.unmodifiableList(children)) }
+        }
+
+        try {
+            val roots = listOfNotNull(visit(root, emptyList(), "", null))
+            val snapshot = UiTreeSnapshot(UUID.randomUUID().toString(), sessionId, epoch, packageName, windowId,
+                windowVersion, Collections.unmodifiableList(roots), truncated || !complete, bounds.toNodeBounds())
+            return Collection(snapshot, candidates.toMap(), hitCandidates.toList(), masked.toList(), redacted, complete, screenHazard)
+        } finally {
+            seen.filterNot { it === root }.forEach { it.release() }
+        }
+    }
+
+    fun setText(expected: Candidate, text: String): Boolean = withFreshCandidate(expected) { target, node ->
+        target.editable && target.focused && node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        })
+    }
+
+    private fun withFreshCandidate(expected: Candidate, use: (Candidate, AccessibilityNodeInfo) -> Boolean): Boolean {
+        fun visit(node: AccessibilityNodeInfo, depth: Int, parents: String, parentHazard: CuaActionClass?): Boolean {
+            if (!hasOwner(node) || !node.isVisibleToUser) return false
+            val metadata = node.metadata()
+            if (CuaNodePolicy.sensitivity(metadata).redacted) return false
+            val current = candidate(node, expected.path.take(depth), parents, metadata, node.clippedBounds(), parentHazard)
+                ?: return false
+            if (depth == expected.path.size) {
+                return current.fingerprint == expected.fingerprint && current.hazard == null && use(current, node)
+            }
+            val index = expected.path[depth]
+            if (index !in 0 until node.childCount) return false
+            val child = node.getChild(index) ?: return false
+            try {
+                return visit(child, depth + 1, current.identity, current.hazard)
+            } finally {
+                child.release()
+            }
+        }
+        return root.refresh() && visit(root, 0, "", null)
+    }
+
+    private fun candidate(
+        node: AccessibilityNodeInfo, path: List<Int>, parents: String, metadata: CuaNodeMetadata,
+        rectangle: NodeBounds?, parentHazard: CuaActionClass?,
+        inspectHazard: (CuaActionClass?) -> Unit = {},
+    ): Candidate? {
+        val role = CuaNodePolicy.role(metadata) ?: return null
+        // Editable values stay private. Structural nodes do not contribute merged text.
+        val rawHint = if (metadata.editable) node.hintText else null
+        val rawDescription = if (!metadata.editable && !metadata.hasChildren) node.contentDescription else null
+        val rawText = if (!metadata.hasChildren && role !in setOf(CuaNodeRole.Container, CuaNodeRole.ScrollArea, CuaNodeRole.Input))
+            node.text else null
+        val resource = metadata.resourceName?.substringAfterLast('/')
+        val customActions = if (!metadata.hasChildren && (role == CuaNodeRole.Action || metadata.editable || metadata.scrollable))
+            node.actionList.mapNotNull { CuaNodePolicy.boundedText(it.label) } else emptyList()
+        val ownHazard = CuaNodePolicy.hazard(resource, metadata.className, CuaNodePolicy.boundedText(rawDescription),
+            CuaNodePolicy.boundedText(rawText), CuaNodePolicy.boundedText(rawHint), *customActions.toTypedArray())
+        inspectHazard(ownHazard)
+        val hazard = ownHazard ?: parentHazard
+        val hint = CuaNodePolicy.label(rawHint) ?: return null
+        val description = CuaNodePolicy.label(rawDescription) ?: return null
+        val text = CuaNodePolicy.label(rawText) ?: return null
+        val label = listOf(hint, description, text).firstOrNull(String::isNotBlank)
+            ?: if (metadata.editable) CuaNodePolicy.fieldLabel(resource) else ""
+        if (customActions.any(CuaNodePolicy::isCredential)) return null
+        val identity = hash(parents, node.hashCode(), path, metadata.className, resource)
+        val semanticKey = hash(identity, role, hint, label, hazard, metadata.inputType)
+        val enabled = rectangle != null && node.isEnabled
+        val directions = if (enabled && metadata.scrollable) node.scrollDirections() else emptySet()
+        val editable = enabled && metadata.editable && metadata.canSetText
+        val fingerprint = hash(semanticKey, rectangle, description, text, enabled,
+            metadata.clickable, editable, directions)
+        return Candidate(path, identity, semanticKey, fingerprint, label, role, rectangle, enabled && metadata.clickable,
+            editable, node.isFocused, directions, hazard)
+    }
+
+    private fun hasOwner(node: AccessibilityNodeInfo) =
+        node.windowId == windowId && node.packageName?.toString() == packageName
+
+    private fun AccessibilityNodeInfo.metadata(): CuaNodeMetadata {
+        val actionIds = actionList.mapTo(mutableSetOf()) { it.id }
+        val editable = isEditable || AccessibilityNodeInfo.ACTION_SET_TEXT in actionIds
+        return CuaNodeMetadata(
+            className?.toString(), viewIdResourceName, inputType, isPassword,
+            Build.VERSION.SDK_INT >= 34 && isAccessibilityDataSensitive, editable,
+            isVisibleToUser, isClickable || AccessibilityNodeInfo.ACTION_CLICK in actionIds,
+            isScrollable, isCheckable, movementGranularities != 0 || (Build.VERSION.SDK_INT >= 28 && isHeading),
+            AccessibilityNodeInfo.ACTION_SET_TEXT in actionIds, childCount != 0,
+        )
+    }
+
+    private fun AccessibilityNodeInfo.clippedBounds(): NodeBounds? {
+        val rectangle = Rect().also(::getBoundsInScreen)
+        return if (rectangle.intersect(bounds)) rectangle.toNodeBounds() else null
+    }
+
+    private fun AccessibilityNodeInfo.scrollDirections(): Set<CuaSwipeDirection> = buildSet {
+        val actionIds = actionList.mapTo(mutableSetOf()) { it.id }
+        val vertical = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id in actionIds ||
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id in actionIds
+        val horizontal = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id in actionIds ||
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id in actionIds ||
+            className?.toString()?.contains("Horizontal") == true
+        val forward = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD in actionIds
+        val backward = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD in actionIds
+        if (AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id in actionIds || (forward && !horizontal)) add(CuaSwipeDirection.Up)
+        if (AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id in actionIds || (backward && !horizontal)) add(CuaSwipeDirection.Down)
+        if (AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id in actionIds || (forward && horizontal && !vertical)) add(CuaSwipeDirection.Left)
+        if (AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id in actionIds || (backward && horizontal && !vertical)) add(CuaSwipeDirection.Right)
+    }
+
+    private fun hash(vararg fields: Any?): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        for (field in fields) {
+            val value = field.toString()
+            digest.update(value.length.toString().toByteArray(Charsets.UTF_8))
+            digest.update(0)
+            digest.update(value.toByteArray(Charsets.UTF_8))
+        }
+        val bytes = digest.digest()
+        return buildString(bytes.size * 2) {
+            for (byte in bytes) {
+                val value = byte.toInt() and 0xff
+                append(HEX[value ushr 4])
+                append(HEX[value and 15])
+            }
+        }
+    }
+
+    private companion object {
+        const val MAX_PUBLIC_ROWS = 120
+        const val MAX_SCAN_NODES = 320
+        const val MAX_DEPTH = 24
+        const val COLLECTION_BUDGET_MS = 120L
+        const val HEX = "0123456789abcdef"
+        val screenWideHazards = setOf(CuaActionClass.Pay, CuaActionClass.Transfer, CuaActionClass.GrantSensitivePermission)
+    }
+}

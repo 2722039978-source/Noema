@@ -75,8 +75,8 @@ class NoemaApplication : Application() {
             workspaceSession = { turn, root, current -> workspaces.access(turn, setOf(root.workspaceId), root, current) },
             workspaceAuthorization = workspaceAuthorization, readMemory = memoryBlocks::enabled,
             verifyWorkspaceSource = workspaces::verifiesSource,
-            onVisibleTurnRegistered = { page, turn -> flavorHost.bindVisibleTurn(page, turn) },
-            onPersistentTurnSettled = { turn -> flavorHost.finishCuaTurn(turn) },
+            onVisibleTurnRegistered = { page, turn, profile -> flavorHost.bindVisibleTurn(page, turn, profile) },
+            onPersistentTurnSettled = { turn, delivered -> flavorHost.finishCuaTurn(turn, delivered) },
         ).also { runtime ->
             runtime.followModels(models.profiles.combine(modelSettingsGeneration) { rows, _ ->
                 rows.mapNotNull { row ->

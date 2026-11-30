@@ -36,7 +36,6 @@ import kotlinx.coroutines.launch
 internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime, onOpenTemporary: () -> Unit) {
     val navController = rememberNavController()
     val state = runtime.state.collectAsStateWithLifecycle()
-    val auditRequest = app.flavorHost.auditRequests.collectAsStateWithLifecycle()
     val taskRequest = app.taskForeground.openRequests.collectAsStateWithLifecycle()
     val coroutine = rememberCoroutineScope()
     val context = LocalContext.current
@@ -97,12 +96,6 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
         if (elapsed != null) Toast.makeText(context, "连接成功 · $elapsed ms", Toast.LENGTH_SHORT).show()
         back()
         if (navController.currentDestination?.hasRoute<DeepLinkTarget.Connections>() == true) back()
-    }
-    LaunchedEffect(auditRequest.value) {
-        auditRequest.value?.let { id ->
-            open(DeepLinkTarget.NodeAudit(id))
-            app.flavorHost.consumeAudit(id)
-        }
     }
     LaunchedEffect(taskRequest.value) {
         taskRequest.value?.let { id ->

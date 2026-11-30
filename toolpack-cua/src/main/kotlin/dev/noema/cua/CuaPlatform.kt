@@ -5,8 +5,8 @@ import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -44,27 +44,23 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
     fun notificationVisible(): Boolean = runCatching { notifications?.activeNotifications?.any { it.id == NOTIFICATION_ID } == true }
         .getOrDefault(false)
 
-    fun showStop(sessionId: String, approvalId: String? = null): Boolean {
+    fun showStop(sessionId: String): Boolean {
         val manager = notifications ?: return false
         if (!notificationsAvailable()) return false
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED) return false
         val action = Notification.Action.Builder(null, "停止", CuaRuntime.stopPendingIntent(context, sessionId)).build()
-        val pendingApproval = approvalId?.let { id -> CuaRuntime.approvalIntent(context, id) }
-        val builder = Notification.Builder(context, CHANNEL_ID)
+        val notice = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(icon)
-            .setContentTitle("Noema 读屏中")
-            .setContentText(if (pendingApproval != null) "请在 Noema 审批，或停止读屏" else "读屏已开启，点击停止可立即关闸")
+            .setContentTitle("Noema 读屏与操控")
+            .setContentText("点击停止可立即结束当前操控任务")
             .setLocalOnly(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .addAction(action)
-        if (pendingApproval != null) {
-            val pending = PendingIntent.getActivity(context, 0, pendingApproval, PendingIntent.FLAG_IMMUTABLE)
-            builder.addAction(Notification.Action.Builder(null, "查看审批", pending).build()).setContentIntent(pending)
-        }
-        return runCatching { manager.notify(NOTIFICATION_ID, builder.build()) }.isSuccess
+            .build()
+        return runCatching { manager.notify(NOTIFICATION_ID, notice) }.isSuccess
     }
 
     fun dismiss() { notifications?.cancel(NOTIFICATION_ID) }
@@ -74,6 +70,18 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
         val label = runCatching { candidate.label().toString() }.getOrDefault(name)
         CuaEligibleTarget(name, label.filterNot(Char::isISOControl).take(60).ifBlank { name })
     }.sortedBy(CuaEligibleTarget::label)
+
+    @Suppress("DEPRECATION") // The integer-flags overload is used before API 33.
+    fun launchIntent(target: InstalledTarget): Intent? = runCatching {
+        val manager = context.packageManager
+        val component = packageManagerCandidates(target.packageName, Process.myUserHandle()).firstOrNull()?.component ?: return null
+        if (component.packageName != target.packageName) return null
+        val info = if (Build.VERSION.SDK_INT >= 33) manager.getActivityInfo(component, PackageManager.ComponentInfoFlags.of(0))
+            else manager.getActivityInfo(component, 0)
+        if (!info.enabled || !info.exported || info.applicationInfo.uid != target.uid) return null
+        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(component)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+    }.getOrNull()
 
     @Suppress("DEPRECATION") // API 26–27 can only query GET_SIGNATURES, and API 28–32 use int flags.
     fun targetIdentity(packageName: String): InstalledTarget? = runCatching {
@@ -89,7 +97,9 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
         InstalledTarget(packageName, app.uid, info.lastUpdateTime, signers.toSet())
     }.getOrNull()
 
-    private data class LauncherCandidate(val application: ApplicationInfo, val label: () -> CharSequence)
+    private data class LauncherCandidate(
+        val application: ApplicationInfo, val component: ComponentName, val label: () -> CharSequence,
+    )
 
     private fun ownerCandidates(
         packageName: String? = null,
@@ -97,11 +107,13 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
     ): List<LauncherCandidate> {
         val owner = Process.myUserHandle()
         val launcher = launcherApps
+        val declared = packageManagerCandidates(packageName, owner)
+        val launchers = declared.mapTo(mutableSetOf()) { it.component }
         val primary = launcherActivities(packageName, owner).mapNotNull { activity ->
             val app = activity.applicationInfo
             if (activity.user == owner && app.packageName == activity.componentName.packageName &&
-                eligibleApplication(app, owner, packageName)
-            ) LauncherCandidate(app) { activity.label } else null
+                eligibleApplication(app, owner, packageName) && activity.componentName in launchers
+            ) LauncherCandidate(app, activity.componentName) { activity.label } else null
         }
         val profiles = runCatching { launcher?.profiles }.getOrNull()
             ?: context.getSystemService(UserManager::class.java)?.let { users ->
@@ -112,7 +124,7 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
             launcherActivities(packageName, profile).filter { it.user == profile }.map { it.componentName.packageName }
         }.toSet()
         // Accessibility identifies a package, while matching apps across profiles can expose different content.
-        return selectCuaTargets(primary, { packageManagerCandidates(packageName, owner) },
+        return selectCuaTargets(primary, { declared },
             packageName = { it.application.packageName }) { name ->
             name in otherLaunchers || otherProfiles.any { profile ->
                 if (launcher == null) requireProfileCheck
@@ -137,7 +149,7 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
             val app = activity.applicationInfo ?: return@mapNotNull null
             if (activity.enabled && activity.exported && activity.packageName == app.packageName &&
                 eligibleApplication(app, owner, packageName)
-            ) LauncherCandidate(app) { result.loadLabel(manager) } else null
+            ) LauncherCandidate(app, ComponentName(activity.packageName, activity.name)) { result.loadLabel(manager) } else null
         }
     }
 
@@ -162,19 +174,29 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
             (packageName == null || app.packageName == packageName) &&
             UserHandle.getUserHandleForUid(app.uid) == owner && eligibleName(context, app.packageName)
 
-    private fun eligibleName(context: Context, pkg: String): Boolean {
-        val normalName = pkg.length in 3..200 && pkg.matches(Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+"))
-        return normalName && pkg != context.packageName && pkg !in excludedPackages && !pkg.startsWith("com.android.inputmethod")
-    }
+    private fun eligibleName(context: Context, pkg: String): Boolean = CuaTargetPackagePolicy.allows(context.packageName, pkg)
 
     companion object {
         private const val CHANNEL_ID = "noema_cua_stop"
         private const val NOTIFICATION_ID = 5416
-        private val excludedPackages = setOf("android", "com.android.systemui", "com.android.settings",
-            "com.android.permissioncontroller", "com.google.android.permissioncontroller", "com.android.documentsui",
-            "com.google.android.documentsui", "com.google.android.packageinstaller", "com.android.packageinstaller",
-            "com.bitwarden.android", "com.agilebits.onepassword", "com.x8bit.bitwarden")
     }
+}
+
+internal object CuaTargetPackagePolicy {
+    private val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+")
+    private val protectedSegment = Regex(
+        "(?:^|\\.)(?:settings|systemui|permissioncontroller|packageinstaller|documentsui|devicepolicy|inputmethod|" +
+            "credentialmanager|passwordmanager|launcher[0-9]*)(?:\\.|$)",
+    )
+    private val protectedPackages = setOf(
+        "com.android.keychain", "com.google.android.gms", "com.google.android.gsf",
+        "com.bitwarden.android", "com.x8bit.bitwarden", "com.agilebits.onepassword", "com.onepassword.android",
+        "com.lastpass.lpandroid", "com.dashlane", "com.kunzisoft.keepass.free", "com.microsoft.aad.authenticator",
+        "com.google.android.apps.authenticator2", "com.google.android.apps.walletnfcrel", "com.alipay.mobile.alipay",
+    )
+
+    fun allows(host: String, candidate: String): Boolean = candidate != host && candidate.length in 3..200 &&
+        packagePattern.matches(candidate) && candidate !in protectedPackages && !protectedSegment.containsMatchIn(candidate)
 }
 
 internal fun <App> selectCuaTargets(
@@ -197,4 +219,3 @@ class CuaStopReceiver : BroadcastReceiver() {
 }
 
 internal const val CUA_STOP_ACTION = "dev.noema.cua.STOP"
-internal const val CUA_APPROVAL_ACTION = "dev.noema.cua.APPROVAL"

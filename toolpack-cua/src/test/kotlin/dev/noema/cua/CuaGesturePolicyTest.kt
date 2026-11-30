@@ -1,0 +1,102 @@
+package dev.noema.cua
+
+import dev.noema.skills.CuaActionClass
+import org.junit.Assert.*
+import org.junit.Test
+
+class CuaGesturePolicyTest {
+    private val box = NodeBounds(12, 12, 180, 100)
+    private val point = CuaPoint(60, 60)
+    private val tap = CuaOperation.Tap(null, point)
+    private val publicButton = candidate(listOf(0), "ordinary", box, "打开详情")
+
+    @Test fun namedAndCoordinateTapsResolveOnlyOneIdentifiedTopControl() {
+        val shot = snapshot("n1" to publicButton)
+        val resolved = CuaGesturePolicy.evaluate(tap, shot, emptyList())
+        assertEquals(CuaActionClass.Select, resolved.effect)
+        assertEquals(CuaGesturePlan(point, point), resolved.gesture)
+        val named = CuaGesturePolicy.evaluate(CuaOperation.Tap("n1", null), shot, emptyList())
+        assertEquals(CuaGesturePlan(CuaPoint(96, 56), CuaPoint(96, 56)), named.gesture)
+        assertEquals(CuaActionClass.Unknown,
+            CuaGesturePolicy.evaluate(tap, snapshot("n1" to publicButton.copy(label = "确定")), emptyList()).effect)
+        assertEquals(CuaActionClass.Unknown,
+            CuaGesturePolicy.evaluate(tap, snapshot("n1" to publicButton, "n2" to
+                candidate(listOf(2), "occluding", box, "打开选项")), emptyList()).effect)
+        val overlappingLabel = candidate(listOf(2), "label", box, "说明", clickable = false, role = CuaNodeRole.Text)
+        assertEquals(CuaActionClass.Unknown,
+            CuaGesturePolicy.evaluate(tap, snapshot("n1" to publicButton, "n2" to overlappingLabel), emptyList()).effect)
+        assertEquals(CuaActionClass.Select,
+            CuaGesturePolicy.evaluate(tap, snapshot("n1" to publicButton, "n2" to overlappingLabel.copy(path = listOf(0, 1))),
+                emptyList()).effect)
+        assertEquals(CuaActionClass.Unknown,
+            CuaGesturePolicy.evaluate(tap, shot.copy(proofComplete = false), emptyList()).effect)
+        assertEquals(CuaActionClass.Unknown,
+            CuaGesturePolicy.evaluate(tap, shot, listOf(NodeBounds(55, 55, 65, 65))).effect)
+    }
+
+    @Test fun hiddenSensitiveAndAmbiguousControlsHaveNoCoordinateBypass() {
+        val shot = snapshot("n1" to publicButton)
+        val masked = CuaMaskedRegion(NodeBounds(55, 55, 65, 65), listOf(1), false)
+        assertEquals(CuaActionClass.Unknown, CuaGesturePolicy.evaluate(tap, shot.copy(masked = listOf(masked)), emptyList()).effect)
+        val password = masked.copy(sensitive = true)
+        assertEquals(CuaActionClass.Handoff,
+            CuaGesturePolicy.evaluate(tap, shot.copy(masked = listOf(password)), emptyList()).effect)
+        val riskyText = candidate(listOf(0, 0), "confirm", box, "确认", clickable = false,
+            hazard = CuaActionClass.Pay, role = CuaNodeRole.Text)
+        for (action in listOf(CuaActionClass.Pay, CuaActionClass.Transfer, CuaActionClass.GrantSensitivePermission,
+            CuaActionClass.Delete, CuaActionClass.Send)) {
+            val result = CuaGesturePolicy.evaluate(CuaOperation.Tap("n1", null),
+                snapshot("n1" to publicButton, "n2" to riskyText.copy(hazard = action)), emptyList())
+            assertEquals(action, result.effect)
+            assertNull(result.gesture)
+        }
+    }
+
+    @Test fun swipeKeepsBothEndpointsAndPathInsideAProvenPublicScrollRegion() {
+        val region = candidate(listOf(0), "list", NodeBounds(0, 0, 200, 600), "",
+            clickable = false, role = CuaNodeRole.ScrollArea, scrollDirections = CuaSwipeDirection.entries.toSet())
+        val shot = snapshot("n1" to region)
+        val paths = mapOf(
+            CuaSwipeDirection.Up to CuaGesturePlan(CuaPoint(100, 450), CuaPoint(100, 150)),
+            CuaSwipeDirection.Down to CuaGesturePlan(CuaPoint(100, 150), CuaPoint(100, 450)),
+            CuaSwipeDirection.Left to CuaGesturePlan(CuaPoint(150, 300), CuaPoint(50, 300)),
+            CuaSwipeDirection.Right to CuaGesturePlan(CuaPoint(50, 300), CuaPoint(150, 300)),
+        )
+        for ((direction, expected) in paths) {
+            assertEquals(expected, CuaGesturePolicy.evaluate(CuaOperation.Swipe(direction, "n1"), shot, emptyList()).gesture)
+        }
+        val up = CuaOperation.Swipe(CuaSwipeDirection.Up, "n1")
+        val obstruction = NodeBounds(0, 290, 200, 310)
+        assertNull(CuaGesturePolicy.evaluate(up, shot, listOf(obstruction)).gesture)
+        val crossingLabel = candidate(listOf(1), "label", obstruction, "说明", clickable = false, role = CuaNodeRole.Text)
+        assertNull(CuaGesturePolicy.evaluate(up, snapshot("n1" to region, "n2" to crossingLabel), emptyList()).gesture)
+        assertNull(CuaGesturePolicy.evaluate(up,
+            shot.copy(masked = listOf(CuaMaskedRegion(obstruction, listOf(0, 1), true))), emptyList()).gesture)
+        assertNull(CuaGesturePolicy.evaluate(up, shot.copy(screenHazard = CuaActionClass.Transfer), emptyList()).gesture)
+    }
+
+    @Test fun ordinaryInputExcludesCredentialsAndRefocusRequiresTheSameFieldSemantics() {
+        val field = candidate(listOf(0), "field", box, "搜索", editable = true, role = CuaNodeRole.Input)
+        val shot = snapshot("n1" to field)
+        assertEquals(CuaActionClass.Edit,
+            CuaGesturePolicy.evaluate(CuaOperation.InputText("n1", "nearby museums"), shot, emptyList()).effect)
+        assertEquals(CuaActionClass.Handoff,
+            CuaGesturePolicy.evaluate(CuaOperation.InputText("n1", "238126"), shot, emptyList()).effect)
+        val moved = field.copy(bounds = NodeBounds(12, 12, 150, 80), focused = true, fingerprint = "moved")
+        assertEquals("n2", snapshot("n2" to moved).rebound(field))
+        assertNull(snapshot("n2" to moved.copy(semanticKey = "message-editor", label = "撰写消息")).rebound(field))
+    }
+
+    @Test fun eligibleTargetPackagePolicyExcludesPrivateAndSystemEntryPoints() {
+        assertTrue(CuaTargetPackagePolicy.allows("dev.noema.app", "com.example.browsing"))
+        for (packageName in listOf("dev.noema.app", "com.android.systemui", "com.android.settings",
+            "com.google.android.permissioncontroller", "com.bitwarden.android", "com.vendor.inputmethod.alpha", "android")) {
+            assertFalse(packageName, CuaTargetPackagePolicy.allows("dev.noema.app", packageName))
+        }
+    }
+
+    private fun snapshot(vararg nodes: Pair<String, LocalWindow.Candidate>) = LocalWindow.Collection(
+        UiTreeSnapshot("snapshot", "session", 2L, "sample.target", 4, 1L, emptyList(), false),
+        nodes.toMap(), nodes.map { it.second }, emptyList(), 0, true, null,
+    )
+}

@@ -84,7 +84,7 @@ L3-3 读取[厂商映射](ARCHITECTURE.md)中的 effective 值，例如 Standard
 | L3-1 PPT/文档与产物预览 | ArtifactPreview(artifactId) | 根据真实类型显示幻灯片、文档段落、表格工作表、图表数据表或文本回执。HTML 可在断网预览中执行页面内联代码，文本源代码支持行号和复制。如有 opId 可进 L4-1，本轮可进 L4-2。 |
 | L3-2 目录树与草稿队列 | WorkspaceFiles(workspaceId,turnId?=null) | 展示 SAF 权限、待写回、冲突与另存能力。点变更进 L4-1。批次与撤销进 L4-2。 |
 | L3-3 模型与推理参数 | ModelDetail(profileId) | 预设显示默认模型和 Key 输入。测试连接或跳过测试均可保存并启用。地址、手写模型 ID、预算、存储方式、工具、图片能力和临时端点授权在高级设置。 |
-| L3-★ 系统悬浮窗 | CuaOverlay(sessionId) | 从可见 L2-1 显式启动，仅在 full 向本地已授权的 CUA 会话发命令。关闭返回原 App。从窗看审计需用户点按，打开 Noema 的 L4-3。 |
+| L3-★ 系统悬浮窗 | CuaOverlay(sessionId) | 从可见 L2-1 显式启动，仅在 Full 的本次已授权任务显示当前步骤、返回 Noema 和红色急停。返回对话后可从回执卡打开审计。 |
 | L4-1 逐行代码 Diff | Diff(opId) | 有界分页、红绿行号和 +/-，切换前后快照。二进制显示 SHA/大小。返回恢复上页滚动和所选对象。 |
 | L4-2 整轮审计与撤销 | TurnAudit(turnId,focusCallId?=null) | 列所有调用、文件前后 SHA、回读、不可撤效果、冲突/跳过。按钮给出可撤的文件数。日历卡通过 focusCallId 聚焦相应回执。 |
 | L4-3 无障碍节点审计 | NodeAudit(snapshotId) | 展示当时已脱敏的树/摘要、遮蔽与授权判定。过期仅展示留存的审计事实，不能从历史重放动作。 |

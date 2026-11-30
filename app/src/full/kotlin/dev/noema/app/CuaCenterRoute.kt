@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -71,6 +70,8 @@ internal fun CuaCenterRoute(
     val records by CuaRuntime.audit.collectAsStateWithLifecycle()
     val projection by host.projection.state.collectAsStateWithLifecycle()
     val model by app.conversations.state.collectAsStateWithLifecycle()
+    val profile = model.model?.profile
+    val supportsTools = model.model?.supportsTools == true
     var readiness by remember { mutableStateOf(CuaRuntime.readiness(app)) }
     var targets by remember { mutableStateOf<List<CuaEligibleTarget>>(emptyList()) }
     var refreshingTargets by remember { mutableStateOf(true) }
@@ -132,7 +133,7 @@ internal fun CuaCenterRoute(
 
     val target = targets.firstOrNull { it.packageName == selected }
     val currentRecord = records.lastOrNull { it.snapshot.sessionId == state.sessionId && it.epoch == state.epoch }
-    val running = state.phase in setOf(CuaPhase.Arming, CuaPhase.Observing, CuaPhase.Executing, CuaPhase.AwaitingApproval)
+    val running = state.phase in setOf(CuaPhase.Arming, CuaPhase.Observing, CuaPhase.Executing)
     val foreground = app.foregroundActivity
     val canShowProjection = state.targetPackage?.let(host.projection::supportsTarget) == true
 
@@ -149,11 +150,11 @@ internal fun CuaCenterRoute(
     SettingsPage("读屏与操控", leave) {
         NoemaSettingsGroup {
             NoemaSettingsRow(
-                "只观察你选择的应用",
-                "敏感输入和未知控件先在本机裁剪。向模型发送脱敏内容需要单独确认。",
+                "只在你选择的应用内操控",
+                "授权只用于当前对话的下一次任务。脱敏界面只发给下方模型。敏感操作需要你在目标应用完成。",
                 NoemaIcon.Shield,
             )
-            Text("模型目的地 ${model.model?.profile?.endpoint?.let(::httpsOrigin) ?: "尚未选择"}",
+            Text("模型目的地 ${profile?.endpoint?.let(::httpsOrigin) ?: "尚未选择"}",
                 Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Medium),
                 style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
         }
@@ -177,7 +178,7 @@ internal fun CuaCenterRoute(
             ) notification.launch(Manifest.permission.POST_NOTIFICATIONS)
             else openSystem(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, app.packageName))
         }
-        NoemaSettingsGroup("4. 选应用启动") {
+        NoemaSettingsGroup("4. 授权下一次任务") {
             NoemaSettingsRow(
                 target?.label ?: "选择本次观察的应用",
                 target?.packageName ?: "将权限授予当前对话的下一次可见提交。",
@@ -196,16 +197,17 @@ internal fun CuaCenterRoute(
             ) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                     NoemaAction(
-                        label = "开启悬浮窗",
+                        label = "授权并显示停止键",
                         variant = NoemaActionVariant.Primary,
-                        enabled = lifecycleState == Lifecycle.State.RESUMED && origin != null && target != null &&
+                        enabled = lifecycleState == Lifecycle.State.RESUMED && origin != null && target != null && profile != null && supportsTools &&
                             !running && readiness.accessibilityConnected && readiness.overlayAllowed &&
                             readiness.notificationsAvailable && readiness.unlocked,
                         onClick = {
                             if (owner.lifecycle.currentState != Lifecycle.State.RESUMED) return@NoemaAction
                             val chosen = target ?: return@NoemaAction
                             val source = origin ?: return@NoemaAction
-                            status = if (host.arm(chosen.packageName, source)) "请在悬浮窗确认能看到红色停止键"
+                            val destination = profile ?: return@NoemaAction
+                            status = if (host.arm(chosen.packageName, source, destination)) "在悬浮窗确认后，返回对话提交任务"
                             else "无法开启，请核对系统授权与所选应用的分身状态"
                         },
                     )
@@ -218,16 +220,16 @@ internal fun CuaCenterRoute(
                 if (origin == null && !running) {
                     Text("请从普通对话的任务抽屉进入后启动。", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
                 }
+                if (profile != null && !supportsTools && !running) {
+                    Text("当前模型需要启用工具调用。", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+                }
                 status?.let { Text(it, style = NoemaTypography.Micro, color = NoemaColors.InkMuted) }
             }
         }
         if (state.phase == CuaPhase.Observing) state.targetPackage?.let { active ->
             OutlinedButton(onClick = { app.packageManager.getLaunchIntentForPackage(active)?.let(::openSystem) }) {
-                Text("打开目标应用")
+                Text("手动打开目标应用")
             }
-        }
-        state.pendingApprovalId?.let { id ->
-            Button(onClick = { CuaRuntime.approvalIntent(app, id)?.let(::openSystem) }) { Text("查看本机确认") }
         }
 
         if (canShowProjection) {
@@ -303,8 +305,9 @@ private fun cuaPhaseLabel(phase: CuaPhase) = when (phase) {
     CuaPhase.Idle -> "未开启会话"
     CuaPhase.Arming -> "等待确认悬浮窗可见"
     CuaPhase.Observing -> "已授权观察所选应用"
-    CuaPhase.AwaitingApproval -> "等待本机确认"
     CuaPhase.Executing -> "核对当前窗口并执行"
+    CuaPhase.HandedOff -> "请在目标应用手动完成"
+    CuaPhase.Completed -> "任务已完成"
     CuaPhase.Paused -> "会话已暂停"
     CuaPhase.Stopped -> "会话已停止"
 }

@@ -32,14 +32,13 @@ class CuaOverlayController(
     context: Context,
     private val stop: (StopReason) -> Unit,
     private val confirmVisible: (String) -> Unit,
-    private val openAudit: (String) -> Unit,
-) : CuaOverlayControl {
+    private val returnToNoema: (String) -> Unit,
+) {
     private class OverlaySession(val id: String, val displayId: Int) {
         var position = OverlayPosition(.96f, .72f)
-        var expanded by mutableStateOf(true)
         var confirmed by mutableStateOf(false)
         var status by mutableStateOf(OverlayStatus.Paused)
-        var hiddenForApproval: String? = null
+        var stepLabel by mutableStateOf<String?>(null)
     }
 
     private class Mounted(
@@ -74,7 +73,7 @@ class CuaOverlayController(
         requireMain()
         if (sessionId.isBlank() || !canMount()) return false
         val current = session
-        if (current != null) return current.id == sessionId && current.hiddenForApproval == null && mounted != null
+        if (current != null) return current.id == sessionId && mounted != null
         val next = OverlaySession(sessionId, displayId)
         session = next
         if (!attach(next)) {
@@ -92,41 +91,25 @@ class CuaOverlayController(
         return active.confirmed && attachedSurface(active)
     }
 
-    override fun ready(sessionId: String): Boolean = hasConfirmedSurface(sessionId)
-
     @MainThread
-    fun setStatus(sessionId: String, status: OverlayStatus) {
+    fun setStatus(sessionId: String, status: OverlayStatus, stepLabel: String?) {
         requireMain()
         val active = session?.takeIf { it.id == sessionId } ?: return
         active.status = status
+        active.stepLabel = stepLabel
         publish(active)
     }
 
     @MainThread
-    override fun hideForApproval(sessionId: String, approvalId: String): Boolean {
+    fun touchBounds(sessionId: String): NodeBounds? {
         requireMain()
-        val active = session?.takeIf { it.id == sessionId && it.hiddenForApproval == null } ?: return false
-        if (approvalId.isBlank() || !hasConfirmedSurface(sessionId)) return false
-        active.hiddenForApproval = approvalId
-        detach()
-        publish(active)
-        return true
+        if (!hasConfirmedSurface(sessionId)) return null
+        val view = mounted?.view ?: return null
+        val location = IntArray(2).also(view::getLocationOnScreen)
+        return NodeBounds(location[0], location[1], location[0] + view.width, location[1] + view.height)
     }
 
-    @MainThread
-    fun resumeAfterApproval(sessionId: String, approvalId: String): Boolean {
-        requireMain()
-        val active = session?.takeIf { it.id == sessionId && it.hiddenForApproval == approvalId } ?: return false
-        if (!canMount() || !attach(active)) return false
-        active.hiddenForApproval = null
-        publish(active)
-        return true
-    }
-
-    override fun restoreAfterApproval(sessionId: String, approvalId: String): Boolean =
-        resumeAfterApproval(sessionId, approvalId)
-
-    override fun stop(sessionId: String) {
+    fun stop(sessionId: String) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             handler.post { stop(sessionId) }
             return
@@ -144,7 +127,7 @@ class CuaOverlayController(
 
     private fun attachedSurface(active: OverlaySession): Boolean {
         val window = mounted ?: return false
-        return session === active && active.hiddenForApproval == null && canMount() &&
+        return session === active && canMount() &&
             window.view.isAttachedToWindow && window.view.isShown && window.view.windowVisibility == View.VISIBLE &&
             window.view.width > 0 && window.view.height > 0
     }
@@ -154,14 +137,6 @@ class CuaOverlayController(
         active.confirmed = true
         confirmVisible(active.id)
         if (session === active) publish(active)
-    }
-
-    private fun toggle(active: OverlaySession) {
-        val window = mounted ?: return
-        if (session !== active || !active.confirmed) return
-        active.expanded = !active.expanded
-        placeAfterAttach(active, window)
-        publish(active)
     }
 
     private fun drag(active: OverlaySession, dx: Float, dy: Float) {
@@ -209,14 +184,13 @@ class CuaOverlayController(
             view.setContent {
                 NoemaTheme {
                     OverlayControls(
-                        expanded = active.expanded,
                         confirmed = active.confirmed,
                         status = active.status,
+                        stepLabel = active.stepLabel,
                         availableHeight = next.availableHeight,
                         onDrag = { dx, dy -> drag(active, dx, dy) },
-                        onToggle = { toggle(active) },
                         onConfirm = { confirm(active) },
-                        onAudit = { if (session === active) openAudit(active.id) },
+                        onReturn = { if (session === active) returnToNoema(active.id) },
                         onStop = { stopFromWindow(active, StopReason.User) },
                     )
                 }
@@ -270,12 +244,12 @@ class CuaOverlayController(
 
     private fun positionLayout(active: OverlaySession, window: Mounted): Boolean {
         val area = usableScreen(window) ?: return false
-        val desiredWidth = (if (active.expanded) 280 else 128) * window.density
+        val desiredWidth = 224 * window.density
         val minHeight = (48 * window.density).roundToInt()
         if (area.width < (112 * window.density).roundToInt() || area.height < minHeight) return false
         window.availableHeight = (area.height / window.density).dp
         val width = desiredWidth.roundToInt().coerceAtMost(area.width)
-        val desiredHeight = if (active.expanded) (140 * window.density).roundToInt() else minHeight
+        val desiredHeight = (104 * window.density).roundToInt()
         val height = (window.view.height.takeIf { it > 0 } ?: desiredHeight).coerceAtMost(area.height)
         val point = OverlayGeometry(area, width, height).place(active.position)
         window.params.width = width
@@ -342,9 +316,7 @@ class CuaOverlayController(
     }
 
     private fun publish(active: OverlaySession) {
-        mutableState.value = active.hiddenForApproval?.let { FloatingOverlayState.HiddenForApproval(active.id, it) }
-            ?: if (active.expanded) FloatingOverlayState.Expanded(active.id, active.position, active.status)
-            else FloatingOverlayState.Collapsed(active.id, active.position)
+        mutableState.value = FloatingOverlayState.Expanded(active.id, active.position, active.status)
     }
 
     private fun canMount(): Boolean = Settings.canDrawOverlays(app) && !locked()

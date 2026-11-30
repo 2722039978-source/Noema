@@ -53,8 +53,8 @@ abstract class ModelProfileDao {
     @Update
     protected abstract suspend fun update(profile: ModelProfileEntity)
 
-    @Query("DELETE FROM model_profile WHERE profileId = :id")
-    protected abstract suspend fun delete(id: String): Int
+    @Query("DELETE FROM model_profile WHERE profileId = :id AND revision = :expectedRevision")
+    abstract suspend fun deleteIfCurrent(id: String, expectedRevision: String): Int
 
     @Transaction
     open suspend fun put(profile: ModelProfileEntity, expectedRevision: String?): Boolean =
@@ -87,7 +87,7 @@ abstract class ModelProfileDao {
             replacement.profileId == previousId || find(replacement.profileId) != null
         ) return false
         insert(replacement.copy(enabled = activate || current.enabled, selected = current.selected))
-        check(delete(previousId) == 1)
+        check(deleteIfCurrent(previousId, expectedRevision) == 1)
         return true
     }
 

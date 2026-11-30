@@ -34,13 +34,16 @@ import java.net.SocketAddress
 import java.net.SocketException
 import java.net.URI
 import java.util.Base64
-import javax.net.ssl.SSLSocketFactory
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLSocketFactory
 
 class OkHttpModelTransportTest {
     private val certificate = HeldCertificate.Builder()
         .commonName("Noema loopback fixture")
         .addSubjectAlternativeName("127.0.0.1")
+        .addSubjectAlternativeName("api.openai.com")
+        .addSubjectAlternativeName("api.deepseek.com")
         .build()
     private val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
     private val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
@@ -213,7 +216,7 @@ class OkHttpModelTransportTest {
         }
     }
 
-    @Test fun setupProbeStreamsOnlyTheFixedConnectionCheckAndNeverRetries() = runBlocking {
+    @Test fun setupProbeVerifiesTheModelUsingOnlyTheAuthenticatedCatalogRequest() = runBlocking {
         server().use { server ->
             val input = draft(server.url("/relay/v1/responses").toUri())
             val profile = input.profile
@@ -227,23 +230,218 @@ class OkHttpModelTransportTest {
             assertTrue(setup.probe(capability, destination, credential) { ++checks == 1 } is ModelProbeResult.Failed)
             assertEquals(0, server.requestCount)
 
-            server.enqueue(sse("""{"type":"response.completed","response":{"status":"completed","output":[]}}"""))
+            server.enqueue(MockResponse().setBody("""{"object":"list","data":[{"id":"model","object":"model"}]}"""))
             val result = setup.probe(capability, destination, credential) { true } as ModelProbeResult.Connected
             assertTrue(result.elapsedMs >= 0)
+            val request = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+            assertEquals("GET", request.method)
+            assertEquals("/relay/v1/models", request.path)
+            assertEquals("Bearer test-token", request.getHeader("Authorization"))
+            assertEquals(0L, request.bodySize)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun unsupportedCompatibleCatalogFallsBackOnceWithAShortReasoningProbe() = runBlocking {
+        server().use { server ->
+            val profile = draft(server.url("/relay/v1/responses").toUri()).profile.copy(modelId = "gpt-5.4-mini")
+            val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true,
+                reasoning = ReasoningSupport.OpenAi(listOf("low", "medium", "high", "xhigh")))
+            val destination = ModelDestinationPolicy(setOf(profile))
+            val credential = ModelCredential("test-token") { true }
+
+            server.enqueue(MockResponse().setResponseCode(405))
+            server.enqueue(sse("""{"type":"response.completed","response":{"status":"completed","output":[]}}"""))
+            assertTrue(ModelSetupClient(network).probe(capability, destination, credential) { true } is ModelProbeResult.Connected)
+            val catalog = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+            assertEquals("GET", catalog.method)
+            assertEquals("/relay/v1/models", catalog.path)
             val request = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
             assertEquals("POST", request.method)
             assertEquals("/relay/v1/responses", request.path)
             assertEquals("Bearer test-token", request.getHeader("Authorization"))
             val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
             assertEquals("true", body.getValue("stream").jsonPrimitive.content)
-            assertEquals("128", body.getValue("max_output_tokens").jsonPrimitive.content)
-            assertEquals(1, body.getValue("input").jsonArray.size)
+            assertEquals("512", body.getValue("max_output_tokens").jsonPrimitive.content)
+            assertEquals("low", body.getValue("reasoning").jsonObject.getValue("effort").jsonPrimitive.content)
+            assertEquals("Reply only with OK.", body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonPrimitive.content)
             assertFalse("tools" in body)
-
-            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "0"))
-            val rejected = setup.probe(capability, destination, credential) { true } as ModelProbeResult.Failed
-            assertTrue(rejected.message.contains("HTTP 429"))
             assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun customCatalogWithoutJsonSupportCanFallBackWithoutRetryingGeneration() = runBlocking {
+        server().use { server ->
+            val profile = draft(server.url("/relay/v1/chat/completions").toUri()).profile.copy(protocol = LlmProtocol.OpenAiChat)
+            val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+            val destination = ModelDestinationPolicy(setOf(profile))
+            val credential = ModelCredential("test-token") { true }
+            val setup = ModelSetupClient(network)
+
+            server.enqueue(MockResponse().setHeader("Content-Type", "text/html").setBody("<h1>Unknown route</h1>"))
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "0").setBody("test-token"))
+            val result = setup.probe(capability, destination, credential) { true } as ModelProbeResult.Failed
+            assertTrue(result.message.contains("HTTP 429"))
+            assertFalse(result.message.contains("test-token"))
+            val catalog = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+            assertEquals("/relay/v1/models", catalog.path)
+            val request = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+            assertEquals("/relay/v1/chat/completions", request.path)
+            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+            assertEquals("128", body.getValue("max_tokens").jsonPrimitive.content)
+            assertFalse("thinking" in body || "reasoning_effort" in body || "tools" in body)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun setupProbeDoesNotGenerateAfterAuthenticationOrModelCatalogFailures() = runBlocking {
+        server().use { server ->
+            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+            val destination = ModelDestinationPolicy(setOf(profile))
+            val credential = ModelCredential("test-token") { true }
+            val setup = ModelSetupClient(network)
+            val cases = listOf(
+                Triple(401, """{"error":{"code":"invalid_api_key","message":"test-token, echoed request"}}""", "HTTP 401"),
+                Triple(404, """{"error":{"code":"model_not_found"}}""", "HTTP 404"),
+                Triple(429, """{"error":{"code":"rate_limit_exceeded"}}""", "HTTP 429"),
+                Triple(200, """{"object":"list","data":[{"id":"another-model","object":"model"}]}""", "模型 ID「model」"),
+                Triple(200, """{"object":"list","data":[]}""", "模型 ID「model」"),
+            )
+            for ((status, payload, expected) in cases) {
+                server.enqueue(MockResponse().setResponseCode(status).setBody(payload))
+                val result = setup.probe(capability, destination, credential) { true } as ModelProbeResult.Failed
+                assertTrue(result.message, result.message.contains(expected))
+                assertFalse(result.message.contains("test-token") || result.message.contains("echoed request"))
+                assertEquals("GET", requireNotNull(server.takeRequest(2, TimeUnit.SECONDS)).method)
+            }
+            assertEquals(cases.size, server.requestCount)
+        }
+    }
+
+    @Test fun anUnsupportedOfficialCatalogReportsTheStatusWithoutGenerating() = runBlocking {
+        val endpoints = listOf(
+            Triple("https://api.openai.com/v1/responses", LlmProtocol.OpenAiResponses, "/v1/models"),
+            Triple("https://api.deepseek.com/chat/completions", LlmProtocol.DeepSeekChat, "/models"),
+        )
+        for ((endpoint, protocol, catalog) in endpoints) {
+            proxy(serverTls.sslSocketFactory()).use { proxy ->
+                proxy.enqueue(tunnelAccepted())
+                proxy.enqueue(MockResponse().setResponseCode(404))
+                val network = network.newBuilder().proxySelector(selectorFor(proxy)).build()
+                val profile = draft(URI(endpoint)).profile.copy(protocol = protocol)
+                val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+                val result = ModelSetupClient(network).probe(capability, ModelDestinationPolicy(),
+                    ModelCredential("test-token") { true }) { true } as ModelProbeResult.Failed
+                assertTrue(result.message.contains("HTTP 404"))
+                val connect = requireNotNull(proxy.takeRequest(2, TimeUnit.SECONDS))
+                assertEquals("CONNECT", connect.method)
+                assertNull(connect.getHeader("Authorization"))
+                val catalogRequest = requireNotNull(proxy.takeRequest(2, TimeUnit.SECONDS))
+                assertEquals("GET", catalogRequest.method)
+                assertEquals(catalog, catalogRequest.path)
+                assertEquals("Bearer test-token", catalogRequest.getHeader("Authorization"))
+                assertEquals(2, proxy.requestCount)
+            }
+        }
+    }
+
+    @Test fun revokedCredentialAfterTheCatalogRequestNeverReachesGeneration() = runBlocking {
+        server().use { server ->
+            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+            server.enqueue(MockResponse().setResponseCode(404))
+            val credential = ModelCredential("test-token") { server.requestCount == 0 }
+            val result = ModelSetupClient(network).probe(capability, ModelDestinationPolicy(setOf(profile)), credential) { true }
+            assertTrue(result is ModelProbeResult.Failed)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun catalogResponseCannotAuthorizeUseOfAConfigRevisionRevokedMidRequest() = runBlocking {
+        for (reply in listOf(MockResponse().setResponseCode(404), MockResponse().setBody("""{"data":[{"id":"model"}]}"""))) {
+            server().use { server ->
+                val profile = draft(server.url("/v1/responses").toUri()).profile
+                val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+                server.enqueue(reply)
+                val result = ModelSetupClient(network).probe(capability, ModelDestinationPolicy(setOf(profile)),
+                    ModelCredential("test-token") { true }) { server.requestCount == 0 }
+                assertTrue(result is ModelProbeResult.Failed)
+                assertEquals(1, server.requestCount)
+            }
+        }
+    }
+
+    @Test fun aRedactedAuthenticationCodeOnNotFoundCannotTriggerGeneration() = runBlocking {
+        server().use { server ->
+            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"invalid_api_key"}}"""))
+            val result = ModelSetupClient(network).probe(capability, ModelDestinationPolicy(setOf(profile)),
+                ModelCredential("key") { true }) { true } as ModelProbeResult.Failed
+            assertTrue(result.message.contains("HTTP 404"))
+            assertFalse(result.message.contains("invalid_api_key"))
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun aCatalog503WithRetryAfterZeroIsReportedWithoutReplayingTheGet() = runBlocking {
+        server().use { server ->
+            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+            val setup = ModelSetupClient(network)
+            server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
+            server.enqueue(MockResponse().setBody("""{"data":[{"id":"model"}]}"""))
+
+            val result = setup.probe(capability, ModelDestinationPolicy(setOf(profile)), ModelCredential("test-token") { true }) { true }
+            assertTrue(result is ModelProbeResult.Failed)
+            assertTrue((result as ModelProbeResult.Failed).message.contains("HTTP 503"))
+            assertEquals("GET", requireNotNull(server.takeRequest(2, TimeUnit.SECONDS)).method)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun catalogChecksTheVersionAgainAtTheNetworkBoundaryBeforeSendingHeaders() = runBlocking {
+        server().use { server ->
+            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+            val checks = AtomicInteger()
+            server.enqueue(MockResponse().setBody("""{"data":[{"id":"model"}]}"""))
+            val result = ModelSetupClient(network).probe(capability, ModelDestinationPolicy(setOf(profile)),
+                ModelCredential("test-token") { true }) { checks.incrementAndGet() < 3 }
+            assertTrue(result is ModelProbeResult.Failed)
+            assertEquals(0, server.requestCount)
+        }
+    }
+
+    @Test fun setupSurfacesTheNetworkExceptionTypeWithoutEchoingExceptionText() = runBlocking {
+        val profile = draft(URI("https://relay.example/v1/responses")).profile
+        val network = network.newBuilder().proxySelector(object : ProxySelector() {
+            override fun select(uri: URI): List<Proxy> = throw java.net.UnknownHostException("relay.example test-token")
+            override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
+        }).build()
+        val result = ModelSetupClient(network).listModels(profile, ModelDestinationPolicy(setOf(profile)),
+            ModelCredential("test-token") { true }) { true } as ModelListResult.Failed
+        assertTrue(result.message.contains("UnknownHostException"))
+        assertTrue(result.message.contains("域名"))
+        assertFalse(result.message.contains("test-token"))
+    }
+
+    @Test fun cancellingTheSetupProbeClosesItsCatalogCallWithoutReturningAFailure() = runBlocking {
+        server().use { server ->
+            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
+            val setup = ModelSetupClient(network)
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            var result: ModelProbeResult? = null
+            val probe = launch {
+                result = setup.probe(capability, ModelDestinationPolicy(setOf(profile)), ModelCredential("test-token") { true }) { true }
+            }
+            val request = withContext(Dispatchers.IO) { server.takeRequest(2, TimeUnit.SECONDS) }
+            probe.cancelAndJoin()
+            assertEquals("GET", requireNotNull(request).method)
+            assertEquals(1, server.requestCount)
+            assertNull(result)
         }
     }
 

@@ -44,8 +44,8 @@ android {
         applicationId = "dev.noema.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "distribution"
@@ -141,15 +141,14 @@ val cuaComponents = mapOf(
     "NoemaAccessibilityService" to "service",
     "CuaProjectionService" to "service",
     "CuaStopReceiver" to "receiver",
-    "CuaApprovalActivity" to "activity",
 )
+// The shared audit reader needs these classes to display existing redacted cards in Play.
 val cuaClassName = Regex(
-    "dev\\.noema\\.(?:cua\\..+|app\\.Cua(?:CenterRouteKt|TargetPickerKt|SkillAssemblyKt|ObservationTool|ScrollTool)(?:\\\$.*)?)",
+    "dev\\.noema\\.(?:cua\\..+|app\\.(?!CuaAudit(?:Node|Display|ScreenKt)(?:\\\$.*)?$)Cua[^.]+)",
 )
 val cuaManifestPermissions = setOf(
     "android.permission.SYSTEM_ALERT_WINDOW",
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
-    "android.permission.HIDE_OVERLAY_WINDOWS",
 )
 
 androidComponents.onVariants { variant ->
@@ -218,6 +217,7 @@ androidComponents.onVariants { variant ->
                 }
             }
             if (!full) {
+                check("android.permission.HIDE_OVERLAY_WINDOWS" !in permissions) { "$name: CUA overlay permission" }
                 val manifest = manifestFile.get().asFile.readText()
                 check(listOf("BIND_ACCESSIBILITY_SERVICE", "android.accessibilityservice", "mediaProjection", "dev.noema.cua")
                     .none(manifest::contains)) { "$name: CUA entry point in merged manifest" }

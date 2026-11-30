@@ -6,7 +6,7 @@ import dev.noema.skills.CuaRisk
 import dev.noema.skills.DecisionKind
 import dev.noema.skills.SessionScope
 
-enum class CuaPhase { Idle, Arming, Observing, AwaitingApproval, Executing, Paused, Stopped }
+enum class CuaPhase { Idle, Arming, Observing, Executing, HandedOff, Completed, Paused, Stopped }
 
 data class CuaSessionView(
     val phase: CuaPhase = CuaPhase.Idle,
@@ -15,7 +15,7 @@ data class CuaSessionView(
     val displayId: Int = 0,
     val epoch: Long = 0,
     val stopReason: StopReason? = null,
-    val pendingApprovalId: String? = null,
+    val stepLabel: String? = null,
 )
 
 data class CuaReadiness(
@@ -33,28 +33,42 @@ internal data class CuaTaskAuthorization(
     val pageId: String,
     val conversationId: String?,
     val owner: SessionScope.Persistent? = null,
+    val modelBinding: String? = null,
 ) {
-    fun bind(pageId: String, conversationId: String?, turn: SessionScope.Persistent): CuaTaskAuthorization? =
+    fun bind(pageId: String, conversationId: String?, turn: SessionScope.Persistent, modelBinding: String? = null): CuaTaskAuthorization? =
         if (owner == null && pageId == this.pageId && conversationId == this.conversationId &&
-            (conversationId == null || conversationId == turn.turn.conversationId)
+            (conversationId == null || conversationId == turn.turn.conversationId) && modelBinding == this.modelBinding
         ) copy(owner = turn) else null
 
     fun owns(scope: SessionScope): Boolean = owner == scope
 }
 
+data class CuaPoint(val x: Int, val y: Int)
+enum class CuaSwipeDirection { Up, Down, Left, Right }
+enum class CuaSystemAction { Back, Home }
+
+sealed interface CuaOperation {
+    data object LaunchTarget : CuaOperation
+    data object Observe : CuaOperation
+    data class Tap(val nodeRef: String?, val point: CuaPoint?) : CuaOperation {
+        init { require((nodeRef == null) != (point == null)) }
+    }
+    data class Swipe(val direction: CuaSwipeDirection, val nodeRef: String?) : CuaOperation
+    class InputText(val nodeRef: String, val value: String) : CuaOperation
+    data class SystemAction(val action: CuaSystemAction) : CuaOperation
+}
+
 data class CuaStepRequest(
-    val snapshotId: String,
-    val nodeRef: String,
+    val snapshotId: String?,
     val step: CuaStepKey,
-    val action: CuaActionClass,
-    val forward: Boolean,
+    val operation: CuaOperation,
     val owner: SessionScope.Persistent,
     val epoch: Long,
     val callerActive: () -> Boolean,
 )
 
 data class CuaStepResult(
-    val snapshotId: String,
+    val snapshotId: String?,
     val step: CuaStepKey,
     val effectiveClass: CuaActionClass,
     val safeTargetLabel: String,
@@ -63,8 +77,9 @@ data class CuaStepResult(
     val effectState: CuaEffectState,
     val elapsedMs: Long,
     val reason: CuaBlockReason? = null,
-    val approvalId: String? = null,
 )
+
+data class CuaToolReceipt(val result: CuaStepResult, val record: CuaAuditRecord?)
 
 data class CuaAuditRecord(
     val snapshotId: String,
@@ -78,7 +93,7 @@ data class CuaAuditRecord(
 
 interface CuaOverlayControl {
     fun ready(sessionId: String): Boolean
-    fun hideForApproval(sessionId: String, approvalId: String): Boolean
-    fun restoreAfterApproval(sessionId: String, approvalId: String): Boolean
+    fun touchBounds(sessionId: String): NodeBounds?
     fun stop(sessionId: String)
+    fun stopOwnedTurn(owner: SessionScope.Persistent)
 }

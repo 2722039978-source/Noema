@@ -59,11 +59,41 @@ class ProjectionFixtureActivity : Activity() {
                             addView(TextView(context).apply { text = "夹具子节点" })
                         })
                     }
+                    addView(OpaqueControl(context).apply {
+                        contentDescription = "opaque outer marker"
+                        addView(TextView(context).apply { text = "opaque nested marker" })
+                    })
+                    addView(LinearLayout(context).apply {
+                        contentDescription = "ancestor private sample"
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                        addView(EditText(context).apply {
+                            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                            setText("child private sample")
+                        })
+                    })
+                    addView(EditText(context).apply {
+                        hint = "搜索样本"
+                        inputType = InputType.TYPE_CLASS_TEXT
+                        setText("existing value stays private")
+                        contentDescription = "editable private mirror"
+                    })
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        addView(LinearLayout(context).apply {
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                            setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
+                            addView(TextView(context).apply { text = "platform marked private value" })
+                        })
+                    }
                 }, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
             }
         }
         setContentView(layout)
         layout.requestFocus()
+    }
+
+    private class OpaqueControl(context: Context) : LinearLayout(context) {
+        init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES }
+        override fun getAccessibilityClassName(): CharSequence = "noema.fixture.OpaqueControl"
     }
 
     /** Framework nodes for exact reported class names without adding production widget dependencies. */

@@ -12,7 +12,7 @@ import org.junit.runner.RunWith
 /** Uses real system AccessibilityNodeInfo from the fixture window, including its password widget. */
 @RunWith(AndroidJUnit4::class)
 class AccessibilityRedactionDeviceTest {
-    @Test fun actualWindowKeepsFrameworkRolesAndPrunesSensitiveOrUnknownControls() {
+    @Test fun actualWindowKeepsCustomSemanticsAndPrunesSensitiveOrUnknownControls() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.context
         val automation = instrumentation.uiAutomation
@@ -33,20 +33,23 @@ class AccessibilityRedactionDeviceTest {
             val result = LocalWindow(root, context.packageName, root.windowId, 0, frame, true)
                 .collect("test-session", 3L, 1L, budgetMs = 2_000L)
             assertTrue(result.candidates.isNotEmpty())
-            assertTrue("The password widget and opaque custom view are separate redacted branches",
+            assertTrue("The password widget and opaque custom control are separate redacted branches",
                 result.redactedCount >= 2)
             val serializedShape = result.snapshot.toString()
-            assertFalse(serializedShape.contains("fixture-test-secret"))
-            assertFalse(serializedShape.contains("投屏验收密码控件"))
-            assertFalse(serializedShape.contains("切换公开对照色块"))
+            for (label in listOf("fixture-test-secret", "投屏验收密码控件", "opaque outer marker", "opaque nested marker",
+                "ancestor private sample", "child private sample", "existing value stays private", "editable private mirror",
+                "platform marked private value")) assertFalse(label, serializedShape.contains(label))
             val visible = result.snapshot.roots.flatMap(::visibleNodes)
-            val publicContainers = visible.filter { view ->
-                view.fields.role == CuaNodeRole.Container.name && view.children.any {
+            val publicScrollables = visible.filter { view ->
+                view.fields.role == CuaNodeRole.ScrollArea.name && view.children.any {
                     it is UiNodeSnapshot.Visible && it.fields.role == CuaNodeRole.Text.name
                 }
             }
-            assertEquals("RecyclerView and NestedScrollView are the only public containers of the three", 2, publicContainers.size)
-            assertTrue(publicContainers.all { it.fields.actionRoles == setOf("Observe") })
+            assertEquals(3, publicScrollables.size)
+            assertTrue(publicScrollables.all { it.fields.scrollable })
+            assertTrue(visible.any { it.fields.safeLabel == "切换公开对照色块" && it.fields.clickable })
+            assertTrue(visible.any { it.fields.safeLabel == "搜索样本" && it.fields.editable })
+            assertTrue(visible.all { it.fields.nodeRef.matches(Regex("n[1-9][0-9]{0,2}")) })
         } finally {
             @Suppress("DEPRECATION")
             if (Build.VERSION.SDK_INT < 33) root.recycle()

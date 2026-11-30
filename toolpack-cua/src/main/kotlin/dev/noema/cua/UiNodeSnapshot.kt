@@ -6,17 +6,24 @@ data class NodeSensitivity(
     val isPassword: Boolean = false, val sensitiveInput: Boolean = false,
     val accessibilityDataSensitive: Boolean = false, val editable: Boolean = false,
     val unsafeAncestor: Boolean = false, val knownPublic: Boolean = false,
-)
+    val ordinaryEditable: Boolean = false,
+) {
+    internal val redacted get() = isPassword || sensitiveInput || accessibilityDataSensitive ||
+        unsafeAncestor || !knownPublic || (editable && !ordinaryEditable)
+}
 
-data class NodeBounds(val left: Float, val top: Float, val right: Float, val bottom: Float) {
-    init {
-        require(left in 0f..1f && top in 0f..1f && right in left..1f && bottom in top..1f)
-    }
+/** Screen pixels, with exclusive right and bottom edges. */
+data class NodeBounds(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    init { require(left < right && top < bottom) }
+    internal val center get() = CuaPoint(left + (right - left) / 2, top + (bottom - top) / 2)
+    internal fun contains(point: CuaPoint) = point.x in left until right && point.y in top until bottom
+    internal fun overlaps(other: NodeBounds) = left < other.right && right > other.left && top < other.bottom && bottom > other.top
 }
 
 data class PublicNodeFields(
     val nodeRef: String, val role: String, val safeLabel: String,
-    val bounds: NodeBounds? = null, val actionRoles: Set<String> = emptySet(),
+    val bounds: NodeBounds? = null, val clickable: Boolean = false, val scrollable: Boolean = false,
+    val editable: Boolean = false, val manual: Boolean = false,
 ) {
     init { require(nodeRef.isNotBlank() && safeLabel.codePointCount(0, safeLabel.length) <= 80) }
 }
@@ -33,11 +40,7 @@ sealed interface UiNodeSnapshot {
             publicFields: () -> PublicNodeFields,
             children: () -> List<UiNodeSnapshot>,
         ): UiNodeSnapshot {
-            with(sensitivity) {
-                if (isPassword || sensitiveInput || accessibilityDataSensitive || editable || unsafeAncestor || !knownPublic) {
-                    return Redacted
-                }
-            }
+            if (sensitivity.redacted) return Redacted
             return Visible(publicFields(), Collections.unmodifiableList(children().toList()))
         }
     }
@@ -46,4 +49,5 @@ sealed interface UiNodeSnapshot {
 data class UiTreeSnapshot(
     val snapshotId: String, val sessionId: String, val epoch: Long, val packageName: String,
     val windowId: Int, val windowVersion: Long, val roots: List<UiNodeSnapshot>, val truncated: Boolean,
+    val displayBounds: NodeBounds? = null,
 )

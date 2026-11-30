@@ -19,7 +19,7 @@
 3. 用户显式选择或模型命中索引后，解析本地 ID，复核包可用性与模式，仅披露所选技能的规则和完整 Schema（每次最多 4 项，总预算交给 core-agent）。下一次模型请求携带这些工具定义。未命中、已禁用、预算不足或不支持工具调用时，返回有类型原因，可继续纯文本任务。
 4. 调用前校验参数和目标、生成不可变调用计划，再交 PermissionEngine。换 schema、目标、端点或摘要须重新授权。远端描述、节点文字、文件内容和工具结果均为不可信数据。远端规则不能进入系统指令层。模型不能自注册技能、生成生效授权或指定 Android 路由。
 
-本地 skillId、MCP 服务器原名和厂商的函数名是三个独立字段。模型协议会话为每个已披露的 (skillId,revision,manifestDigest) 分配不复用的 ASCII 别名，如 noema_t0001，仅含字母、数字和下划线，长度不超过 64。固定控制名 select_skills 保留。注册表为每次请求冻结别名映射，工具描述保留可读名称和用途。回包只能用发起该请求时的映射反查，再用厂商 tool call ID 配对结果。未知、过期或未披露的别名拒绝执行。新的协议会话重建映射，已发生的效果沿用原回执。 [OpenAI 函数名称约束](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [Anthropic 工具定义](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools)
+本地 skillId、MCP 服务器原名和厂商的函数名是三个独立字段。模型协议会话为每个已披露的 (skillId,revision,manifestDigest) 分配不复用的 ASCII 别名，如 noema_t0001，仅含字母、数字和下划线，长度不超过 64。固定控制名 select_skills 保留。注册表为每次请求冻结别名映射，工具描述保留可读名称和用途。回包只能用发起该请求时的映射反查，再用厂商 tool call ID 配对结果。未知、过期或未披露的别名拒绝执行。新的协议会话重建映射，已发生的效果沿用原回执。 [OpenAI 函数名称约束](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
 
 ## 2. PermissionEngine 的输入与执行门
 
@@ -30,15 +30,15 @@
 | 无效/撤回技能、越界资源、已停轮次、禁止的隐私数据、临时轮持久写入、超出发行能力 | Deny。携带可理解原因，执行端不得触达资源。 |
 | OS 授权或用户交互前置条件缺失 | 以 DenyReason.MissingOsGrant 或 Unavailable 拒绝，并给出缺少的前置条件。由受信 UI 引导到系统界面，返回后重新求值。Ask 不能代替系统授权。 |
 | 已绑定一次性许可且全部约束仍吻合 | 只满足这一次 Ask 所需的审批证明。硬性 Deny 始终优先。在实际效果边界消费并再次验 epoch、目标和版本。 |
-| 强制 Ask | CUA 发送/支付/转账/删除/授敏权，工作区发布/撤销，日历修改，剪贴板读取/覆盖，打开系统分享、向新目的地披露数据，以及未知副作用的远程调用。不得以低风险别名、组合调用或“总是允许”提升。 |
-| 明确低风险、用户已选择的范围、无新披露 | Allow，例如查询已授权目录内的文件、制作私有草稿。向已选官方模型发送用户输入受本轮端点选择约束。文件/读屏内容发往模型仍需具名的数据披露授权。 |
+| 强制 Ask | CUA 的发送、支付、转账、删除和授敏权停在人工接管。工作区发布/撤销、日历修改、剪贴板读取/覆盖、打开系统分享、向新目的地披露数据和未知副作用的远程调用按各自授权核验。低风险别名与组合调用无法提升权限。 |
+| 明确低风险、用户已选择的范围、无新披露 | Allow，例如已绑定任务中的 CUA 普通步骤、查询已授权目录内的文件和制作私有草稿。读屏资料的授权具名绑定本次模型目的域，模型请求逐次复核。 |
 | 缺少充分信息 | 身份、目标或边界无法验证时 Deny。目标已知但风险待用户判断时 Ask。可拆解的复合行为逐项评估，整体采用最严结论。 |
 
 Challenge 携带 `approvalId, runId, callId, skillId, manifestDigest, actionClass, argsDigest, targetFingerprint, sessionEpoch, expiresAt, humanSummary`。高危动作显示实际收件人/目标、效果、必要数量与数据目的地。序列化摘要采用 JCS 规范化 JSON 的 UTF-8 字节做 SHA-256，拒绝重复键、非有限数值。版本、URI 身份等作为独立字段参与绑定。普通审批候选 120 秒，CUA 30 秒，只准一次。 [JSON Canonicalization Scheme](https://www.rfc-editor.org/rfc/rfc8785)
 
 工具挑战使用上述调用标识。出站资料挑战使用同一基础信封，再带 `gate=ModelEgress|ToolEgress, destinationOrigin, orderedSourceRefs, requestBodyDigest`。尚未发生技能调用的模型请求用 requestId 标识，callId/skillId/manifestDigest 留空。展示来源、类型和目标服务，不回显秘密。政策判定、请求正文序列化与最终发送共享不可变请求快照，任何一项变化都使原许可失效。
 
-普通高危操作、工作区和凭据降级的确认在真实对话框窗口复核可见页面、前台宿主、窗口焦点及解锁状态。平台标记的全遮挡触摸，以及 API 29 起可识别的局部遮挡触摸，直接作废挑战。有效窗口保留屏幕阅读器和键盘确认。CUA 由 full 应用内的确认页签发。Tooling 复查后给执行端一个限定目标/调用的执行票据。执行端同时验证活跃票据、幂等记录及实际资源，消费与登记“即将执行”在同一受控临界区。点击拒绝、超时、目标变化、撤权、急停或宿主重启立即使凭证无效。RemoteInput、“我同意”聊天文本、工具返回和远端 annotations 均不能签发确认。只有决策及结果入审计，活令牌不序列化。各包同进程，CUA 的系统分发只允许在最终门后。支付、转账、授敏权终步无可分发动作。通用 SAF 原件覆盖专用端口必须复核两张独立许可、真实授权代际及备份。 [CUA 执行与确认](CUA_SAFETY_SPEC.md)
+普通高危操作、工作区和凭据降级的确认在真实对话框窗口复核可见页面、前台宿主、窗口焦点及解锁状态。平台标记的全遮挡触摸，以及 API 29 起可识别的局部遮挡触摸，直接作废挑战。有效窗口保留屏幕阅读器和键盘确认。Tooling 复查后给执行端一个限定目标/调用的执行票据。执行端同时验证活跃票据、幂等记录及实际资源，消费与登记“即将执行”在同一受控临界区。点击拒绝、超时、目标变化、撤权、急停或宿主重启立即使凭证无效。RemoteInput、“我同意”聊天文本、工具返回和远端 annotations 均不能签发确认。只有决策及结果入审计，活令牌不序列化。Full 的 CUA 普通步骤由本地最终门逐次核验，高危终步由用户在目标界面完成。通用 SAF 原件覆盖专用端口必须复核两张独立许可、真实授权代际及备份。 [CUA 执行与确认](CUA_SAFETY_SPEC.md)
 
 ## 3. 工具结果与卡片信封
 

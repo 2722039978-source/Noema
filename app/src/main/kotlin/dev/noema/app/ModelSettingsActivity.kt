@@ -3,6 +3,7 @@ package dev.noema.app
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -18,6 +19,7 @@ import dev.noema.design.NoemaTheme
 class ModelSettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         useNoemaEdgeToEdge()
         val app = application as NoemaApplication
         val initial = intent.getStringExtra(ProfileId)

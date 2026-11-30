@@ -22,20 +22,23 @@ data class ModelHttpFailure internal constructor(
     private val invalidModel: Boolean,
     private val safeModelId: String?,
     private val deepSeek: Boolean,
+    internal val catalogUnsupported: Boolean = false,
 ) {
     fun userMessage(): String = when (statusCode) {
         400 -> if (invalidModel) {
             val model = safeModelId?.let { "模型 ID「$it」" } ?: "所选模型 ID"
             val example = if (deepSeek) "（如 deepseek-flash）" else ""
-            "${model}不存在或不可用，请在模型设置中选择正确模型$example"
+            "${model}不存在或不可用，请在模型设置中选择正确模型$example（HTTP 400）"
         } else "${summary ?: "请求参数不符合服务商要求"}（HTTP 400）"
         401, 403 -> "API Key 无效、已过期或无权访问该模型（HTTP $statusCode）"
         402 -> "服务商账户余额不足，请充值后重试（HTTP 402）"
-        404 -> "API 接口地址不正确（HTTP 404），请检查服务地址"
+        404 -> if (invalidModel) "所选模型不存在或不可用（HTTP 404）" else "API 接口地址不正确（HTTP 404），请检查服务地址"
         407 -> "${HttpsConnectionFailure.ProxyAuthentication.userMessage}（HTTP 407）"
         429 -> "请求过于频繁或额度超限（HTTP 429）"
         else -> "HTTP $statusCode · ${summary ?: "服务商未能处理请求"}"
     }
+
+    internal fun setupMessage(): String = listOfNotNull(userMessage(), errorCode ?: errorType).joinToString(" · ")
 }
 
 internal fun Response.modelFailure(profile: ModelProfile, secret: String): LlmStreamEvent.Failed {
@@ -47,7 +50,7 @@ internal fun Response.modelFailure(profile: ModelProfile, secret: String): LlmSt
     val message = error?.errorField("message").orEmpty()
     val invalidModel = providerCode in modelErrorCodes || providerType in modelErrorCodes ||
         "invalid model" in message || "未知模型" in message || "模型不存在" in message || "模型不可用" in message ||
-        ("model" in message && modelUnavailable.any { it in message })
+        (modelWord.containsMatchIn(message) && modelUnavailable.any { it in message })
     val summary = when {
         invalidModel -> "所选模型不存在或不可用"
         providerCode == "context_length_exceeded" || providerType == "context_length_exceeded" ||
@@ -72,9 +75,11 @@ internal fun Response.modelFailure(profile: ModelProfile, secret: String): LlmSt
     val safeModelId = profile.modelId.takeIf {
         code == 400 && invalidModel && it.isDisplayableModelId() && !it.contains(secret, ignoreCase = true)
     }
+    val catalogUnsupported = code in missingCatalogRoutes && !invalidModel &&
+        providerCode !in rejectedCatalogRequests && providerType !in rejectedCatalogRequests
     return LlmStreamEvent.Failed(reason, retry, ModelHttpFailure(
         code, providerCode?.safeErrorField(secret), providerType?.safeErrorField(secret), summary,
-        invalidModel, safeModelId, profile.protocol == LlmProtocol.DeepSeekChat,
+        invalidModel, safeModelId, profile.protocol == LlmProtocol.DeepSeekChat, catalogUnsupported,
     ))
 }
 
@@ -111,8 +116,11 @@ private fun retryAfterMillis(value: String?): Long? {
 }
 
 private const val MAX_ERROR_BYTES = 16_384L
+private val modelWord = Regex("\\bmodel\\b")
 private val modelUnavailable = listOf("not found", "not exist", "unknown model", "is not valid", "is invalid", "not available", "no access")
 private val retryableHttpCodes = setOf(408, 429, 502, 503, 504)
+private val missingCatalogRoutes = setOf(404, 405, 501)
+private val rejectedCatalogRequests = setOf("authentication_error", "invalid_api_key", "permission_error", "insufficient_quota", "rate_limit_error", "rate_limit_exceeded")
 private val modelErrorCodes = setOf("invalid_model", "invalid_model_id", "model_not_found", "model_not_available", "unsupported_model")
 private val publicErrorCodes = setOf(
     "api_error", "authentication_error", "billing_hard_limit_reached", "context_length_exceeded",

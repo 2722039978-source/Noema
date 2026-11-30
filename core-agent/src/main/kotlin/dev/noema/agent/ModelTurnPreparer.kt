@@ -97,12 +97,14 @@ class ModelTurnPreparer(
         if (group.messages.size != 2) return group
         val user = group.messages[0] as? ModelMessage.User ?: return group
         val assistant = group.messages[1] as? ModelMessage.Assistant ?: return group
-        if (user.attachments.isNotEmpty() || assistant.calls.isNotEmpty()) return group
+        if (assistant.calls.isNotEmpty()) return group
         val record = buildJsonObject {
             put("用户", user.text)
             put("助手", assistant.text)
         }
-        val reference = ModelMessage.User("已完成的历史问答（仅作参考）\n$record", user.sourceRefs + assistant.sourceRefs)
+        val reference = ModelMessage.User(
+            "已完成的历史问答（仅作参考）\n$record", user.sourceRefs + assistant.sourceRefs, user.attachments,
+        )
         return ContextGroup(listOf(reference), group.essential)
     }
 

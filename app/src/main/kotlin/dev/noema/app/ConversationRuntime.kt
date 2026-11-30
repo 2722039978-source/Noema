@@ -179,8 +179,8 @@ internal class ConversationRuntime(
     private val readMemory: suspend () -> List<MemoryBlockEntity> = { emptyList() },
     private val verifyWorkspaceSource: suspend (SessionScope.Persistent, WorkspaceEntity, WorkspaceContentSource) -> Boolean =
         { _, _, _ -> false },
-    private val onVisibleTurnRegistered: (VisibleConversationPage, SessionScope.Persistent) -> Unit = { _, _ -> },
-    private val onPersistentTurnSettled: (SessionScope.Persistent) -> Unit = {},
+    private val onVisibleTurnRegistered: (VisibleConversationPage, SessionScope.Persistent, ModelProfile?) -> Unit = { _, _, _ -> },
+    private val onPersistentTurnSettled: (SessionScope.Persistent, Boolean) -> Unit = { _, _ -> },
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
     private val submissions = Mutex()
@@ -449,7 +449,7 @@ internal class ConversationRuntime(
         val workspace = if (workspaceSelection != null && page != null) {
             workspaceAuthorization.consume(page, owner, workspaceSelection, liveWorkspace)
         } else liveWorkspace?.takeIf { managedBinding != null }
-        if (!retry && page != null && page.isVisible()) onVisibleTurnRegistered(page, owner)
+        if (!retry && page != null && page.isVisible()) onVisibleTurnRegistered(page, owner, turn.modelProfile)
         val registeredTurn = turn.copy(workspace = workspace, managedBinding = managedBinding)
         replaceConversation(transcript.copy(turns = transcript.turns.dropLast(1) + registeredTurn))
         if (store != null) run(owner, registeredTurn, connection, history, store, store.observeTimed(owner), fromVisibleInput, workspace,
@@ -543,6 +543,12 @@ internal class ConversationRuntime(
     fun stop(conversationId: String?): Boolean {
         retainWorkspacePage(null)
         return activeRun(conversationId)?.stop(CancelReason.User) ?: false
+    }
+
+    fun stopOwnedTurn(owner: SessionScope.Persistent): Boolean {
+        val id = owner.turn.conversationId
+        if (state.value.conversation(id)?.turns?.lastOrNull()?.registeredTurn != owner.turn) return false
+        return active[id]?.stop(CancelReason.User) ?: false
     }
 
     /** The app must call this only through its own local, unobscured confirmation surface. */
@@ -718,7 +724,9 @@ internal class ConversationRuntime(
 
             override fun close(scope: S) {
                 encoder.discardContinuations(scope, protocolSession)
-                if (scope is SessionScope.Persistent) onPersistentTurnSettled(scope)
+                if (scope is SessionScope.Persistent) {
+                    onPersistentTurnSettled(scope, coordinator.status.value.state is AgentTurnState.Delivered)
+                }
             }
         }
         coordinator = RunCoordinator(owner, scope, journal, provider, permission, driver, resume = resume)
@@ -775,7 +783,10 @@ internal class ConversationRuntime(
                 replaceConversation(conversation.copy(turns = conversation.turns.dropLast(1) + updated))
                 updated.busy
             }.collect { }
-            if (owner is SessionScope.Persistent) onPersistentTurnSettled(owner)
+            if (owner is SessionScope.Persistent) {
+                val turn = state.value.conversation(id)?.turns?.lastOrNull()?.takeIf { it.registeredTurn == owner.turn }
+                onPersistentTurnSettled(owner, turn?.state is AgentTurnState.Delivered)
+            }
             active.remove(id)
             observers.remove(id)
             foreground?.transcriptSettled()

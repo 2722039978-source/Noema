@@ -24,15 +24,26 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class ModelProfileStore(private val dao: ModelProfileDao, private val changed: () -> Unit) {
+    private class SetupVersion(val revision: String, val usable: AtomicBoolean = AtomicBoolean(true))
+
     private val updates = Mutex()
+    private val setupVersions = mutableMapOf<String, SetupVersion>()
     val profiles = dao.observeAll().distinctUntilChanged()
     fun profile(id: String) = dao.observe(id).distinctUntilChanged()
 
     suspend fun isCurrent(profile: ModelProfile): Boolean = dao.find(profile.profileId)?.let {
         it.enabled && it.capabilities()?.profile == profile
     } == true
+
+    suspend fun setupVersionFence(row: ModelProfileEntity): (() -> Boolean)? = updates.withLock {
+        val current = dao.find(row.profileId)
+        if (setupVersions[row.profileId]?.revision != current?.revision) invalidateSetupVersion(row.profileId)
+        if (current?.revision != row.revision) return@withLock null
+        setupVersions.getOrPut(row.profileId) { SetupVersion(row.revision) }.usable::get
+    }
 
     suspend fun saveAndActivate(
         profile: ModelProfileEntity,
@@ -43,10 +54,12 @@ internal class ModelProfileStore(private val dao: ModelProfileDao, private val c
         val current = dao.find(editing?.profileId ?: profile.profileId)
         if (current?.revision != editing?.revision) return@withLock ModelActivation.Stale
         val capabilities = profile.capabilities() ?: return@withLock ModelActivation.Stale
-        val newBinding = current?.profileId != profile.profileId
-        if (current != null && current.origin != profile.origin && !newBinding) return@withLock ModelActivation.Stale
-        if (newBinding && dao.find(profile.profileId) != null) return@withLock ModelActivation.Stale
         val binding = CredentialBinding.forModel(capabilities.profile)
+        val newBinding = current?.profileId != profile.profileId
+        if (current != null && !newBinding &&
+            current.reusableCredentialFor(ModelProvider.valueOf(profile.provider), capabilities.profile.endpoint) != binding
+        ) return@withLock ModelActivation.Stale
+        if (newBinding && dao.find(profile.profileId) != null) return@withLock ModelActivation.Stale
         // A successful vault write must be followed by the profile transaction even if the editor closes.
         withContext(NonCancellable) {
             when (val credential = resolveCredential(binding)) {
@@ -55,6 +68,8 @@ internal class ModelProfileStore(private val dao: ModelProfileDao, private val c
                 is CredentialWrite.Failed -> return@withContext ModelActivation.CredentialFailed(credential.reason)
                 is CredentialWrite.Stored -> Unit
             }
+            // Commit or replace the revision only after revoking in-flight setup requests for it.
+            current?.let { invalidateSetupVersion(it.profileId) }
             var saved = false
             try {
                 saved = dao.putAndSelect(profile, current)
@@ -64,11 +79,27 @@ internal class ModelProfileStore(private val dao: ModelProfileDao, private val c
                 }
             }
             if (!saved) return@withContext ModelActivation.Stale
-            if (newBinding) current?.capabilities()?.profile?.let { retired ->
-                runCatching { discardUnboundCredential(CredentialBinding.forModel(retired)) }
+            if (newBinding) current?.storedCredentialBinding()?.let { retired ->
+                runCatching { discardUnboundCredential(retired) }
             }
             changed()
             ModelActivation.Activated(profile.copy(enabled = true, selected = true))
+        }
+    }
+
+    suspend fun remove(
+        row: ModelProfileEntity,
+        removeCredential: suspend (CredentialBinding) -> Boolean,
+    ): ModelRemoval = updates.withLock {
+        val current = dao.find(row.profileId)?.takeIf { it.revision == row.revision }
+            ?: return@withLock ModelRemoval.Stale
+        withContext(NonCancellable) {
+            invalidateSetupVersion(current.profileId)
+            val binding = current.storedCredentialBinding()
+            if (binding != null && !removeCredential(binding)) return@withContext ModelRemoval.CredentialCleanupFailed
+            if (dao.deleteIfCurrent(current.profileId, current.revision) != 1) return@withContext ModelRemoval.Stale
+            changed()
+            ModelRemoval.Removed
         }
     }
 
@@ -78,19 +109,30 @@ internal class ModelProfileStore(private val dao: ModelProfileDao, private val c
     }
 
     suspend fun setEnabled(id: String, enabled: Boolean): Boolean = updates.withLock {
+        val current = dao.find(id) ?: return@withLock false
+        if (current.enabled == enabled) return@withLock false
+        invalidateSetupVersion(id)
         (dao.setEnabled(id, enabled) > 0).also { if (it) changed() }
     }
 
     suspend fun setTemporaryApproval(row: ModelProfileEntity, allowed: Boolean): Boolean = updates.withLock {
         val profile = row.capabilities()?.profile ?: return@withLock false
         if (!row.enabled || !ModelProvider.valueOf(row.provider).compatible) return@withLock false
+        if (dao.find(row.profileId)?.revision != row.revision) return@withLock false
         val nextRevision = if (allowed) row.revision else UUID.randomUUID().toString()
         val approval = if (allowed) temporaryApprovalFingerprint(profile) else null
+        if (!allowed) invalidateSetupVersion(row.profileId)
         (dao.setTemporaryApproval(row.profileId, row.revision, nextRevision, approval) > 0).also {
             if (it) changed()
         }
     }
+
+    private fun invalidateSetupVersion(id: String) {
+        setupVersions.remove(id)?.usable?.set(false)
+    }
 }
+
+internal enum class ModelRemoval { Removed, Stale, CredentialCleanupFailed }
 
 internal sealed interface ModelActivation {
     data class Activated(val profile: ModelProfileEntity) : ModelActivation
@@ -107,8 +149,8 @@ internal enum class ModelProvider(
     val presetIds: List<String> = emptyList(),
 ) {
     DeepSeek("DeepSeek", LlmProtocol.DeepSeekChat, "https://api.deepseek.com/chat/completions", listOf("deepseek-flash", "deepseek-v4-pro")),
-    OpenAi("OpenAI", LlmProtocol.OpenAiResponses, "https://api.openai.com/v1/responses", listOf("gpt-6.2-sol", "gpt-5.4")),
-    Anthropic("Claude", LlmProtocol.AnthropicMessages, "https://api.anthropic.com/v1/messages", listOf("claude-sonnet-5-5", "claude-sonnet-4-6")),
+    OpenAi("OpenAI", LlmProtocol.OpenAiResponses, "https://api.openai.com/v1/responses",
+        listOf("gpt-5.4-mini", "gpt-5.4", "gpt-6.2-sol", "gpt-6.2-astra")),
     CompatibleChat("兼容 Chat", LlmProtocol.OpenAiChat, null),
     CompatibleResponses("兼容 Responses", LlmProtocol.OpenAiResponses, null),
     ;
@@ -139,15 +181,13 @@ internal enum class ModelProvider(
 }
 
 internal enum class ModelReasoningMode {
-    EndpointDefault, OpenAiFourLevels, DeepSeekEffort, AnthropicAdaptive, AnthropicManual,
+    EndpointDefault, OpenAiFourLevels, DeepSeekEffort,
     ;
 
     fun support(): ReasoningSupport = when (this) {
         EndpointDefault -> ReasoningSupport.Unsupported
         OpenAiFourLevels -> ReasoningSupport.OpenAi(listOf("low", "medium", "high", "xhigh"))
         DeepSeekEffort -> ReasoningSupport.DeepSeek(DeepSeekReasoning.Effort)
-        AnthropicAdaptive -> ReasoningSupport.AnthropicAdaptive(listOf("low", "medium", "high", "max"))
-        AnthropicManual -> ReasoningSupport.AnthropicManual(PINNED_ANTHROPIC_OUTPUT)
     }
 }
 
@@ -156,24 +196,18 @@ internal data class VerifiedModelLimits(
     val maxOutput: Int,
     val reasoning: ModelReasoningMode,
     val supportsImages: Boolean,
-    val manualThinking: Boolean = false,
 )
 
-// https://developers.openai.com/api/docs/models/gpt-6.2-sol
-// https://api-docs.deepseek.com/api/list-models/
-// https://platform.claude.com/docs/en/models/overview
+// https://developers.openai.com/api/docs/models/
+// https://api-docs.deepseek.com/quick_start/pricing/
 internal fun verifiedModelLimits(provider: ModelProvider, modelId: String): VerifiedModelLimits? = when (provider) {
     ModelProvider.OpenAi -> when (modelId) {
+        "gpt-5.4-mini" -> VerifiedModelLimits(400_000, 128_000, ModelReasoningMode.OpenAiFourLevels, supportsImages = true)
         "gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.4" -> VerifiedModelLimits(1_050_000, 128_000, ModelReasoningMode.OpenAiFourLevels, supportsImages = true)
         else -> null
     }
     ModelProvider.DeepSeek -> when (modelId) {
         "deepseek-flash", "deepseek-v4-pro" -> VerifiedModelLimits(1_048_576, 393_216, ModelReasoningMode.DeepSeekEffort, supportsImages = modelId == "deepseek-flash")
-        else -> null
-    }
-    ModelProvider.Anthropic -> when (modelId) {
-        "claude-sonnet-5-5" -> VerifiedModelLimits(1_000_000, PINNED_ANTHROPIC_OUTPUT, ModelReasoningMode.AnthropicAdaptive, supportsImages = true)
-        "claude-sonnet-4-6" -> VerifiedModelLimits(1_000_000, PINNED_ANTHROPIC_OUTPUT, ModelReasoningMode.AnthropicAdaptive, supportsImages = true, manualThinking = true)
         else -> null
     }
     ModelProvider.CompatibleResponses, ModelProvider.CompatibleChat -> null
@@ -192,7 +226,6 @@ internal data class ModelProfileDraft(
     val window: String = defaultWindow(provider, modelId).toString(),
     val output: String = defaultOutput(provider, modelId).toString(),
     val supportsTools: Boolean = verifiedModelLimits(provider, modelId) != null,
-    val manualThinking: Boolean = false,
     val supportsImages: Boolean = verifiedModelLimits(provider, modelId)?.supportsImages == true,
 ) {
     fun validated(
@@ -216,14 +249,7 @@ internal data class ModelProfileDraft(
             validBudget(provider.protocol, windowTokens, it, limits?.maxOutput ?: windowTokens)
         } ?: return invalid("输出上限需在模型限制内，并为输入留出空间")
         if (supportsImages && limits?.supportsImages == false) return invalid("此模型仅支持文本输入")
-        val reasoning = when {
-            manualThinking && limits?.manualThinking == true -> {
-                if (outputTokens < 2048) return invalid("手工推理至少需要 2048 个输出 token")
-                ModelReasoningMode.AnthropicManual
-            }
-            limits != null -> limits.reasoning
-            else -> ModelReasoningMode.EndpointDefault
-        }
+        val reasoning = limits?.reasoning ?: ModelReasoningMode.EndpointDefault
         val record = ModelProfileEntity(
             profileId = profileId, title = display, provider = provider.name, modelId = id,
             endpoint = endpoint.toString(), origin = httpsOrigin(endpoint), revision = revision,
@@ -269,7 +295,7 @@ internal fun ModelProfileDraft.prepareSave(
 ): ModelDraftValidation {
     val result = validated(editing?.profileId ?: UUID.randomUUID().toString())
     if (result !is ModelDraftValidation.Valid) return result
-    val row = if (editing != null && (editing.origin != result.profile.origin || replacesCredential)) {
+    val row = if (editing != null && (replacesCredential || editing.reusableCredentialFor(provider, endpoint()) == null)) {
         result.profile.copy(profileId = UUID.randomUUID().toString())
     } else result.profile
     if (!provider.compatible || !temporaryConfirmed) return ModelDraftValidation.Valid(row)
@@ -279,23 +305,47 @@ internal fun ModelProfileDraft.prepareSave(
 
 internal fun ModelProfileEntity.capabilities(): ModelCapabilities? = runCatching {
     val kind = ModelProvider.valueOf(provider)
-    val endpointUri = if (kind == ModelProvider.DeepSeek) requireNotNull(deepSeekEndpoint(endpoint)) else URI(endpoint)
+    val profile = configuredProfile(kind)
     val limits = verifiedModelLimits(kind, modelId)
     val mode = ModelReasoningMode.valueOf(reasoningMode)
     val window = requireNotNull(windowTokens)
-    val profile = ModelProfile(profileId, revision, modelId, endpointUri, kind.protocol)
     require(profileId.isNotBlank() && revision.isNotBlank() && validModelId(modelId))
-    require(origin == httpsOrigin(endpointUri))
+    require(retiredDeepSeekHint(kind, modelId) == null)
     require(validBudget(kind.protocol, window, outputTokens, limits?.maxOutput ?: window))
-    require(kind.allowsConfiguredEndpoint(profile))
     if (limits != null) {
-        require(capabilityVersion == OFFICIAL_CAPABILITIES && window <= limits.window && (!supportsImages || limits.supportsImages))
-        require(mode == limits.reasoning || (mode == ModelReasoningMode.AnthropicManual && limits.manualThinking && outputTokens >= 2048))
+        val verified = capabilityVersion == OFFICIAL_CAPABILITIES && mode == limits.reasoning
+        val legacyMini = kind == ModelProvider.OpenAi && modelId == "gpt-5.4-mini" &&
+            capabilityVersion == LOCAL_CAPABILITIES && mode == ModelReasoningMode.EndpointDefault
+        require((verified || legacyMini) && window <= limits.window && (!supportsImages || limits.supportsImages))
     } else {
         require(capabilityVersion == LOCAL_CAPABILITIES && mode == ModelReasoningMode.EndpointDefault)
     }
     ModelCapabilities(profile, window, outputTokens, supportsTools, mode.support(), supportsImages = supportsImages)
 }.getOrNull()
+
+private fun ModelProfileEntity.configuredProfile(kind: ModelProvider): ModelProfile {
+    val uri = if (kind == ModelProvider.DeepSeek) requireNotNull(deepSeekEndpoint(endpoint)) else URI(endpoint)
+    val profile = ModelProfile(profileId, revision, modelId, uri, kind.protocol)
+    require(origin == httpsOrigin(uri) && kind.allowsConfiguredEndpoint(profile))
+    return profile
+}
+
+private fun ModelProfileEntity.storedCredentialBinding(): CredentialBinding? =
+    runCatching { CredentialBinding.forModelProfile(profileId, origin) }.getOrNull()
+
+// Do not derive a new destination from an unsupported legacy provider or a mismatched stored origin.
+internal fun ModelProfileEntity.reusableCredentialFor(targetProvider: ModelProvider, target: URI?): CredentialBinding? = runCatching {
+    val previous = ModelProvider.valueOf(provider)
+    require(target != null && httpsOrigin(target) == origin && previous.compatible == targetProvider.compatible)
+    configuredProfile(previous)
+    storedCredentialBinding()
+}.getOrNull()
+
+internal fun ModelCapabilities.forSetupProbe(provider: ModelProvider): ModelCapabilities {
+    if (provider != ModelProvider.CompatibleResponses) return this
+    val known = verifiedModelLimits(ModelProvider.OpenAi, profile.modelId) ?: return this
+    return copy(reasoning = known.reasoning.support())
+}
 
 internal fun ModelProfileEntity.toConnection(
     credentials: ModelCredentialProvider,
@@ -352,7 +402,7 @@ private fun officialEndpoint(input: String, canonical: String): URI? = runCatchi
 
 internal fun ModelProfileEntity.editDraft(): ModelProfileDraft {
     val kind = ModelProvider.entries.firstOrNull { it.name == provider }
-        ?: return ModelProvider.CompatibleResponses.defaultDraft(modelId).copy(title = title)
+        ?: return ModelProvider.CompatibleChat.defaultDraft(modelId).copy(title = title)
     return ModelProfileDraft(
         provider = kind,
         modelId = modelId,
@@ -361,7 +411,6 @@ internal fun ModelProfileEntity.editDraft(): ModelProfileDraft {
         window = windowTokens?.toString().orEmpty(),
         output = outputTokens.toString(),
         supportsTools = supportsTools,
-        manualThinking = reasoningMode == ModelReasoningMode.AnthropicManual.name,
         supportsImages = supportsImages,
     )
 }
@@ -371,7 +420,6 @@ private fun validBudget(protocol: LlmProtocol, window: Int, output: Int, max: In
     return window >= 1024 && output in minimumOutput..max && output < window - (window + 19L) / 20L
 }
 
-private const val PINNED_ANTHROPIC_OUTPUT = 128_000
 private fun defaultWindow(provider: ModelProvider, modelId: String): Int {
     val preferred = if (provider.compatible) 128_000 else 200_000
     return verifiedModelLimits(provider, modelId)?.window?.coerceAtMost(preferred) ?: preferred

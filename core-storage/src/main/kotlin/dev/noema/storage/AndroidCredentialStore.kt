@@ -30,7 +30,10 @@ data class CredentialBinding private constructor(
 
     companion object {
         fun forModel(profile: ModelProfile) =
-            CredentialBinding(profile.profileId, httpsOrigin(profile.endpoint), CredentialPurpose.ModelApi)
+            forModelProfile(profile.profileId, httpsOrigin(profile.endpoint))
+
+        fun forModelProfile(profileId: String, origin: String) =
+            CredentialBinding(profileId, origin, CredentialPurpose.ModelApi)
 
         fun forMcp(serverId: String, endpoint: URI) =
             CredentialBinding(serverId, httpsOrigin(endpoint), CredentialPurpose.McpApi)

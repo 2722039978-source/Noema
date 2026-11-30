@@ -9,6 +9,7 @@ data class CuaTarget(val packageName: String, val windowId: Int, val nodeRef: St
 
 enum class HumanFinalStep(val effectiveClass: CuaActionClass) {
     Pay(CuaActionClass.Pay), Transfer(CuaActionClass.Transfer), GrantSensitivePermission(CuaActionClass.GrantSensitivePermission),
+    SensitiveInput(CuaActionClass.Handoff),
 }
 
 data class CuaStepKey(val sessionId: String, val runId: String, val callId: String, val stepId: String, val argsDigest: String) {

@@ -104,6 +104,7 @@ sealed interface LlmStreamEvent {
         val reason: StreamFailure,
         val retryAfterMs: Long? = null,
         val http: ModelHttpFailure? = null,
+        internal val diagnostic: String? = null,
     ) : LlmStreamEvent {
         fun userMessage(): String = http?.userMessage() ?: when (reason) {
             StreamFailure.Authentication -> "请检查 API Key 是否可用，以及是否有权访问所选模型"

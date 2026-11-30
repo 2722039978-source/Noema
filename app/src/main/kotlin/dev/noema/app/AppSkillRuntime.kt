@@ -55,6 +55,8 @@ internal data class AppToolPolicy(
     val externalDispatch: (suspend (ExternalToolInvocation, suspend () -> SkillResult) -> SkillResult)? = null,
     val resultPermitsOtherDestinations: Boolean = true,
     val scopeAvailable: (SessionScope) -> Boolean = { true },
+    val userBoundDeviceTask: Boolean = false,
+    val resultSourceCurrent: ((String, SessionScope) -> Boolean)? = null,
 )
 
 internal data class ExternalToolInvocation(
@@ -114,9 +116,12 @@ internal class AppSkillSession(
         val manifest: SkillManifest, val sourceRefs: Set<String>,
     )
     private val mode = if (owner is SessionScope.Persistent) SessionMode.Persistent else SessionMode.Ephemeral
-    private val workspaceIndex = registry.index.value.asSequence().map { it.key.skillId }
-        .filter { it.isWorkspaceSkill() && workspaceToolAvailable(it) }.toSet()
-    private val discovered = registry.discover(mode, task, workspaceIndex).filter {
+    private val explicitlyScoped = registry.index.value.asSequence().map { it.key }
+        .filter { key ->
+            (key.skillId.isWorkspaceSkill() && workspaceToolAvailable(key.skillId)) ||
+                policies[key]?.let { it.userBoundDeviceTask && it.scopeAvailable(owner) } == true
+        }.mapTo(mutableSetOf()) { it.skillId }
+    private val discovered = registry.discover(mode, task, explicitlyScoped).filter {
         workspaceToolAvailable(it.key.skillId) &&
             policies[it.key]?.let { policy -> policy.osAvailable() && policy.scopeAvailable(owner) } == true
     }
@@ -127,6 +132,7 @@ internal class AppSkillSession(
     private val indexSource = "local-index:${owner.turn.runId}"
     private val rootSources = roots.mapTo(mutableSetOf(), ::workspaceRootSource)
     private val fileSources = ConcurrentHashMap<String, WorkspaceContentSource>()
+    private val liveResultSources = ConcurrentHashMap<String, (String, SessionScope) -> Boolean>()
     private val indexText = JsonArray(discovered.map { entry ->
         buildJsonObject {
             put("id", entry.key.skillId)
@@ -169,6 +175,7 @@ internal class AppSkillSession(
     }
 
     suspend fun isSourceCurrent(ref: String): Boolean {
+        liveResultSources[ref]?.let { return it(ref, owner) }
         if (!ref.startsWith("workspace-file:")) return true
         val source = fileSources[ref] ?: return false
         return verifyWorkspaceSource(source)
@@ -202,7 +209,11 @@ internal class AppSkillSession(
             val workspaceRoot = call.arguments.string("workspaceId")
                 ?.takeIf { tool.key.skillId.isWorkspaceSkill() && it in roots }
                 ?.let(::workspaceRootSource)
-            if (!isCurrent() || (workspaceRoot != null && !disclosure.revalidateSources(setOf(workspaceRoot)))) {
+            if (!isCurrent() ||
+                (policy.userBoundDeviceTask && (!currentModel() || !disclosure.revalidateSources(sourceRefs))) ||
+                (workspaceRoot != null && !disclosure.revalidateSources(sourceRefs + workspaceRoot)) ||
+                !isCurrent()
+            ) {
                 return@Valid SkillResult.Failure(SkillFailureCode.Denied, "工具执行边界已失去授权", ToolEffectState.NotDispatched)
             }
             val context = ToolExecutionContext(scope, call.callId, tool.key, grant, epoch, scopedAccess(scope), sourceRefs)
@@ -233,6 +244,10 @@ internal class AppSkillSession(
                         parents.add(ref)
                     }
                     for (ref in result.modelResult.sourceRefs) {
+                        policy.resultSourceCurrent?.let { verify ->
+                            require(verify(ref, scope))
+                            liveResultSources[ref] = verify
+                        }
                         if (parents.isEmpty()) disclosure.register(ref, resultDisclosure, policy.resultPermitsOtherDestinations)
                         else disclosure.derive(ref, parents, resultDisclosure, policy.resultPermitsOtherDestinations)
                     }
@@ -258,8 +273,10 @@ internal class AppSkillSession(
         val normalLowRisk = effect in setOf(SkillEffect.Read, SkillEffect.PrivateDraft)
         val autoManagedWrite = automatic && call.key.skillId == "workspace.write" && effect == SkillEffect.Publish &&
             policy.action == "ManagedWorkspaceWrite"
+        val autoDeviceTask = policy.userBoundDeviceTask && call.key.skillId.startsWith("cua.") &&
+            effect == SkillEffect.DeviceWrite && policy.scopeAvailable(owner)
         val requiresConfirmation = policy.externalDispatch != null || policy.confirm ||
-            (workspaceCall && !automatic) || (!normalLowRisk && !autoManagedWrite)
+            (workspaceCall && !automatic) || (!normalLowRisk && !autoManagedWrite && !autoDeviceTask)
         return PermissionFacts(
             epoch = currentEpoch,
             available = registry.active(call.key, mode) != null,
@@ -269,7 +286,7 @@ internal class AppSkillSession(
             privacyAllows = policy.externalDispatch == null || disclosure.canRequestExternalDisclosure(record.sourceRefs),
             durableEffect = effect in setOf(SkillEffect.Publish, SkillEffect.Delete, SkillEffect.DeviceWrite, SkillEffect.Unknown),
             requiresConfirmation = requiresConfirmation,
-            lowRisk = !requiresConfirmation && (normalLowRisk || autoManagedWrite),
+            lowRisk = !requiresConfirmation && (normalLowRisk || autoManagedWrite || autoDeviceTask),
             humanSummary = record.manifest.index.shortTitle + " · " + request.targetFingerprint +
                 if (policy.externalDispatch != null) "\n将发送以下完整参数\n" + record.args.toString()
                 else if (call.key.skillId == "memory.upsert") "\n标题 ${record.args.string("title")}\n${record.args.string("content")}"
@@ -320,6 +337,7 @@ internal class AppSkillSession(
 internal fun <A : Any> packSkill(
     packId: String, id: String, title: String, purpose: String, tags: Set<String>,
     effect: SkillEffect, kinds: Set<PayloadKind>, schema: JsonObject, rules: String, policy: AppToolPolicy,
+    maxResultBytes: Int = 8_000,
     tool: (SkillKey) -> SkillTool<A>,
 ): PackSkill {
     val digest = MessageDigest.getInstance("SHA-256").digest("$id\n$schema\n$rules".toByteArray(Charsets.UTF_8))
@@ -328,7 +346,7 @@ internal fun <A : Any> packSkill(
     val index = SkillIndexEntry(key, title, purpose, tags, effect, Availability.Available)
     val manifest = SkillManifest(index, 1, packId, setOf(id), setOf(effect), setOf(SessionMode.Persistent), kinds, id)
     return PackSkill(InstalledSkill(manifest, tool(key)) {
-        SkillDetail(key, rules, schema, JsonObject(emptyMap()), "本机核验事实与引用", id, 8_000)
+        SkillDetail(key, rules, schema, JsonObject(emptyMap()), "本机核验事实与引用", id, maxResultBytes)
     }, policy)
 }
 

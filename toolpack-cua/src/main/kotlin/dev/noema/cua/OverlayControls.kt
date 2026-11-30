@@ -28,10 +28,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalViewConfiguration
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -44,43 +41,15 @@ import kotlin.math.abs
 
 @Composable
 internal fun OverlayControls(
-    expanded: Boolean,
     confirmed: Boolean,
     status: OverlayStatus,
+    stepLabel: String?,
     availableHeight: Dp,
     onDrag: (Float, Float) -> Unit,
-    onToggle: () -> Unit,
     onConfirm: () -> Unit,
-    onAudit: () -> Unit,
+    onReturn: () -> Unit,
     onStop: () -> Unit,
 ) {
-    val outer = Modifier.fillMaxWidth()
-        .heightIn(max = availableHeight)
-        .shadow(NoemaSpacing.FloatingElevation, NoemaShapes.Pill)
-        .clip(NoemaShapes.Pill)
-        .background(NoemaColors.Canvas.copy(alpha = .96f))
-        .border(NoemaSpacing.Hairline, Brush.horizontalGradient(listOf(
-            NoemaColors.EffortStart.copy(alpha = .5f), NoemaColors.EffortEnd.copy(alpha = .5f),
-        )), NoemaShapes.Pill)
-    if (!expanded) {
-        Row(
-            outer.padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier.size(NoemaSpacing.TouchTarget).overlayHandle(onDrag, onToggle).semantics {
-                    role = Role.Button
-                    contentDescription = "展开读屏悬浮窗"
-                    onClick { onToggle(); true }
-                },
-                contentAlignment = Alignment.Center,
-            ) { OverlayOrb() }
-            OverlayStop(onStop)
-        }
-        return
-    }
-
     Column(
         Modifier.fillMaxWidth()
             .heightIn(max = availableHeight)
@@ -108,7 +77,7 @@ internal fun OverlayControls(
             ) {
                 OverlayOrb()
                 Text(
-                    if (confirmed) status.label else "确认控制窗",
+                    if (confirmed) stepLabel ?: status.label else "确认控制窗",
                     style = NoemaTypography.Action,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -123,13 +92,8 @@ internal fun OverlayControls(
                     Text("我已看到停止键", style = NoemaTypography.Action)
                 }
             } else {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = onAudit, modifier = Modifier.weight(1f).heightIn(min = NoemaSpacing.TouchTarget)) {
-                        Text("查看审计", style = NoemaTypography.Micro)
-                    }
-                    TextButton(onClick = onToggle, modifier = Modifier.weight(1f).heightIn(min = NoemaSpacing.TouchTarget)) {
-                        Text("缩成光球", style = NoemaTypography.Micro)
-                    }
+                TextButton(onClick = onReturn, modifier = Modifier.heightIn(min = NoemaSpacing.TouchTarget)) {
+                    Text("返回 Noema", style = NoemaTypography.Action)
                 }
             }
         }
@@ -163,7 +127,8 @@ private fun OverlayStop(onStop: () -> Unit) {
 
 private val OverlayStatus.label get() = when (this) {
     OverlayStatus.Observing -> "观察中"
-    OverlayStatus.AwaitingApproval -> "等待确认"
+    OverlayStatus.HandedOff -> "请在目标应用手动完成"
+    OverlayStatus.Completed -> "任务已完成"
     OverlayStatus.ExecutingStep -> "正在执行"
     OverlayStatus.Paused -> "已暂停"
 }
@@ -177,7 +142,7 @@ private class OverlayPointer {
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun Modifier.overlayHandle(onDrag: (Float, Float) -> Unit, onTap: (() -> Unit)? = null): Modifier {
+private fun Modifier.overlayHandle(onDrag: (Float, Float) -> Unit): Modifier {
     val pointer = remember { OverlayPointer() }
     val slop = LocalViewConfiguration.current.touchSlop
     return pointerInteropFilter { event ->
@@ -199,7 +164,6 @@ private fun Modifier.overlayHandle(onDrag: (Float, Float) -> Unit, onTap: (() ->
                 }
             }
             MotionEvent.ACTION_UP -> {
-                if (pointer.active && !pointer.dragging) onTap?.invoke()
                 pointer.active = false
             }
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> pointer.active = false

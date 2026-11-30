@@ -2,7 +2,6 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
-    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -27,10 +26,5 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
         <receiver android:name=".CuaStopReceiver" android:exported="false" />
-        <activity
-            android:name=".CuaApprovalActivity"
-            android:excludeFromRecents="true"
-            android:exported="false"
-            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
     </application>
 </manifest>

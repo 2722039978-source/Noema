@@ -10,24 +10,24 @@ class CuaDispatchBoundaryTest {
     private val owner = SessionScope.Persistent(TurnRef("conversation", "turn", "run"))
     private val task = CuaTaskAuthorization("page", "conversation", owner)
     private var callerActive = true
-    private val request = CuaStepRequest("snapshot", "node", CuaStepKey("session", "run", "call", "step", "a".repeat(64)),
-        CuaActionClass.Scroll, true, owner, 4L, callerActive = { callerActive })
+    private val request = CuaStepRequest("snapshot", CuaStepKey("session", "run", "call", "step", "a".repeat(64)),
+        CuaOperation.Tap("n1", null), owner, 4L, callerActive = { callerActive })
     private val snapshot = UiTreeSnapshot("snapshot", "session", 4L, "sample.app", 7, 11L, emptyList(), false)
-    private val candidate = LocalWindow.Candidate(listOf(0), "node-fingerprint", "滚动区域", true, false, null)
-    private val current = CuaSessionView(CuaPhase.AwaitingApproval, "session", "sample.app", 0, 4L)
-    private val target = CuaDispatchTarget(request, snapshot, candidate)
+    private val current = CuaSessionView(CuaPhase.Observing, "session", "sample.app", 0, 4L)
+    private val target = CuaDispatchTarget(request, snapshot)
 
-    @Test fun approvalReturnAndDispatchRequireTheOriginalLiveRunSessionAndWindowGeneration() {
+    @Test fun dispatchRequiresTheOriginalLiveRunSessionAndWindowGeneration() {
         fun matches(state: CuaSessionView = current, binding: CuaTaskAuthorization? = task,
             window: Int = 7, generation: Long = 11L) =
-            target.matches(state, binding, CuaPhase.AwaitingApproval, window, generation)
+            target.matches(state, binding, CuaPhase.Observing, window, generation)
 
         assertTrue(matches())
         assertFalse(matches(binding = null))
         assertFalse(matches(binding = task.copy(owner = owner.copy(turn = owner.turn.copy(runId = "other")))))
         assertFalse(matches(state = current.copy(sessionId = "other")))
         assertFalse(matches(state = current.copy(epoch = 5L)))
-        assertFalse(matches(state = current.copy(phase = CuaPhase.Observing)))
+        assertFalse(matches(state = current.copy(phase = CuaPhase.Executing)))
+        assertFalse(matches(state = current.copy(phase = CuaPhase.HandedOff)))
         assertFalse(matches(state = current.copy(phase = CuaPhase.Stopped)))
         assertFalse(matches(state = current.copy(targetPackage = "other.app")))
         assertFalse(matches(window = 8))
@@ -36,15 +36,21 @@ class CuaDispatchBoundaryTest {
         assertFalse(matches())
     }
 
-    @Test fun obscurationOtherDisplaysAndChangedNodesCannotPassTheFinalTargetCheck() {
-        assertTrue(target.matchesWindow("sample.app", 7, 0, 0, unobscured = true))
-        assertFalse(target.matchesWindow("sample.app", 7, 0, 0, unobscured = false))
-        assertFalse(target.matchesWindow("sample.app", 7, 1, 0, unobscured = true))
-        assertFalse(target.matchesWindow("sample.app", 8, 0, 0, unobscured = true))
-        assertFalse(target.matchesWindow("other.app", 7, 0, 0, unobscured = true))
-        assertTrue(target.matchesCandidate(candidate))
-        assertFalse(target.matchesCandidate(candidate.copy(fingerprint = "changed")))
-        assertFalse(target.matchesCandidate(candidate.copy(canForward = false)))
-        assertFalse(target.matchesCandidate(candidate.copy(hazard = CuaActionClass.Pay)))
+    @Test fun changedHitOnTheSamePathCannotPassTheFinalTargetCheck() {
+        val button = candidate(listOf(0), "n1", NodeBounds(10, 10, 80, 60), "Open details")
+        val plan = CuaGesturePlan(CuaPoint(45, 35), CuaPoint(45, 35))
+        val first = CuaActionTarget(CuaActionClass.Select, button, plan)
+        assertTrue(first.matches(first))
+        assertFalse(first.matches(first.copy(gesture = CuaGesturePlan(CuaPoint(46, 36), CuaPoint(46, 36)))))
+        assertFalse(first.matches(first.copy(candidate = button.copy(fingerprint = "changed"))))
+        assertFalse(first.matches(first.copy(effect = CuaActionClass.Pay)))
     }
 }
+
+internal fun candidate(
+    path: List<Int>, identity: String, bounds: NodeBounds, label: String,
+    clickable: Boolean = true, editable: Boolean = false, focused: Boolean = false,
+    scrollDirections: Set<CuaSwipeDirection> = emptySet(), hazard: CuaActionClass? = null,
+    role: CuaNodeRole = CuaNodeRole.Action,
+) = LocalWindow.Candidate(path, identity, identity + "-semantic", identity + "-fingerprint", label, role,
+    bounds, clickable, editable, focused, scrollDirections, hazard)

@@ -1,6 +1,6 @@
 # Noema · 原生 Android 架构
 
-**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。v0.1.0 的可用功能及实测范围见 [发布说明](releases/v0.1.0.md)。
+**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。当前版本的可用功能及实测范围见 [v0.1.3 发布说明](releases/v0.1.3.md)。
 
 | 施工问题 | 唯一规范来源 |
 |---|---|
@@ -95,12 +95,22 @@ flowchart LR
 |---|---|
 | OpenAI Responses · `api.openai.com/v1/responses` | `reasoning.effort`。支持四档的模型可映射 low / medium / high / xhigh。只发该模型接受值。仅有前三档时最后两档均为 high。兼容 Chat Completions 形态另用顶层 `reasoning_effort`。 [OpenAI 推理指南](https://developers.openai.com/api/docs/guides/reasoning) |
 | DeepSeek 官方 Chat · `api.deepseek.com/chat/completions` | 对声明支持 low/high/max 的模型，发送 `thinking.type=enabled` 和顶层 `reasoning_effort`，四档对应 low / high / high / max。只有开关的档案仅使用开关，固定推理模型标注固定。 [DeepSeek Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/) |
-| Anthropic Messages · `api.anthropic.com/v1/messages` | 支持手工预算时发送 `thinking.type=enabled` 与连续 `thinking.budget_tokens`。支持 adaptive 的档案用 `thinking.type=adaptive` 和 `output_config.effort` 显式能力映射，如 low / medium / high / max。仅在模型支持时采用该四元组。请求使用 x-api-key 和已固定的 anthropic-version。 [手工预算](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) · [自适应推理](https://platform.claude.com/docs/en/build-with-claude/thinking-steering-and-cost) |
 | 用户配置的标准 OpenAI 兼容 API | 选择 Chat 或 Responses 配置，分别按上行字段序列化。未知模型默认省略推理字段，显示“端点默认”。仅在本地已验证档案明确支持时开放映射。400 不得悄悄更换模型、发送给其他域名或按原档位显示成功。 |
 
-DeepSeek 推荐 `deepseek-flash` 和 `deepseek-v4-pro`。`deepseek-chat` 与 `deepseek-reasoner` 显示迁移提示。官方 HTTPS 主机上的 `/v1` 与 `/v1/chat/completions` 在本地规范化至 `/chat/completions`。有查询、片段、用户信息或自定义端口的输入会被拒。 [DeepSeek API](https://api-docs.deepseek.com/)
+模型设置提供 DeepSeek、OpenAI (GPT) 和自定义兼容中转三个入口。官方档案使用固定模型清单和能力上限。
 
-新建官方档案默认给 200,000 上下文和 32,768 输出 token，分别受已知模型上限约束。兼容中转默认 128,000 和 16,384。模型设置的测试按钮使用与聊天相同的 HTTPS 传输和目标检查，只发送固定探测文本。兼容端点的模型清单从同一 HTTPS 服务根获取。
+| 官方模型 | 上下文 | 输出上限 | 输入与工具 |
+|---|---:|---:|---|
+| `deepseek-flash`（默认） | 1M | 384K | 图文、函数调用、推理 |
+| `deepseek-v4-pro` | 1M | 384K | 文本、函数调用、推理 |
+| `gpt-5.4-mini`（默认） | 400,000 | 128,000 | 图文、函数调用、推理 |
+| `gpt-5.4` | 1,050,000 | 128,000 | 图文、函数调用、推理 |
+| `gpt-6.2-sol` | 1,050,000 | 128,000 | 图文、函数调用、推理 |
+| `gpt-6.2-astra` | 1,050,000 | 128,000 | 图文、函数调用、推理 |
+
+官方档案默认使用 200,000 上下文和 32,768 输出 token。兼容中转默认使用 128,000 和 16,384，可填写服务实际支持的 ID，包括 `deepseek-chat` 和 `deepseek-reasoner`。已有 Anthropic 档案可从设置迁移或删除。 [DeepSeek 模型规格](https://api-docs.deepseek.com/quick_start/pricing/) · [OpenAI 模型目录](https://developers.openai.com/api/docs/models)
+
+连接测试优先请求同源 `GET /models`，同时核对鉴权和所选 ID。中转不提供兼容的模型列表时，向配置的同一端点发送一次固定短请求。测试界面显示 HTTP 状态和本机网络错误类型。聊天正文和文件不参与探测。 [OpenAI Models API](https://developers.openai.com/api/reference/resources/models/methods/list)
 
 所有模型请求以 Noema 身份系统提示开头，其中携带实际请求的模型 ID。启用推理与工具的 DeepSeek 官方 Chat 请求把已完成的文本问答作为用户级参考上下文串入。当前轮工具调用保留官方协议要求的原生 assistant/tool 配对，以及同一轮内存续传字段。协议参数编码失败与工具续传缺失分别提示，授权失败仍使用原来的授权状态。 [DeepSeek 思考模式与工具调用](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)
 
@@ -110,7 +120,7 @@ DeepSeek 推荐 `deepseek-flash` 和 `deepseek-v4-pro`。`deepseek-chat` 与 `de
 
 手工预算普通模式设 `L=1024`、`H=min(profile.maxThinking, max_tokens-reservedAnswer)`，候选 `reservedAnswer=1024`。H≥L 时发送 `L+floor((H-L)*effortPermille/1000)`。H<L 时先请求调整输出预算或换模型，绝不发送无效字段。本期不启用放宽上限的手工 interleaved 模式。例如 max_tokens=8192、模型上限≥7168、滑块 500，预算为 4096。UI 分别显示请求档与有效档，供应商档数较少时保留连续手感。
 
-SSE 按 UTF-8 增量解码，支持 LF/CRLF/CR、BOM、多行 data 拼接、注释心跳、任意网络拆包和相邻事件。空行分帧，保持 event/id，逐次请求限制单帧 1 MiB、单工具参数 128 KiB。截断、溢出和坏 JSON 产生有类型错误。OpenAI Responses 识别 text delta、按 item/call ID 拼参数、completed/failed/incomplete。Chat 按 choice/tool index 拼参数，核对 finish_reason 与该端点的流结束标记（标准 Chat 为 `[DONE]`）。Anthropic 按 block index 收 text_delta 和 input_json_delta.partial_json，检查 message_stop 与 stop_reason。遇到 length、max_tokens 或过滤终止，保留截断状态，绝不执行半截调用。只有厂商成功终止且参数全部匹配 Schema 才提交 Tooling。模型 SSE 默认重新发起安全请求，不把本地 seq 当作厂商续传游标。 [OpenAI 流式响应](https://developers.openai.com/api/docs/guides/streaming-responses) · [Anthropic 流式事件](https://platform.claude.com/docs/en/build-with-claude/streaming)
+SSE 按 UTF-8 增量解码，支持 LF/CRLF/CR、BOM、多行 data 拼接、注释心跳、任意网络拆包和相邻事件。空行分帧，保持 event/id，逐次请求限制单帧 1 MiB、单工具参数 128 KiB。截断、溢出和坏 JSON 产生有类型错误。OpenAI Responses 识别 text delta、按 item/call ID 拼参数、completed/failed/incomplete。Chat 按 choice/tool index 拼参数，核对 finish_reason 与该端点的流结束标记（标准 Chat 为 `[DONE]`）。遇到 length、max_tokens 或过滤终止，保留截断状态。只有厂商成功终止且参数全部匹配 Schema 才提交 Tooling。模型 SSE 默认重新发起安全请求，本地 seq 只用于读取 Noema 运行事件。 [OpenAI 流式响应](https://developers.openai.com/api/docs/guides/streaming-responses)
 
 思考胶囊的数据源是公开推理摘要（厂商明确支持时）、实际阶段、工具名与单调时钟耗时。思考胶囊及整轮审计显示本轮锁定的模型 ID 与 HTTPS 目的域。原始私有推理不进入 UI、Room、日志和摘要。厂商要求原样续传的签名块、加密项或 DeepSeek 工具历史只在同一 origin、同一协议会话的易失缓冲中原样回传。压缩或进程死亡导致必需续传项丢失时结束旧协议会话。存在未对账副作用时先暂停。
 
@@ -124,7 +134,7 @@ SSE 按 UTF-8 增量解码，支持 LF/CRLF/CR、BOM、多行 data 拼接、注�
 
 模型和 MCP 每次发送检查当前凭据绑定及凭据快照的有效性。更换或移除凭据时，已取得的旧快照随即作废。
 
-模型配置页将「保存并启用」提交到同一个 Room 事务。输入新 Key 或切换 HTTPS origin 时，先写入独立凭据绑定，再提交新配置与激活选择。事务未提交时保留原配置及其凭据，提交后清理旧绑定。硬件保护不可用时按现有可信确认流程选择存储方式。
+普通模型编辑窗口使用 `FLAG_SECURE`，正在填写的 Key 保留在编辑器内存中，允许切到其他应用复制再回来粘贴。同源编辑留空 Key 时复用已保存的绑定。写入新 Key 或迁移 HTTPS origin 时，先写入独立凭据绑定，再在 Room 事务提交配置与激活选择。事务未提交时保留原配置及其凭据，提交后清理旧绑定。模型列表提供删除入口，并清理该模型的凭据。硬件保护不可用时按现有可信确认流程选择存储方式。
 
 **前台宿主（D3）。** 从可见 Activity 的用户动作启动。API 26+ 建通知渠道并及时 startForeground。28+ 声明基础 FOREGROUND_SERVICE，34+ 声明实际服务类型和对应权限。用户启动的通用长任务使用有真实用途说明的 specialUse 与 FOREGROUND_SERVICE_SPECIAL_USE，Manifest 用 PROPERTY_SPECIAL_USE_FGS_SUBTYPE 描述用户可见的 Agent 任务，按分发渠道声明/审核。仅 full 在用户发起抓帧时单独取得 MediaProjection 同意并启用 mediaProjection FGS，退出捕获立即释放。Agent 运行宿主声明 specialUse，抓帧服务单独声明 mediaProjection。应用启动时注册 Activity 生命周期回调，并用宿主窗口的实时生命周期状态兜底。宿主可见时继续执行。宿主不可见且前台服务不可用时保存安全检查点，等待返回前台继续。不循环拉活、不在开机广播中启动任务。结束即取消常驻通知。 [前台服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types) · [Android 15 行为变化](https://developer.android.com/about/versions/15/behavior-changes-15)
 

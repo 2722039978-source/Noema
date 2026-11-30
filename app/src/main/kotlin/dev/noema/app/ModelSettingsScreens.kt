@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.OutlinedTextField
@@ -47,8 +48,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.noema.agent.EffortTier
 import dev.noema.agent.ModelCapabilities
@@ -59,6 +61,7 @@ import dev.noema.agent.ModelProfile
 import dev.noema.agent.ModelSetupClient
 import dev.noema.agent.ReasoningEffort
 import dev.noema.agent.httpsOrigin
+import dev.noema.agent.modelSetupFailureMessage
 import dev.noema.design.IconGlyph
 import dev.noema.design.NoemaAction
 import dev.noema.design.NoemaActionVariant
@@ -81,6 +84,8 @@ import dev.noema.storage.KeyStorageChoice
 import dev.noema.storage.ModelProfileEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @Composable
@@ -95,9 +100,11 @@ internal fun ModelSettingsContent(
     var preset by remember { mutableStateOf<ModelProvider?>(null) }
     var editing by remember { mutableStateOf<ModelProfileEntity?>(null) }
     var switching by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+    var deleteTarget by remember { mutableStateOf<ModelProfileEntity?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     Text("选择模型服务商", style = NoemaTypography.Title, color = NoemaColors.Ink)
-    val presets = listOf(ModelProvider.DeepSeek, ModelProvider.OpenAi, ModelProvider.Anthropic, ModelProvider.CompatibleChat)
+    val presets = listOf(ModelProvider.DeepSeek, ModelProvider.OpenAi, ModelProvider.CompatibleChat)
     Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         presets.chunked(2).forEach { group ->
             Row(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
@@ -115,9 +122,9 @@ internal fun ModelSettingsContent(
     profiles.forEach { row ->
         key(row.profileId) {
             val model = remember(row) { row.capabilities()?.profile }
-            val status = modelCredentialStatus(credentials, model)
+            val status = modelCredentialStatus(credentials, model?.let { CredentialBinding.forModel(it) }, row.revision)
             ModelListCard(
-                row, status, valid = model != null, switching = switching,
+                row, status, valid = model != null, busy = switching || deleting,
                 onOpen = { onOpenModel(row.profileId) },
                 onEdit = {
                     error = null
@@ -135,10 +142,44 @@ internal fun ModelSettingsContent(
                         }
                     }
                 },
+                onDelete = { deleteTarget = row },
             )
         }
     }
     error?.let { ModelError(it) }
+    deleteTarget?.let { row ->
+        TrustedAlertDialog(
+            challenge = row,
+            onInvalidated = { deleteTarget = null },
+            title = { Text("删除模型配置？") },
+            text = { Text("将移除 ${row.title} 和此配置的本机 API Key。") },
+            confirmButton = { confirmation ->
+                TextButton(onClick = {
+                    confirmation.approve {
+                        deleteTarget = null
+                        deleting = true
+                        error = null
+                        scope.launch {
+                            try {
+                                error = when (store.remove(row, credentials::remove)) {
+                                    ModelRemoval.Removed -> null
+                                    ModelRemoval.Stale -> "此模型配置已更新，请重新选择后删除"
+                                    ModelRemoval.CredentialCleanupFailed -> "密钥清理未完成，可再次删除此配置"
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                error = "无法删除模型配置 · ${modelSetupFailureMessage(failure)}"
+                            } finally {
+                                deleting = false
+                            }
+                        }
+                    }
+                }) { Text("确认删除") }
+            },
+            dismissButton = { confirmation -> TextButton(onClick = confirmation::invalidate) { Text("取消") } },
+        )
+    }
     if (preset != null || editing != null) {
         fun closeEditor() {
             editing = null
@@ -172,10 +213,11 @@ private fun ModelListCard(
     row: ModelProfileEntity,
     credential: CredentialStatus?,
     valid: Boolean,
-    switching: Boolean,
+    busy: Boolean,
     onOpen: () -> Unit,
     onEdit: () -> Unit,
     onSelect: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val provider = ModelProvider.entries.firstOrNull { it.name == row.provider }
     NoemaSettingsGroup {
@@ -196,9 +238,10 @@ private fun ModelListCard(
                 if (valid) CredentialStatusPill(credential)
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onEdit) { Text("编辑") }
+                TextButton(onClick = onEdit, enabled = !busy) { Text("编辑") }
+                TextButton(onClick = onDelete, enabled = !busy) { Text("删除", color = NoemaColors.Danger) }
                 if (!row.selected && valid && row.enabled) {
-                    NoemaAction("切换", onClick = onSelect, enabled = !switching && credential is CredentialStatus.Available)
+                    NoemaAction("切换", onClick = onSelect, enabled = !busy && credential is CredentialStatus.Available)
                 }
             }
         }
@@ -229,7 +272,7 @@ internal fun ModelDetailRoute(
                 NoemaAction("编辑配置", onClick = { editing = row })
             }
             else -> {
-                val credential = modelCredentialStatus(credentials, capabilities.profile)
+                val credential = modelCredentialStatus(credentials, CredentialBinding.forModel(capabilities.profile), row.revision)
                 ModelDetailContent(row, capabilities, credential, store, effort, onEdit = { editing = row })
             }
         }
@@ -357,7 +400,6 @@ private fun ModelProfileEditor(
     onSaved: (ModelProfileEntity, Long?) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var draft by remember(editing?.revision, initialProvider) { mutableStateOf(editing?.editDraft() ?: initialProvider.defaultDraft()) }
     var advanced by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
@@ -373,13 +415,13 @@ private fun ModelProfileEditor(
     val endpoint = remember(draft.provider, draft.apiBase) { draft.endpoint() }
     val limits = remember(draft.provider, draft.modelId) { verifiedModelLimits(draft.provider, draft.modelId.trim()) }
     val origin = endpoint?.let(::httpsOrigin)
-    val oldProfile = remember(editing) { editing?.capabilities()?.profile }
-    val status = modelCredentialStatus(credentials, oldProfile?.takeIf { editing?.origin == origin })
-    val keyField = remember(origin) { TextFieldState() }
+    val retainedBinding = remember(editing, draft.provider, endpoint) { editing?.reusableCredentialFor(draft.provider, endpoint) }
+    val status = modelCredentialStatus(credentials, retainedBinding, editing?.revision)
+    val keyField = remember(editing?.profileId, editing?.revision, initialProvider) { TextFieldState() }
     val replacesCredential = keyField.text.isNotBlank()
     var authorizedTemporary by remember(draft, replacesCredential) { mutableStateOf<ModelProfileEntity?>(null) }
     var confirmTemporary by remember(draft, replacesCredential) { mutableStateOf<ModelProfileEntity?>(null) }
-    var memoryOnly by remember(origin) { mutableStateOf(false) }
+    var memoryOnly by remember { mutableStateOf(false) }
 
     fun clearPending() {
         fallback.cancel(credentials)
@@ -410,12 +452,12 @@ private fun ModelProfileEditor(
                     discardUnboundCredential = { credentials.remove(it) },
                 )) {
                     is ModelActivation.Activated -> {
-                        val stillVisible = pending === submitted && lifecycle.currentState == Lifecycle.State.RESUMED
+                        val currentEditor = pending === submitted
                         clearPending()
-                        if (stillVisible) onSaved(result.profile, submitted.latency)
+                        if (currentEditor) onSaved(result.profile, submitted.latency)
                     }
                     is ModelActivation.CredentialFallback -> {
-                        if (lifecycle.currentState == Lifecycle.State.RESUMED && pending === submitted) {
+                        if (pending === submitted) {
                             fallback = CredentialDialog.Choose(result.offer)
                         } else {
                             credentials.cancel(result.offer)
@@ -433,8 +475,8 @@ private fun ModelProfileEditor(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                error = "无法保存模型配置，请重新打开核对"
+            } catch (failure: Exception) {
+                error = "无法保存模型配置 · ${modelSetupFailureMessage(failure)}"
                 clearPending()
             } finally {
                 saving = false
@@ -444,26 +486,34 @@ private fun ModelProfileEditor(
 
     fun selectModel(modelId: String) {
         if (modelId == draft.modelId) return
-        draft = draft.provider.defaultDraft(modelId).copy(title = draft.title, apiBase = draft.apiBase)
+        draft = if (draft.provider.compatible) draft.copy(modelId = modelId)
+        else draft.provider.defaultDraft(modelId).copy(title = draft.title, apiBase = draft.apiBase)
         error = null
     }
 
     fun enterKey(): String? = keyField.text.toString().trim().takeIf { it.isNotEmpty() }
 
-    suspend fun resolveSetupCredential(profile: ModelProfile, typed: String?): ModelCredential? =
+    suspend fun resolveSetupCredential(typed: String?): ModelCredential? =
         if (typed != null) ModelCredential(typed) { true }
-        else oldProfile?.takeIf { httpsOrigin(it.endpoint) == httpsOrigin(profile.endpoint) }?.let { credentials.credentialFor(it) }
+        else retainedBinding?.let { credentials.credentialFor(it) }
 
-    fun runSetup(action: ModelSetupAction, operationBlock: suspend () -> Unit) {
+    fun runSetup(action: ModelSetupAction, operationBlock: suspend (canSend: () -> Boolean) -> Unit) {
         operation = action
         error = null
         networkJob = scope.launch {
+            val requestContext = currentCoroutineContext()
             try {
-                operationBlock()
+                val versionFence = editing?.let {
+                    store.setupVersionFence(it) ?: run {
+                        error = "此模型配置已更新，请重新打开后编辑"
+                        return@launch
+                    }
+                }
+                operationBlock { requestContext.isActive && versionFence?.invoke() != false }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                error = "无法连接模型服务，请检查网络和服务地址后重试"
+            } catch (failure: Exception) {
+                error = modelSetupFailureMessage(failure)
             } finally {
                 operation = null
                 networkJob = null
@@ -472,7 +522,6 @@ private fun ModelProfileEditor(
     }
 
     fun save(profile: ModelProfileEntity, typed: String?, latency: Long?) {
-        keyField.edit { replace(0, length, "") }
         pending = PendingModelActivation(profile, typed?.encodeToByteArray(), latency)
         val useMemory = memoryOnly
         activate { binding, bytes ->
@@ -480,12 +529,8 @@ private fun ModelProfileEditor(
         }
     }
 
-    fun submit(test: Boolean, isTrusted: () -> Boolean) {
+    fun submit(test: Boolean) {
         if (operation != null || saving || pending != null) return
-        if (!isTrusted()) {
-            error = "请在当前 Noema 页面操作"
-            return
-        }
         val typed = enterKey()
         val preparation = authorizedTemporary?.let { ModelDraftValidation.Valid(it) }
             ?: draft.prepareSave(editing, replacesCredential = typed != null)
@@ -499,19 +544,16 @@ private fun ModelProfileEditor(
                     save(preparation.profile, typed, null)
                     return
                 }
-                val capabilities = requireNotNull(preparation.profile.capabilities())
+                val capabilities = requireNotNull(preparation.profile.capabilities()).forSetupProbe(draft.provider)
                 val destination = draft.provider.setupDestination(capabilities.profile)
-                runSetup(ModelSetupAction.Probe) {
-                    val credential = resolveSetupCredential(capabilities.profile, typed)
+                runSetup(ModelSetupAction.Probe) { canSend ->
+                    val credential = resolveSetupCredential(typed)
                     if (credential == null) {
                         error = "请粘贴可用于该地址的 API Key"
                         return@runSetup
                     }
-                    when (val result = setup.probe(capabilities, destination, credential, isTrusted)) {
-                        is ModelProbeResult.Connected -> {
-                            if (isTrusted()) save(preparation.profile, typed, result.elapsedMs)
-                            else error = "连接已验证，请回到当前配置页面后启用模型"
-                        }
+                    when (val result = setup.probe(capabilities, destination, credential, canSend)) {
+                        is ModelProbeResult.Connected -> if (canSend()) save(preparation.profile, typed, result.elapsedMs)
                         is ModelProbeResult.Failed -> error = result.message
                     }
                 }
@@ -519,9 +561,8 @@ private fun ModelProfileEditor(
         }
     }
 
-    fun discover(isTrusted: () -> Boolean) {
+    fun discover() {
         if (operation != null || saving || pending != null) return
-        if (!isTrusted()) return
         val profile = draft.discoveryProfile()
         if (profile == null) {
             error = "请先填入有效的 HTTPS API 地址"
@@ -529,14 +570,14 @@ private fun ModelProfileEditor(
         }
         val provider = draft.provider
         val typed = enterKey()
-        runSetup(ModelSetupAction.Discover) {
-            val credential = resolveSetupCredential(profile, typed)
+        runSetup(ModelSetupAction.Discover) { canSend ->
+            val credential = resolveSetupCredential(typed)
             if (credential == null) {
                 error = "请先粘贴该服务商的 API Key"
                 return@runSetup
             }
-            when (val result = setup.listModels(profile, provider.setupDestination(profile), credential, isTrusted)) {
-                is ModelListResult.Loaded -> if (isTrusted()) discovered = result.modelIds
+            when (val result = setup.listModels(profile, provider.setupDestination(profile), credential, canSend)) {
+                is ModelListResult.Loaded -> if (canSend()) discovered = result.modelIds
                 is ModelListResult.Failed -> error = result.message
             }
         }
@@ -548,17 +589,11 @@ private fun ModelProfileEditor(
         onDismiss()
     }
 
-    TrustedSettingsDialog(
-        onDismiss = ::closeEditor, busy = saving,
-        onUntrusted = {
-            networkJob?.cancel()
-            discovered = null
-            keyField.edit { replace(0, length, "") }
-            clearPending()
-            authorizedTemporary = null
-            confirmTemporary = null
-        },
-    ) { isTrusted ->
+    Dialog(
+        onDismissRequest = ::closeEditor,
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnBackPress = !saving,
+            dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
         SettingsPage(
             if (draft.provider.compatible) "自定义兼容中转" else "${draft.provider.label} 模型配置",
             onBack = ::closeEditor,
@@ -573,9 +608,9 @@ private fun ModelProfileEditor(
                     enabled = !busy,
                     variant = NoemaActionVariant.Primary,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { submit(test = true, isTrusted = isTrusted) },
+                    onClick = { submit(test = true) },
                 )
-                TextButton(onClick = { submit(test = false, isTrusted = isTrusted) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                TextButton(onClick = { submit(test = false) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                     Text("跳过测试直接保存")
                 }
             },
@@ -595,6 +630,7 @@ private fun ModelProfileEditor(
                             }
                         }
                         ModelField("API 基础地址", draft.apiBase, KeyboardType.Uri, !busy) { draft = draft.copy(apiBase = it) }
+                        ModelField("模型 ID", draft.modelId, KeyboardType.Ascii, !busy) { draft = draft.copy(modelId = it) }
                     }
                     val presets = draft.provider.presetIds
                     if (presets.isNotEmpty()) {
@@ -604,10 +640,16 @@ private fun ModelProfileEditor(
                             }
                         }
                     }
-                    if (draft.modelId !in presets) {
+                    if (!draft.provider.compatible && draft.modelId !in presets) {
                         Text(draft.modelId.ifBlank { "拉取模型列表，或在高级选项填写模型 ID" },
                             style = if (draft.modelId.isEmpty()) NoemaTypography.Micro else NoemaTypography.Code,
                             color = NoemaColors.InkMuted)
+                    }
+                    limits?.let {
+                        val input = if (it.supportsImages) "文字与图片" else "文字输入"
+                        Text("$input · 工具调用 · 推理", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+                        Text("官方上限 ${it.window} 上下文 · ${it.maxOutput} 输出 token",
+                            style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
                     }
                     retiredDeepSeekHint(draft.provider, draft.modelId.trim())?.let { ModelError(it) }
                 }
@@ -615,14 +657,14 @@ private fun ModelProfileEditor(
             NoemaSettingsGroup("API 凭据") {
                 ModelFormSection {
                     if (draft.provider.compatible && origin != null) Text(origin, style = NoemaTypography.Code, color = NoemaColors.InkMuted)
-                    if (editing != null && origin != null && origin != editing.origin) {
-                        Text("服务域名已变更，请录入新地址的 API Key。", style = NoemaTypography.BodySmall)
+                    if (editing != null && retainedBinding == null && origin != null) {
+                        Text("请核对服务域名，并录入该地址的 API Key。", style = NoemaTypography.BodySmall)
                     }
                     SecureCredentialField(keyField, enabled = !busy,
                         label = if (status is CredentialStatus.Available) "新的 API Key（留空保留）" else "粘贴 API Key")
                     if (status != null) CredentialStatusPill(status)
                     NoemaAction(if (operation == ModelSetupAction.Discover) "正在获取模型列表" else "自动拉取模型列表",
-                        onClick = { discover(isTrusted) }, enabled = !busy)
+                        onClick = ::discover, enabled = !busy)
                 }
             }
             NoemaSettingsGroup {
@@ -630,10 +672,12 @@ private fun ModelProfileEditor(
                 if (advanced) {
                     NoemaSettingsDivider()
                     ModelFormSection {
-                        ModelField("模型 ID", draft.modelId, KeyboardType.Ascii, !busy) { id ->
-                            val known = verifiedModelLimits(draft.provider, id.trim())
-                            draft = draft.copy(modelId = id, supportsTools = known != null,
-                                supportsImages = known?.supportsImages == true, manualThinking = false)
+                        if (!draft.provider.compatible) {
+                            ModelField("模型 ID", draft.modelId, KeyboardType.Ascii, !busy) { id ->
+                                val known = verifiedModelLimits(draft.provider, id.trim())
+                                draft = draft.copy(modelId = id, supportsTools = known != null,
+                                    supportsImages = known?.supportsImages == true)
+                            }
                         }
                         ModelField("显示名称（可选）", draft.title, KeyboardType.Text, !busy) { draft = draft.copy(title = it) }
                         if (!draft.provider.compatible) {
@@ -666,9 +710,6 @@ private fun ModelProfileEditor(
                         ConfigSwitch("工具调用", draft.supportsTools, !busy) { draft = draft.copy(supportsTools = it) }
                         ConfigSwitch("图片输入", draft.supportsImages, !busy && limits?.supportsImages != false) {
                             draft = draft.copy(supportsImages = it)
-                        }
-                        if (limits?.manualThinking == true) {
-                            ConfigSwitch("手工推理预算", draft.manualThinking, !busy) { draft = draft.copy(manualThinking = it) }
                         }
                         if (draft.provider.compatible) {
                             ConfigSwitch("授权用于临时对话", authorizedTemporary != null, !busy && endpoint != null) { grant ->
@@ -718,24 +759,23 @@ private fun ModelProfileEditor(
 private fun DiscoveredModelDialog(modelIds: List<String>, onDismiss: () -> Unit, onSelect: (String) -> Unit) {
     var search by remember(modelIds) { mutableStateOf("") }
     val matching = remember(modelIds, search) { modelIds.filter { it.contains(search.trim(), ignoreCase = true) } }
-    TrustedAlertDialog(
-        challenge = modelIds,
-        onInvalidated = onDismiss,
+    AlertDialog(
+        onDismissRequest = onDismiss,
         title = { Text("选择服务商模型") },
-        text = { confirmation ->
+        text = {
             Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                 OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true,
                     label = { Text("搜索模型 ID") })
                 if (matching.isEmpty()) Text("没有匹配的模型", style = NoemaTypography.BodySmall, color = NoemaColors.InkMuted)
                 else LazyColumn(Modifier.fillMaxWidth().heightIn(max = 300.dp)) {
                     items(matching, key = { it }) { id ->
-                        NoemaSettingsRow(id, onClick = { confirmation.approve { onSelect(id) } })
+                        NoemaSettingsRow(id, onClick = { onSelect(id) })
                     }
                 }
             }
         },
-        confirmButton = { confirmation -> TextButton(onClick = confirmation::invalidate) { Text("关闭") } },
-        dismissButton = {},
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
     )
 }
 
@@ -762,22 +802,21 @@ private fun TemporaryModelConfirmation(profile: ModelProfile, onCancel: () -> Un
 }
 
 @Composable
-private fun modelCredentialStatus(store: AndroidCredentialStore, model: ModelProfile?): CredentialStatus? {
-    val binding = remember(model) { model?.let { CredentialBinding.forModel(it) } }
-    val status by produceState<CredentialStatus?>(null, store, binding, model?.revision) {
-        value = null
-        if (binding != null) {
-            value = try {
-                store.status(binding)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                CredentialStatus.Invalidated
+private fun modelCredentialStatus(store: AndroidCredentialStore, binding: CredentialBinding?, revision: String?): CredentialStatus? =
+    key(binding, revision) {
+        val status by produceState<CredentialStatus?>(null, store) {
+            if (binding != null) {
+                value = try {
+                    store.status(binding)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    CredentialStatus.Invalidated
+                }
             }
         }
+        status
     }
-    return status
-}
 
 @Composable
 private fun ModelFormSection(content: @Composable ColumnScope.() -> Unit) {
@@ -793,14 +832,12 @@ private fun ProviderBadge(provider: ModelProvider, compact: Boolean = false) {
     val symbol = when (provider) {
         ModelProvider.DeepSeek -> "D"
         ModelProvider.OpenAi -> "O"
-        ModelProvider.Anthropic -> "A"
         ModelProvider.CompatibleChat -> "C"
         ModelProvider.CompatibleResponses -> "R"
     }
     val tone = when (provider) {
         ModelProvider.DeepSeek -> StatusTone.Active
         ModelProvider.OpenAi -> StatusTone.Ready
-        ModelProvider.Anthropic -> StatusTone.Pending
         else -> StatusTone.Neutral
     }
     if (compact) {

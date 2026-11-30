@@ -93,6 +93,36 @@ class ModelTurnPreparerTest {
         }
     }
 
+    @Test fun officialDeepSeekFlashCarriesApprovedImageHistoryIntoAThinkingToolRequest() = runBlocking {
+        val disclosure = ModelDisclosureScope(scope, deepSeek) { 0L }
+        val sources = setOf("input", "previous", "image", "schema")
+        sources.forEach { disclosure.register(it, ModelDisclosure.AlreadyAuthorized) }
+        val boundary = LocalPermissionEngine(disclosure)
+        val image = ModelAttachment("asset", "image/jpeg", setOf("image"))
+        val imageBytes = byteArrayOf(1, 2, 3)
+        val encoder = ModelRequestEncoder { owner, attachment ->
+            if (owner == scope && attachment == image) imageBytes else null
+        }
+        val preparer = ModelTurnPreparer(ModelCapabilities(deepSeek, 8192, 2048, true,
+            ReasoningSupport.DeepSeek(DeepSeekReasoning.Effort), supportsImages = true), encoder,
+            ModelDestinationPolicy(), boundary, "deepseek-session", attachmentTokens = { _, _ -> 50 })
+        val history = ContextGroup(listOf(
+            ModelMessage.User("这是什么？", setOf("previous"), listOf(image)),
+            ModelMessage.Assistant("一张旧照片", emptyList(), setOf("previous")),
+        ), essential = false)
+        val prompt = TurnPrompt(scope, 0, 1, ReasoningEffort(), listOf(ModelMessage.User("继续", setOf("input"))), null)
+
+        val request = (preparer.prepare(prompt, null, listOf(tool), listOf(history)) as ModelPreparation.Ready).request
+        val body = Json.parseToJsonElement(encoder.encode(request.snapshotDraft()).decodeToString()).jsonObject
+        val messages = body.getValue("messages").jsonArray.map { it.jsonObject }
+        assertEquals(listOf("system", "user", "user"), messages.map { it.getValue("role").jsonPrimitive.content })
+        val context = messages[1].getValue("content").jsonArray
+        assertTrue(context[0].jsonObject.getValue("text").jsonPrimitive.content.contains("一张旧照片"))
+        assertEquals(JsonPrimitive("data:image/jpeg;base64,AQID"), context[1].jsonObject.getValue("image_url").jsonObject["url"])
+        assertEquals(sources, request.requiredSourceRefs)
+        assertTrue(boundary.consume(request, encoder.bodyDigest(request)))
+    }
+
     @Test fun missingOrInvalidDeepSeekToolContinuationPausesWithAProtocolDiagnostic() = runBlocking {
         val disclosure = ModelDisclosureScope(scope, deepSeek) { 0L }
         disclosure.register("input", ModelDisclosure.AlreadyAuthorized)

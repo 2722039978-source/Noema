@@ -31,4 +31,11 @@ class CuaTaskAuthorizationTest {
         assertNull(home.bind("home-instance", "conversation", owner))
         assertTrue(checkNotNull(home.bind("home-instance", null, owner)).owns(owner))
     }
+
+    @Test fun theBoundTurnRequiresTheModelProfileTheUserSawAtArming() {
+        val pending = CuaTaskAuthorization("visible-page", "conversation", modelBinding = "profile-or-origin-digest")
+        assertNull(pending.bind("visible-page", "conversation", owner, modelBinding = "changed-profile"))
+        assertNull(pending.bind("visible-page", "conversation", owner))
+        assertTrue(checkNotNull(pending.bind("visible-page", "conversation", owner, "profile-or-origin-digest")).owns(owner))
+    }
 }

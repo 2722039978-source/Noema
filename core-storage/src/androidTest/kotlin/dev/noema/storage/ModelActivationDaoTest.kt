@@ -16,6 +16,30 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class ModelActivationDaoTest {
     @Test
+    fun deletingASelectedModelChecksTheRevisionAndKeepsOtherRowsIntact() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "delete-model-${UUID.randomUUID()}.db"
+        val database = NoemaDatabase.open(context, name)
+        try {
+            val dao = database.modelProfileDao()
+            val active = profile("active", "https://active.example")
+            val other = profile("other", "https://other.example")
+            assertTrue(dao.putAndSelect(active, null))
+            assertTrue(dao.put(other, null))
+
+            assertEquals(0, dao.deleteIfCurrent(active.profileId, "stale"))
+            assertEquals(active.profileId, dao.observeSelected().first()?.profileId)
+            assertEquals(1, dao.deleteIfCurrent(active.profileId, active.revision))
+            assertNull(dao.observeSelected().first())
+            assertNull(ReadOnlyModelProfiles(context, name).findEnabled(active.profileId))
+            assertEquals(other, dao.find(other.profileId))
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
     fun savingAndActivatingMovesSelectionTogetherAndExposesImageMetadataToReadOnlySettings() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "activate-model-${UUID.randomUUID()}.db"

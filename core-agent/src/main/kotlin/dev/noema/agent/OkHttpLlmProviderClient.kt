@@ -110,6 +110,7 @@ class OkHttpLlmProviderClient internal constructor(
     private val credentialProvider: ModelCredentialProvider,
     private val destinationPolicy: ModelDestinationPolicy,
     baseClient: OkHttpClient?,
+    private val setupDiagnostics: Boolean = false,
 ) : LlmProviderClient {
     constructor(
         protocol: LlmProtocol,
@@ -178,7 +179,8 @@ class OkHttpLlmProviderClient internal constructor(
                         }
                         val body = response.body
                         if (body == null || !isEventStream(response)) {
-                            emit(LlmStreamEvent.Failed(StreamFailure.Malformed))
+                            emit(LlmStreamEvent.Failed(StreamFailure.Malformed,
+                                diagnostic = "服务商未返回流式响应（HTTP ${response.code}）".takeIf { setupDiagnostics }))
                             return@use
                         }
                         flow {
@@ -187,7 +189,9 @@ class OkHttpLlmProviderClient internal constructor(
                             }, ::emit)
                         }.flowOn(Dispatchers.IO).collect { event ->
                             try {
-                                emit(event)
+                                emit(if (setupDiagnostics && event is LlmStreamEvent.Failed && event.http == null) {
+                                    event.copy(diagnostic = "${event.userMessage()}（HTTP ${response.code}）")
+                                } else event)
                             } catch (failure: Exception) {
                                 call.cancel()
                                 throw failure
@@ -205,7 +209,7 @@ class OkHttpLlmProviderClient internal constructor(
                 HttpsConnectionFailure.Tls -> StreamFailure.Tls
                 null -> StreamFailure.Network
             }
-            emit(LlmStreamEvent.Failed(reason))
+            emit(LlmStreamEvent.Failed(reason, diagnostic = if (setupDiagnostics) modelSetupFailureMessage(failure) else null))
         }
     }.onCompletion { cause ->
         if (cause is CancellationException) encoder.discardContinuations(request.scope, request.protocolSessionId)

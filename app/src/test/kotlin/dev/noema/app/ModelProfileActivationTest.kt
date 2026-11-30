@@ -43,7 +43,7 @@ class ModelProfileActivationTest {
         val current = prepare()
         dao.put(current, null)
         dao.select(current.profileId)
-        val next = prepare(ModelProvider.Anthropic.defaultDraft())
+        val next = prepare(ModelProvider.DeepSeek.defaultDraft())
         val expectedBinding = CredentialBinding.forModel(requireNotNull(next.capabilities()).profile)
 
         val result = store.saveAndActivate(next, null, resolveCredential = { binding ->
@@ -78,6 +78,124 @@ class ModelProfileActivationTest {
         assertEquals(ModelActivation.MissingCredential, result)
         assertTrue(dao.find(current.profileId)?.selected == true)
         assertNull(dao.find(replacement.profileId))
+    }
+
+    @Test
+    fun sameOriginModelAndBudgetEditsKeepTheCredentialBindingAndUpdateTheRevision() = runBlocking {
+        val current = prepare(ModelProvider.OpenAi.defaultDraft("gpt-6.2-sol"))
+        dao.putAndSelect(current, null)
+        val new = prepare(current.editDraft().copy(modelId = "gpt-5.4-mini", window = "100000", output = "8192"), current)
+        val credential = CredentialBinding.forModel(requireNotNull(current.capabilities()).profile)
+
+        val result = store.saveAndActivate(new, current, resolveCredential = { binding ->
+            assertEquals(credential, binding)
+            CredentialWrite.Stored(KeyStorageChoice.MemoryOnly)
+        }, discardUnboundCredential = { error("existing credential must be kept") })
+
+        assertEquals(ModelActivation.Activated(new.copy(selected = true)), result)
+        assertEquals(current.profileId, new.profileId)
+        assertNotEquals(current.revision, new.revision)
+        assertEquals("gpt-5.4-mini", dao.find(current.profileId)?.modelId)
+        assertEquals(8192, dao.find(current.profileId)?.outputTokens)
+    }
+
+    @Test
+    fun onlyActualChangesToTheBoundProfileRevokeItsSetupFence() = runBlocking {
+        val draft = ModelProvider.CompatibleChat.defaultDraft("model").copy(apiBase = "https://relay.example/v1")
+        val row = prepare(draft)
+        val other = prepare()
+        dao.putAndSelect(row, null)
+        dao.put(other, null)
+        val canSend = requireNotNull(store.setupVersionFence(row))
+
+        assertTrue(store.select(other.profileId))
+        assertTrue(store.setEnabled(other.profileId, false))
+        assertTrue(canSend())
+
+        val change = prepare(draft.copy(apiBase = "https://relay.example/next/v1", modelId = "model-new"), row)
+        assertEquals(row.profileId, change.profileId)
+        assertEquals(ModelActivation.MissingCredential, store.saveAndActivate(change, row, { null }))
+        assertTrue(canSend())
+
+        assertTrue(store.saveAndActivate(change, row, { CredentialWrite.Stored(KeyStorageChoice.MemoryOnly) }) is ModelActivation.Activated)
+        assertFalse(canSend())
+        assertNull(store.setupVersionFence(row))
+        val canSendCurrent = requireNotNull(store.setupVersionFence(change))
+        assertTrue(canSendCurrent())
+        assertEquals(ModelRemoval.Removed, store.remove(change) { true })
+        assertFalse(canSendCurrent())
+    }
+
+    @Test
+    fun addingTheSamePresetRequiresACredentialForTheNewProfile() = runBlocking {
+        val current = prepare()
+        dao.putAndSelect(current, null)
+        val new = prepare()
+        val oldBinding = CredentialBinding.forModel(requireNotNull(current.capabilities()).profile)
+        val result = store.saveAndActivate(new, null, resolveCredential = { binding ->
+            assertNotEquals(oldBinding, binding)
+            assertEquals(oldBinding.origin, binding.origin)
+            null
+        })
+        assertEquals(ModelActivation.MissingCredential, result)
+        assertTrue(dao.find(current.profileId)?.selected == true)
+        assertNull(dao.find(new.profileId))
+    }
+
+    @Test
+    fun migratingAnUnsupportedSavedRecordDiscardsTheOriginalBindingOnlyAfterActivation() = runBlocking {
+        val current = prepare().copy(provider = "UnknownLegacyProtocol")
+        dao.putAndSelect(current, null)
+        val replacement = prepare(ModelProvider.CompatibleChat.defaultDraft("relay-model").copy(apiBase = "https://new.example/v1"), current)
+        val discarded = mutableListOf<CredentialBinding>()
+        val result = store.saveAndActivate(replacement, current,
+            resolveCredential = { binding ->
+                assertEquals("https://new.example", binding.origin)
+                assertNotEquals(current.profileId, binding.id)
+                assertEquals(emptyList<CredentialBinding>(), discarded)
+                CredentialWrite.Stored(KeyStorageChoice.MemoryOnly)
+            },
+            discardUnboundCredential = { discarded += it },
+        )
+        assertEquals(ModelActivation.Activated(replacement.copy(selected = true)), result)
+        assertEquals(current.profileId, discarded.single().id)
+        assertEquals(current.origin, discarded.single().origin)
+        assertNull(dao.find(current.profileId))
+    }
+
+    @Test
+    fun deletionRemovesTheExactSavedBindingAndDoesNotChangeAnotherModelsSelection() = runBlocking {
+        val retired = prepare().copy(provider = "Anthropic", endpoint = "https://api.anthropic.com/v1/messages",
+            origin = "https://api.anthropic.com")
+        val selected = prepare()
+        dao.put(retired, null)
+        dao.putAndSelect(selected, null)
+        var removed: CredentialBinding? = null
+
+        val result = store.remove(retired) { binding ->
+            removed = binding
+            true
+        }
+
+        assertEquals(ModelRemoval.Removed, result)
+        assertEquals(retired.profileId, removed?.id)
+        assertEquals("https://api.anthropic.com", removed?.origin)
+        assertNull(dao.find(retired.profileId))
+        assertTrue(dao.find(selected.profileId)?.selected == true)
+        assertEquals(1, changes)
+    }
+
+    @Test
+    fun deletionChecksRevisionAndRetainsTheRowWhenCredentialCleanupFails() = runBlocking {
+        val row = prepare()
+        dao.putAndSelect(row, null)
+        val next = prepare(row.editDraft().copy(title = "Updated"), row)
+        assertTrue(dao.putAndSelect(next, row))
+
+        assertEquals(ModelRemoval.Stale, store.remove(row) { error("stale deletion cannot remove a credential") })
+        assertEquals(ModelRemoval.CredentialCleanupFailed, store.remove(next) { false })
+        assertEquals(next.copy(selected = true), dao.find(row.profileId))
+        assertEquals(0, changes)
     }
 
     @Test
@@ -162,8 +280,8 @@ class ModelProfileActivationTest {
         override suspend fun update(profile: ModelProfileEntity) {
             rows.value += profile.profileId to profile
         }
-        override suspend fun delete(id: String): Int {
-            if (id !in rows.value) return 0
+        override suspend fun deleteIfCurrent(id: String, expectedRevision: String): Int {
+            if (rows.value[id]?.revision != expectedRevision) return 0
             rows.value -= id
             return 1
         }
