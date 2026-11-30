@@ -33,6 +33,7 @@ import dev.noema.skills.ToolExecutionContext
 import dev.noema.skills.ToolWorkspaceAccess
 import dev.noema.skills.WorkspaceContentSource
 import dev.noema.skills.workspaceRootSource
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -92,9 +93,10 @@ internal class AppSkillRuntime {
         workspaceUsesAutomaticApproval: Boolean = false,
         workspacePermissionCurrent: () -> Boolean = { true },
         memoryEnabled: Boolean = false,
+        visionOcr: VisionOcrTurn? = null,
         activeEpoch: () -> Long?,
     ) = AppSkillSession(registry, policies, owner, task, disclosure, roots, access, currentModel, verifyWorkspaceSource,
-        workspaceIsManaged, workspaceUsesAutomaticApproval, workspacePermissionCurrent, memoryEnabled, activeEpoch)
+        workspaceIsManaged, workspaceUsesAutomaticApproval, workspacePermissionCurrent, memoryEnabled, visionOcr, activeEpoch)
 }
 
 internal class AppSkillSession(
@@ -111,21 +113,24 @@ internal class AppSkillSession(
     private val workspaceUsesAutomaticApproval: Boolean,
     private val workspacePermissionCurrent: () -> Boolean,
     private val memoryEnabled: Boolean,
+    private val visionOcr: VisionOcrTurn?,
     private val activeEpoch: () -> Long?,
 ) {
     private data class Bound(
         val request: PermissionRequest, val args: JsonObject, val policy: AppToolPolicy,
         val manifest: SkillManifest, val sourceRefs: Set<String>,
+        val target: String, val visionUpload: PreparedVisionOcr?,
     )
     private val mode = if (owner is SessionScope.Persistent) SessionMode.Persistent else SessionMode.Ephemeral
     private val explicitlyScoped = registry.index.value.asSequence().map { it.key }
         .filter { key ->
             (key.skillId.isWorkspaceSkill() && workspaceToolAvailable(key.skillId)) ||
                 (memoryEnabled && key.skillId.startsWith("memory.")) ||
+                (key.skillId == VisionOcrSkillId && visionOcr != null) ||
                 policies[key]?.let { it.userBoundDeviceTask && it.scopeAvailable(owner) } == true
         }.mapTo(mutableSetOf()) { it.skillId }
     private val discovered = registry.discover(mode, task, explicitlyScoped).filter {
-        workspaceToolAvailable(it.key.skillId) &&
+        workspaceToolAvailable(it.key.skillId) && visionToolAvailable(it.key) &&
             policies[it.key]?.let { policy -> policy.osAvailable() && policy.scopeAvailable(owner) } == true
     }
     private val indexIds = discovered.mapTo(mutableSetOf()) { it.key.skillId }
@@ -171,7 +176,7 @@ internal class AppSkillSession(
             val id = entry.key.skillId
             val policy = policies[entry.key] ?: continue
             val bound = (workspaceIsManaged && id.isWorkspaceSkill()) ||
-                (memoryEnabled && id.startsWith("memory.")) || policy.userBoundDeviceTask
+                (memoryEnabled && id.startsWith("memory.")) || id == VisionOcrSkillId || policy.userBoundDeviceTask
             if (!bound || !available(entry.key) || defaults.values.any { it.detail.key == entry.key }) continue
             selection.select(listOf(id)).singleOrNull()?.let { defaults[it.wireName] = it }
         }
@@ -185,8 +190,11 @@ internal class AppSkillSession(
             }
     }
 
-    private fun available(key: SkillKey): Boolean = registry.active(key, mode) != null && workspaceToolAvailable(key.skillId) &&
+    private fun available(key: SkillKey): Boolean = registry.active(key, mode) != null &&
+        workspaceToolAvailable(key.skillId) && visionToolAvailable(key) &&
         policies[key]?.let { it.osAvailable() && it.scopeAvailable(owner) } == true
+
+    private fun visionToolAvailable(key: SkillKey) = key.skillId != VisionOcrSkillId || visionOcr != null
 
     suspend fun isSourceCurrent(ref: String): Boolean {
         liveResultSources[ref]?.let { return it(ref, owner) }
@@ -211,17 +219,35 @@ internal class AppSkillSession(
         val typed = try { installation.plan(call.arguments) } catch (_: IllegalArgumentException) {
             return invalid("工具参数无法按类型读取")
         }
+        val upload = if (tool.key.skillId == VisionOcrSkillId) {
+            val args = VisionOcrArgs.read(call.arguments) ?: return invalid("OCR 参数无效")
+            visionOcr?.prepare(args) ?: return invalid("OCR 来源不可用，请选择本轮图片或工作区中的适用文件")
+        } else null
+        val uploadSources = when {
+            upload?.workspaceParent != null -> {
+                val parent = upload.workspaceParent
+                val root = workspaceRootSource(parent.file.workspaceId)
+                val contentKey = canonicalCallArguments(Json.encodeToJsonElement(parent) as JsonObject).sha256
+                val ref = "workspace-file:ocr:$contentKey"
+                fileSources[ref] = parent
+                disclosure.derive(ref, setOf(root), ModelDisclosure.AlreadyAuthorized, permitsOtherDestinations = false)
+                setOf(ref)
+            }
+            upload != null -> upload.imageSources
+            else -> emptySet()
+        }
         val digest = canonicalCallArguments(call.arguments).sha256
         val request = PermissionRequest(scope, PermissionSubject.Tool(call.callId, tool.key, policy.action),
-            digest, target, epoch, PermissionGate.Tool)
+            digest, upload?.fingerprint(requireNotNull(visionOcr).modelOrigin) ?: target, epoch, PermissionGate.Tool)
         val sourceRefs = call.sourceRefs.toSet()
-        requests[call.callId] = Bound(request, call.arguments, policy, selection.manifest, sourceRefs)
+        requests[call.callId] = Bound(request, call.arguments, policy, selection.manifest, sourceRefs, target, upload)
         val repeatIntent = if (policy.userBoundDeviceTask) canonicalCallArguments(JsonObject(call.arguments - "snapshotId")).sha256
         else null
         return ToolPreparation.Valid(request, repeatIntent = repeatIntent) { grant ->
             fun isCurrent() = activeEpoch() == epoch && registry.active(tool.key, mode) != null &&
                 workspaceToolAvailable(tool.key.skillId) &&
                 policy.verifyTarget(call.arguments, roots, scope) == target && policy.osAvailable() && policy.scopeAvailable(scope) &&
+                (upload?.workspaceParent == null || workspacePermissionCurrent()) &&
                 (policy.externalDispatch == null || disclosure.canRequestExternalDisclosure(sourceRefs))
             val workspaceRoot = call.arguments.string("workspaceId")
                 ?.takeIf { tool.key.skillId.isWorkspaceSkill() && it in roots }
@@ -234,8 +260,13 @@ internal class AppSkillSession(
                 return@Valid SkillResult.Failure(SkillFailureCode.Denied, "工具执行边界已失去授权", ToolEffectState.NotDispatched,
                     modelSafe = true)
             }
-            val context = ToolExecutionContext(scope, call.callId, tool.key, grant, epoch, scopedAccess(scope), sourceRefs)
-            val result = policy.externalDispatch?.invoke(ExternalToolInvocation(context, call.arguments, sourceRefs,
+            val context = ToolExecutionContext(scope, call.callId, tool.key, grant, epoch, scopedAccess(scope), sourceRefs + uploadSources)
+            val result = if (upload != null) {
+                withContext(VisionOcrInvocation(requireNotNull(visionOcr), upload, context, uploadSources,
+                    isCurrent = ::isCurrent, revalidate = { disclosure.revalidateSources(uploadSources) && currentModel() })) {
+                    typed(context)
+                }
+            } else policy.externalDispatch?.invoke(ExternalToolInvocation(context, call.arguments, sourceRefs,
                 revalidate = { disclosure.revalidateSources(sourceRefs) && currentModel() }, isCurrent = ::isCurrent)) {
                 typed(context)
             } ?: typed(context)
@@ -246,7 +277,7 @@ internal class AppSkillSession(
                     result.modelResult.sourceRefs.any { it.isBlank() }
                 ) return@Valid SkillResult.Failure(SkillFailureCode.VerificationFailed, "工具结果与声明的本机协议不符", ToolEffectState.EffectUnknown)
                 val disclosures = try {
-                    val parents = sourceRefs.toMutableSet()
+                    val parents = (sourceRefs + uploadSources).toMutableSet()
                     if (workspaceRoot != null) parents.add(workspaceRoot)
                     val automatic = workspaceRoot != null && automaticWorkspaceApproval(tool.key.skillId, policy) &&
                         policy.disclosure != ModelDisclosure.LocalOnly
@@ -297,16 +328,18 @@ internal class AppSkillSession(
             (workspaceCall && !automatic) || (!normalLowRisk && !autoManagedWrite && !autoDeviceTask)
         return PermissionFacts(
             epoch = currentEpoch,
-            available = registry.active(call.key, mode) != null,
+            available = registry.active(call.key, mode) != null && visionToolAvailable(call.key),
             insideSelectedScope = workspaceToolAvailable(call.key.skillId) &&
-                policy.verifyTarget(record.args, roots, owner) == request.targetFingerprint,
+                (record.visionUpload?.workspaceParent == null || workspacePermissionCurrent()) &&
+                policy.verifyTarget(record.args, roots, owner) == record.target,
             osAuthorized = policy.osAvailable() && policy.scopeAvailable(owner),
             privacyAllows = policy.externalDispatch == null || disclosure.canRequestExternalDisclosure(record.sourceRefs),
             durableEffect = effect in setOf(SkillEffect.Publish, SkillEffect.Delete, SkillEffect.DeviceWrite, SkillEffect.Unknown),
             requiresConfirmation = requiresConfirmation,
             lowRisk = !requiresConfirmation && (normalLowRisk || autoManagedWrite || autoDeviceTask),
             humanSummary = record.manifest.index.shortTitle + " · " + request.targetFingerprint +
-                if (policy.externalDispatch != null) "\n将发送以下完整参数\n" + record.args.toString()
+                if (record.visionUpload != null) "\n识别模式 " + record.visionUpload.purpose.wireValue
+                else if (policy.externalDispatch != null) "\n将发送以下完整参数\n" + record.args.toString()
                 else if (call.key.skillId == "memory.upsert") "\n标题 ${record.args.string("title")}\n${record.args.string("content")}"
                 else "\n参数 " + record.args.toString().take(600),
         )

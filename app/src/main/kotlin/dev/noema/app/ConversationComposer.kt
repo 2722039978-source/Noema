@@ -88,6 +88,7 @@ internal fun ConversationComposer(
     var effortOpen by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     var restoreFocus by remember { mutableStateOf(false) }
+    var cropImage by remember { mutableStateOf<ConversationImage?>(null) }
     val effortFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
@@ -102,7 +103,8 @@ internal fun ConversationComposer(
             photos?.takePicture?.invoke()
         }
     }
-    val canSubmit = enabled && !busy && !sending && photos?.loading != true &&
+    val pendingCrop = cropImage?.takeIf { photos?.images?.contains(it) == true }
+    val canSubmit = enabled && !busy && !sending && pendingCrop == null && photos?.loading != true &&
         (draft.text.isNotBlank() || photos?.images?.isNotEmpty() == true)
     val submit: () -> Unit = {
         if (canSubmit) {
@@ -213,7 +215,13 @@ internal fun ConversationComposer(
         }
         Column(container) {
             if (photos != null) {
-                if (photos.images.isNotEmpty()) DraftImageStrip(photos.images, photos::remove)
+                if (photos.images.isNotEmpty()) DraftImageStrip(
+                    photos.images, enabled && !busy && !sending && !photos.loading, photos::remove,
+                    onCrop = { image ->
+                        keyboard?.hide()
+                        cropImage = image
+                    },
+                )
                 val notice = if (photos.loading) "正在准备图片…" else photos.message
                 if (notice != null) Text(notice, Modifier.padding(NoemaSpacing.Small),
                     color = NoemaColors.InkMuted, style = NoemaTypography.BodySmall)
@@ -257,6 +265,12 @@ internal fun ConversationComposer(
             )
         }
     }
+    pendingCrop?.let { original ->
+        ConversationCropDialog(original, onCancel = { cropImage = null }) { cropped ->
+            photos?.replace(original, cropped)
+            cropImage = null
+        }
+    }
 }
 
 @Composable
@@ -268,7 +282,10 @@ private fun PhotoAction(icon: NoemaIcon, label: String, enabled: Boolean, onClic
 }
 
 @Composable
-private fun DraftImageStrip(images: List<ConversationImage>, onRemove: (ConversationImage) -> Unit) {
+private fun DraftImageStrip(
+    images: List<ConversationImage>, enabled: Boolean, onRemove: (ConversationImage) -> Unit,
+    onCrop: (ConversationImage) -> Unit,
+) {
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = NoemaSpacing.Small),
         horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         images.forEachIndexed { index, image ->
@@ -276,12 +293,23 @@ private fun DraftImageStrip(images: List<ConversationImage>, onRemove: (Conversa
                 val read: suspend (Int) -> ImageBitmap? = remember(image) {
                     { edge -> previewConversationImage(image.bytes, edge) }
                 }
-                Box(Modifier.size(76.dp).clip(RoundedCornerShape(12.dp))) {
+                Box(Modifier.size(96.dp).clip(RoundedCornerShape(12.dp))) {
                     ImageTile("待发送图片 ${index + 1}", read, Modifier.fillMaxSize())
-                    IconButton(onClick = { onRemove(image) }, modifier = Modifier.align(Alignment.TopEnd)
+                    IconButton(onClick = { onRemove(image) }, enabled = enabled, modifier = Modifier.align(Alignment.TopEnd)
                         .semantics { contentDescription = "移除图片 ${index + 1}" }) {
                         Box(Modifier.size(27.dp).background(NoemaColors.Canvas, CircleShape), contentAlignment = Alignment.Center) {
                             IconGlyph(NoemaIcon.Close, color = NoemaColors.InkMuted)
+                        }
+                    }
+                    Surface(
+                        onClick = { onCrop(image) }, enabled = enabled,
+                        modifier = Modifier.align(Alignment.BottomStart).padding(NoemaSpacing.ExtraSmall)
+                            .sizeIn(minWidth = NoemaSpacing.TouchTarget, minHeight = NoemaSpacing.TouchTarget)
+                            .semantics { contentDescription = "裁切图片 ${index + 1}" },
+                        shape = NoemaShapes.Pill, color = NoemaColors.Canvas,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("裁切", color = NoemaColors.Ink, style = NoemaTypography.Action)
                         }
                     }
                 }

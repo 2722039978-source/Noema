@@ -38,7 +38,7 @@ internal class TurnAttachmentBuffer(
         if (owner !is SessionScope.Persistent || jpeg[0] != 0xff.toByte() || jpeg[1] != 0xd8.toByte()) return null
         val sources = result.sourceRefs.toSet().takeIf { it.isNotEmpty() } ?: return null
         // The same live CUA sources authorize the text observation and its pixels.
-        val attachment = ModelAttachment(SCREEN_PREFIX + callId, "image/jpeg", sources)
+        val attachment = ModelAttachment(SCREEN_PREFIX + callId, "image/jpeg", sources, highDetail = false)
         images[attachment] = jpeg.copyOf()
         latestScreen = attachment
         return ModelMessage.User("[最新屏幕画面]", sources, listOf(attachment))
@@ -62,6 +62,6 @@ internal class TurnAttachmentBuffer(
 
     private companion object {
         const val SCREEN_PREFIX = "live-screen:"
-        const val MAX_SCREEN_BYTES = 160 * 1024
+        const val MAX_SCREEN_BYTES = 180_000
     }
 }

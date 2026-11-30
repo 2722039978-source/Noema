@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.provider.Settings
+import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -56,7 +59,9 @@ import dev.noema.design.StatusPill
 import dev.noema.design.StatusTone
 import dev.noema.skills.DeepLinkTarget
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Date
 
 @Composable
 internal fun CuaCenterRoute(
@@ -232,6 +237,12 @@ internal fun CuaCenterRoute(
             }
         }
 
+        CuaSavedScripts(
+            app, host, lifecycleState,
+            canReplay = !running && readiness.accessibilityConnected && readiness.overlayAllowed &&
+                readiness.notificationsAvailable && readiness.unlocked,
+        )
+
         if (canShowProjection) {
             HorizontalDivider(color = NoemaColors.Hairline)
             Text("投屏关键帧", style = NoemaTypography.Title)
@@ -281,6 +292,89 @@ internal fun CuaCenterRoute(
             targetRefresh++
         },
     )
+}
+
+@Composable
+private fun CuaSavedScripts(app: NoemaApplication, host: AppFlavorHost, lifecycle: Lifecycle.State, canReplay: Boolean) {
+    val offered by host.offeredScript.collectAsStateWithLifecycle()
+    val replay by host.replay.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    var saved by remember { mutableStateOf<List<SavedCuaScript>>(emptyList()) }
+    var revision by remember { mutableIntStateOf(0) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var remove by remember { mutableStateOf<SavedCuaScript?>(null) }
+    var showReceipt by remember(replay.result) { mutableStateOf(false) }
+    var preview by remember(replay.result) { mutableStateOf<ImageBitmap?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    LaunchedEffect(lifecycle, revision) {
+        if (lifecycle == Lifecycle.State.RESUMED) saved = host.savedScripts()
+    }
+    LaunchedEffect(replay.result, showReceipt) {
+        preview = if (showReceipt) replay.result?.terminal?.screenshotJpeg?.let { jpeg ->
+            withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.asImageBitmap() }
+        } else null
+    }
+    NoemaSettingsGroup("快捷脚本") {
+        val modifier = Modifier.padding(horizontal = NoemaSpacing.Content, vertical = NoemaSpacing.Small)
+        offered?.let { draft ->
+            NoemaSettingsRow("最近通过核验的脚本",
+                "${draft.script.steps.size} 步 · ${draft.targetPackage}。保存后，步骤与输入文字会留在此设备上。",
+                NoemaIcon.Folder)
+            NoemaAction("保存至快捷脚本", {
+                saving = true
+                scope.launch {
+                    try {
+                        message = if (host.saveScript(draft)) "已保存到此设备" else "无法保存脚本"
+                        revision++
+                    } finally {
+                        saving = false
+                    }
+                }
+            }, enabled = !saving && lifecycle == Lifecycle.State.RESUMED, modifier = modifier)
+        }
+        if (saved.isEmpty()) Text("已保存的脚本可在本机直接回放。", modifier, style = NoemaTypography.BodySmall)
+        for (item in saved) {
+            val timestamp = remember(item.savedAt) {
+                val date = Date(item.savedAt)
+                "${DateFormat.getDateFormat(app).format(date)} ${DateFormat.getTimeFormat(app).format(date)}"
+            }
+            NoemaSettingsRow(item.draft.targetPackage, "${item.draft.script.steps.size} 步 · $timestamp", NoemaIcon.Folder)
+            FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
+                NoemaAction("本地回放", {
+                    message = if (host.startReplay(item.id)) null else "当前无法启动回放"
+                }, enabled = lifecycle == Lifecycle.State.RESUMED && canReplay && !replay.running)
+                TextButton(onClick = { remove = item }, enabled = !replay.running) { Text("删除") }
+            }
+        }
+        message?.let { Text(it, modifier, style = NoemaTypography.BodySmall) }
+        replay.message?.let { Text(it, modifier, style = NoemaTypography.BodySmall) }
+        replay.result?.let { result ->
+            TextButton(onClick = { showReceipt = !showReceipt }, modifier = modifier) {
+                Text(if (showReceipt) "收起回执" else "查看回执")
+            }
+            if (showReceipt) {
+                Text(result.summary(), modifier, style = NoemaTypography.BodySmall)
+                preview?.let { Image(it, "本地回放终态", modifier.fillMaxWidth().heightIn(max = 440.dp)) }
+            }
+        }
+    }
+    remove?.let { item ->
+        AlertDialog(
+            onDismissRequest = { remove = null },
+            title = { Text("删除快捷脚本") },
+            text = { Text(item.draft.targetPackage) },
+            confirmButton = {
+                TextButton(onClick = {
+                    remove = null
+                    scope.launch {
+                        if (!host.removeScript(item.id)) message = "无法删除脚本"
+                        revision++
+                    }
+                }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { remove = null }) { Text("取消") } },
+        )
+    }
 }
 
 @Composable

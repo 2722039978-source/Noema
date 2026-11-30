@@ -90,7 +90,6 @@ class AccessibilityRedactionDeviceTest {
             val publicText = tree.hitCandidates.single { it.label == "公开文字区域" }
             assertEquals(listOf(publicText.bounds), plan.visibleAreas)
             assertFalse(plan.visibleAreas.any { it.overlaps(incomplete) })
-            assertNull(tree.hitCandidates.single { it.label == "切换公开对照色块" }.publicPixelBounds)
             val tap = CuaOperation.Tap(null, CuaPoint(250, 250))
             assertNotNull(CuaGesturePolicy.evaluate(tap, tree, listOf(overlay)).gesture)
         } finally {

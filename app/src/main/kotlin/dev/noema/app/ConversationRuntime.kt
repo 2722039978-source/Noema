@@ -4,9 +4,11 @@ import dev.noema.agent.AgentEvent
 import dev.noema.agent.AgentTurnState
 import dev.noema.agent.CancelReason
 import dev.noema.agent.ContextGroup
+import dev.noema.agent.EffortTier
 import dev.noema.agent.EffectiveReasoning
 import dev.noema.agent.ExecutionStep
 import dev.noema.agent.JournalUpdate
+import dev.noema.agent.LlmProtocol
 import dev.noema.agent.LocalPermissionEngine
 import dev.noema.agent.ModelAttachment
 import dev.noema.agent.ModelAttachmentReader
@@ -52,6 +54,7 @@ import dev.noema.skills.ToolEffectState
 import dev.noema.skills.ToolWorkspaceAccess
 import dev.noema.skills.TurnRef
 import dev.noema.skills.WorkspaceContentSource
+import dev.noema.skills.WorkspaceFileRef
 import dev.noema.skills.workspaceRootSource
 import dev.noema.storage.MemorySessionStore
 import dev.noema.storage.MemoryBlockEntity
@@ -65,6 +68,7 @@ import dev.noema.storage.StoredJournalEntry
 import dev.noema.storage.StoredTurn
 import dev.noema.storage.TurnImageInput
 import dev.noema.storage.WorkspaceEntity
+import dev.noema.storage.WorkspaceEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -188,7 +192,10 @@ internal class ConversationRuntime(
     private val readMemory: suspend () -> List<MemoryBlockEntity> = { emptyList() },
     private val verifyWorkspaceSource: suspend (SessionScope.Persistent, WorkspaceEntity, WorkspaceContentSource) -> Boolean =
         { _, _, _ -> false },
+    private val describeWorkspaceFile: suspend (SessionScope.Persistent, WorkspaceFileRef) -> WorkspaceEntry? =
+        { _, _ -> null },
     private val onVisibleTurnRegistered: (VisibleConversationPage, SessionScope.Persistent, ModelProfile?) -> Unit = { _, _, _ -> },
+    private val ownsInteractiveTurn: (SessionScope.Persistent) -> Boolean = { false },
     private val onConversationRemoved: (String) -> Unit = {},
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
@@ -604,11 +611,14 @@ internal class ConversationRuntime(
         resume: RunResumePoint<S>? = null,
         imageBytes: List<ByteArray>? = null,
     ) {
-        if (resume != null && connection != null) {
+        val effort = if (owner is SessionScope.Persistent && !turn.toolsDisabled && connection?.capabilities?.supportsTools == true &&
+            turn.effort.tier in setOf(EffortTier.Standard, EffortTier.High) && ownsInteractiveTurn(owner)
+        ) ReasoningEffort(EffortTier.Light.anchor) else turn.effort
+        if (connection != null && (resume != null || effort != turn.effort)) {
             state.value.transcripts[owner.turn.conversationId]?.let { transcript ->
                 val configured = turn.copy(modelProfile = connection.capabilities.profile,
                     modelId = connection.capabilities.profile.modelId,
-                    effectiveReasoning = connection.capabilities.effective(turn.effort))
+                    effectiveReasoning = connection.capabilities.effective(effort))
                 replaceConversation(transcript.copy(turns = transcript.turns.dropLast(1) + configured))
             }
         }
@@ -684,11 +694,24 @@ internal class ConversationRuntime(
         val workspaceAccess = if (owner is SessionScope.Persistent && workspace != null) {
             workspaceSession(owner, workspace) { workspacePermissionCurrent() && coordinator.isActive }
         } else null
+        val visionOcr = if (owner is SessionScope.Persistent && !turn.toolsDisabled && localTools != null &&
+            connection.capabilities.supportsTools && (images.isNotEmpty() || workspaceAccess != null)) {
+            val ocrConnection = (listOf(connection) + configuredModels.map { it.connection }).distinct().firstOrNull { candidate ->
+                val ocrProfile = candidate.capabilities.profile
+                ocrProfile.protocol == LlmProtocol.DeepSeekChat && candidate.destinationPolicy.allowsOfficial(ocrProfile) &&
+                    candidate.isCurrent() && candidate.credentials.credentialFor(ocrProfile)?.isCurrent?.invoke() == true
+            }
+            ocrConnection?.let {
+                VisionOcrTurn(owner, it, profile.endpoint, turn.attachments, ModelAttachmentReader(attachments::read),
+                    workspaceAccess, selectedRoots) { file -> describeWorkspaceFile(owner, file) }
+            }
+        } else null
         val tools = localTools?.takeIf { !turn.toolsDisabled && connection.capabilities.supportsTools && owner is SessionScope.Persistent }
             ?.session(owner, turn.input, disclosure, selectedRoots, workspaceAccess, currentModel = connection.isCurrent,
                 workspaceIsManaged = managed != null, workspaceUsesAutomaticApproval = managed?.autoApprove == true,
                 workspacePermissionCurrent = workspacePermissionCurrent,
                 memoryEnabled = memory != null,
+                visionOcr = visionOcr,
                 verifyWorkspaceSource = { source ->
                     if (owner !is SessionScope.Persistent || workspace == null || !workspacePermissionCurrent()) false
                     else try {
@@ -740,16 +763,34 @@ internal class ConversationRuntime(
         }
         coordinator = RunCoordinator(owner, scope, journal, provider, permission, driver, resume = resume)
         active[owner.turn.conversationId] = coordinator
-        val worker = coordinator.start(ModelMessage.User(turn.input, setOf(userSource), turn.attachments), turn.effort)
+        val worker = coordinator.start(ModelMessage.User(turn.input, setOf(userSource), turn.attachments), effort)
         if (worker != null) {
             val id = owner.turn.conversationId
             workers[id] = worker
             scope.launch {
                 worker.join()
-                if (workers[id] === worker) workers.remove(id)
+                if (workers[id] === worker) {
+                    workers.remove(id)
+                    showJournalFailure(owner, coordinator)
+                }
             }
             foreground?.track(owner, coordinator, this, profile, fromVisibleInput)
         }
+    }
+
+    private fun showJournalFailure(owner: SessionScope, coordinator: RunCoordinator<*>) {
+        val status = coordinator.status.value
+        val message = status.journalFailure ?: return
+        val id = owner.turn.conversationId
+        val conversation = state.value.transcripts[id] ?: return
+        val turn = conversation.turns.lastOrNull()?.takeIf { it.registeredTurn == owner.turn } ?: return
+        if (active[id] !== coordinator) return
+        observers.remove(id)?.cancel()
+        active.remove(id)
+        replaceConversation(conversation.copy(turns = conversation.turns.dropLast(1) + turn.copy(
+            state = status.state, failureMessage = null, resumeMessage = message.takeIf { status.state is AgentTurnState.Paused },
+        )))
+        foreground?.transcriptSettled()
     }
 
     internal fun textHistory(
@@ -821,8 +862,10 @@ internal fun StoredConversation.toTranscript(): ConversationTranscript {
             memorySnapshotId = saved.memorySnapshotId,
         )
         val projection = TurnProjection()
-        saved.events.fold(original, projection::apply).copy(
+        val replayed = saved.events.fold(original, projection::apply)
+        replayed.copy(
             state = saved.checkpoint.state,
+            failureMessage = replayed.failureMessage.takeUnless { saved.checkpoint.state is AgentTurnState.Delivered },
             cards = saved.cards.filterIsInstance<CardReadResult.Available>().map { it.card },
             unavailableCards = saved.cards.filterIsInstance<CardReadResult.Unavailable>().map { it.audit },
         )
@@ -845,14 +888,14 @@ private class TurnProjection {
                 val cards = if (previous == null) turn.cards + event.card else turn.cards.map {
                     if (it.cardId == event.card.cardId) event.card else it
                 }
-                turn.copy(cards = cards)
+                turn.copy(cards = cards, failureMessage = null)
             }
         }
         is AgentEvent.ToolTiming -> {
             val timed = if (turn.steps.isEmpty()) turn else turn.copy(
                 steps = turn.steps.dropLast(1) + turn.steps.last().copy(elapsedMs = event.elapsedMs),
             )
-            event.summary?.let { timed.withRecap(event.callId, result = it) } ?: timed
+            event.summary?.let { timed.copy(failureMessage = null).withRecap(event.callId, result = it) } ?: timed
         }
         is AgentEvent.ToolFailed -> turn.copy(failureMessage = event.failure.userMessage)
             .withRecap(event.callId, event.skillId, "失败：${event.failure.safeModelMessage()}")
@@ -887,6 +930,7 @@ private class TurnProjection {
         if (label != null) steps = steps + ConversationStep(label, null)
         phaseStartedAt = now?.takeIf { label != null }
         val updated = turn.copy(state = state, steps = steps, elapsedMs = reasoningMs,
+            failureMessage = turn.failureMessage.takeUnless { state is AgentTurnState.Delivered },
             enteredTools = turn.enteredTools || state is AgentTurnState.Tooling ||
                 (state is AgentTurnState.Executing && (state.step as? ExecutionStep.Delivery)?.opIds?.isEmpty() != true))
         return if (state is AgentTurnState.Tooling) updated.withRecap(state.callId, state.skill.skillId) else updated
@@ -953,7 +997,7 @@ private fun PauseReason.historyLabel(): String = when (this) {
     PauseReason.EffectUnknown -> "本轮效果需要核对"
     PauseReason.ProcessDeath -> "应用进程中断"
     PauseReason.BackgroundRestricted -> "后台运行受限"
-    PauseReason.ModelRequestEncoding -> "无法编码模型请求"
+    PauseReason.ModelRequestEncoding -> "[REQUEST-ENCODE] 无法编码模型请求"
     PauseReason.ModelContinuationUnavailable -> "模型续传不可用"
 }
 

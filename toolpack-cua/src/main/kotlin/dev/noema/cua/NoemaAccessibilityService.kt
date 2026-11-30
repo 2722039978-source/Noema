@@ -127,18 +127,18 @@ class NoemaAccessibilityService : AccessibilityService() {
                 val rect = Rect().also(window::getBoundsInScreen)
                 rect.takeIf { it.intersect(bounds) }?.toNodeBounds()?.let { window to it }
             }
-            val gestureCoverage = overlaps.mapNotNull { (window, area) ->
-                area.takeIf { window.kind() == CuaWindowKind.Keyboard || window.kind() == CuaWindowKind.Application }
-            }
             val unobscured = selected != null && overlaps.none { (window, _) ->
                 window.kind() == CuaWindowKind.Keyboard ||
                     window.kind() == CuaWindowKind.Application || rootOf(window)?.packageName?.toString() != packageName
             }
+            val coordinateWindowProven = selected != null && higher.none { Rect().also(it::getBoundsInScreen).isEmpty }
             val viewport = if (forScreenshot && Build.VERSION.SDK_INT >= 30 && selected != null &&
-                canUseGestureCoordinates() && higher.none { Rect().also(it::getBoundsInScreen).isEmpty }
+                canUseGestureCoordinates() && coordinateWindowProven
             ) screenshotViewport(display, screen, bounds, selected, all, facts, target) else emptyList()
+            val coverage = overlaps.map { it.second }
             return use(LocalWindow(root, target, root.windowId, Display.DEFAULT_DISPLAY, bounds, unobscured,
-                gestureCoverage, screen.toNodeBounds(), viewport, display.rotation, overlaps.map { it.second }))
+                coverage, screen.toNodeBounds(), viewport, display.rotation, coverage,
+                coordinateWindowProven && canAccountForHiddenSensitivity(Build.VERSION.SDK_INT)))
         } finally {
             val fallback = activeRoot
             if (fallback != null && roots.values.none { it === fallback }) fallback.release()
@@ -222,6 +222,9 @@ class NoemaAccessibilityService : AccessibilityService() {
 }
 
 internal fun Rect.toNodeBounds(): NodeBounds? = if (isEmpty) null else NodeBounds(left, top, right, bottom)
+
+// Android 14+ can omit accessibilityDataSensitive subtrees before this service can inspect them.
+internal fun canAccountForHiddenSensitivity(sdk: Int): Boolean = sdk < 34
 
 @Suppress("DEPRECATION")
 internal fun AccessibilityNodeInfo.release() { if (Build.VERSION.SDK_INT < 33) recycle() }

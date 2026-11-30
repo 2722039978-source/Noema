@@ -14,19 +14,35 @@ import dev.noema.cua.CuaProjectionAuthority
 import dev.noema.cua.CuaProjectionBinding
 import dev.noema.cua.CuaProjectionPort
 import dev.noema.cua.CuaRuntime
+import dev.noema.cua.CuaReplayableScript
+import dev.noema.cua.CuaScript
+import dev.noema.cua.CuaScriptReceipt
+import dev.noema.cua.CuaStepKey
 import dev.noema.cua.CuaStepRequest
 import dev.noema.cua.CuaToolReceipt
 import dev.noema.cua.OverlayStatus
 import dev.noema.cua.StopReason
 import dev.noema.cua.UiNodeSnapshot
 import dev.noema.skills.SessionScope
+import dev.noema.skills.CuaEffectState
+import dev.noema.skills.TurnRef
 import dev.noema.storage.CuaAuditEntity
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.File
+import java.util.UUID
 
-internal class AppFlavorHost(private val app: NoemaApplication, scope: CoroutineScope) : CuaSkillHost {
+internal class AppFlavorHost(private val app: NoemaApplication, private val scope: CoroutineScope) : CuaSkillHost {
     val projection = CuaProjectionPort(app, object : CuaProjectionAuthority {
         override fun isCurrent(binding: CuaProjectionBinding) = CuaRuntime.isCurrent(binding)
         override fun currentWindow(binding: CuaProjectionBinding) = CuaRuntime.currentWindow(binding)
@@ -40,6 +56,11 @@ internal class AppFlavorHost(private val app: NoemaApplication, scope: Coroutine
         returnToNoema = ::returnToNoema,
     )
     private var captureBinding: CuaProjectionBinding? = null
+    private val scripts by lazy { CuaScriptStore(File(app.noBackupFilesDir, "cua-scripts")) }
+    private val mutableOfferedScript = MutableStateFlow<CuaReplayableScript?>(null)
+    val offeredScript = mutableOfferedScript.asStateFlow()
+    private val mutableReplay = MutableStateFlow(CuaLocalReplayView())
+    val replay = mutableReplay.asStateFlow()
 
     init {
         CuaRuntime.initialize(app, R.drawable.ic_noema_notification)
@@ -73,10 +94,7 @@ internal class AppFlavorHost(private val app: NoemaApplication, scope: Coroutine
     fun installSkills(registry: AppSkillRuntime) = registry.installCua(this)
 
     fun arm(targetPackage: String, origin: VisibleConversationPage, profile: ModelProfile): Boolean {
-        val activity = app.foregroundActivity ?: return false
-        if (activity.lifecycle.currentState != Lifecycle.State.RESUMED ||
-            !activity.hasWindowFocus() || activity.isFinishing || activity.isDestroyed
-        ) return false
+        visibleActivity() ?: return false
         val session = CuaRuntime.prepare(app, targetPackage, origin.id, origin.conversationId, profile.cuaBinding()) ?: return false
         if (overlay.show(session, CuaRuntime.state.value.displayId)) return true
         CuaRuntime.stopNow(StopReason.PermissionLost)
@@ -115,6 +133,94 @@ internal class AppFlavorHost(private val app: NoemaApplication, scope: Coroutine
             })
     }
 
+    override suspend fun runScript(script: CuaScript, request: CuaStepRequest): CuaScriptReceipt {
+        val pinned = profile(request.owner)
+        val vision = app.conversations.state.value.modelChoices.any { it.capabilities.profile == pinned && it.capabilities.supportsImages }
+        return CuaRuntime.runScript(script, request.copy(modelBinding = pinned?.cuaBinding(), captureImage = vision))
+    }
+
+    override fun offerScript(script: CuaReplayableScript) {
+        mutableOfferedScript.value = script
+    }
+
+    suspend fun savedScripts() = withContext(Dispatchers.IO) { scripts.list() }
+
+    suspend fun saveScript(draft: CuaReplayableScript): Boolean {
+        if (visibleActivity() == null || mutableOfferedScript.value !== draft) return false
+        val saved = withContext(Dispatchers.IO) { scripts.save(draft) }
+        if (saved != null) mutableOfferedScript.compareAndSet(draft, null)
+        return saved != null
+    }
+
+    suspend fun removeScript(id: String): Boolean {
+        if (visibleActivity() == null) return false
+        return withContext(Dispatchers.IO) { scripts.remove(id) }
+    }
+
+    /** The gesture on the visible settings page is the local authorization for this single replay. */
+    fun startReplay(id: String): Boolean {
+        if (visibleActivity() == null || mutableReplay.value.running ||
+            CuaRuntime.state.value.phase in activePhases
+        ) return false
+        mutableReplay.value = CuaLocalReplayView(running = true, message = "正在核对快捷脚本")
+        scope.launch { replaySavedScript(id) }
+        return true
+    }
+
+    private suspend fun replaySavedScript(id: String) {
+        var sessionId: String? = null
+        var completed = false
+        try {
+            val saved = withContext(Dispatchers.IO) { scripts.load(id) } ?: return replayUnavailable("已保存的脚本无法读取")
+            visibleActivity() ?: return replayUnavailable("请在读屏与操控页重新启动")
+            val page = UUID.randomUUID().toString()
+            val owner = SessionScope.Persistent(TurnRef(page, page, page))
+            val session = CuaRuntime.prepare(app, saved.draft.targetPackage, page, page, LOCAL_REPLAY_BINDING,
+                expectedSignerSetSha256 = saved.draft.signerSetSha256)
+                ?: return replayUnavailable("无法启动，请核对原应用签名、安装状态和急停权限")
+            sessionId = session
+            if (!overlay.show(session, CuaRuntime.state.value.displayId, confirmOnVisible = true)) {
+                return replayUnavailable("无法显示悬浮停止键")
+            }
+            val ready = withTimeoutOrNull(5_000L) {
+                CuaRuntime.state.first { it.sessionId != session || it.phase != CuaPhase.Arming }
+            }?.takeIf { it.sessionId == session && it.phase == CuaPhase.Observing }
+                ?: return replayUnavailable("没有获得可用的悬浮停止键与急停通知")
+            val activity = visibleActivity() ?: return replayUnavailable("请在读屏与操控页重新启动")
+            if (!CuaRuntime.bindVisibleTurn(page, page, owner, LOCAL_REPLAY_BINDING)) {
+                return replayUnavailable("本地回放授权已失效")
+            }
+            val job = currentCoroutineContext().job
+            val digest = canonicalCallArguments(CuaScriptJson.encode(saved.draft.script)).sha256
+            val key = CuaStepKey(session, owner.turn.runId, UUID.randomUUID().toString(), UUID.randomUUID().toString(), digest)
+            val request = CuaStepRequest(null, key, CuaOperation.LaunchTarget, owner, ready.epoch,
+                modelBinding = LOCAL_REPLAY_BINDING, captureImage = false) {
+                job.isActive && CuaRuntime.canDisclose(owner, session, LOCAL_REPLAY_BINDING)
+            }
+            val launched = CuaRuntime.perform(request, activity)
+            if (launched.result.effectState != CuaEffectState.Verified) {
+                return replayUnavailable(launched.result.reason.safeMessage())
+            }
+            val run = request.copy(step = key.copy(callId = UUID.randomUUID().toString()), operation = CuaOperation.Observe,
+                captureImage = true)
+            mutableReplay.value = CuaLocalReplayView(running = true, message = "正在本地回放")
+            val receipt = CuaRuntime.runScript(saved.draft.script, run)
+            completed = receipt.completed
+            mutableReplay.value = CuaLocalReplayView(message = receipt.headline(), result = receipt)
+        } finally {
+            sessionId?.let { CuaRuntime.finishLocalReplay(it, completed) }
+            if (mutableReplay.value.running) replayUnavailable("本地回放已中止")
+        }
+    }
+
+    private fun replayUnavailable(message: String) {
+        mutableReplay.value = CuaLocalReplayView(message = message)
+    }
+
+    private fun visibleActivity(): MainActivity? = app.foregroundActivity?.takeIf {
+        it.lifecycle.currentState == Lifecycle.State.RESUMED && it.hasWindowFocus() && !it.isFinishing && !it.isDestroyed
+    }
+
     override fun targetLabel(packageName: String) = app.cuaTargetLabel(packageName)
 
     override suspend fun saveAudit(scope: SessionScope.Persistent, audit: CuaAuditEntity) = app.writeCuaAudit(scope, audit)
@@ -138,7 +244,16 @@ internal class AppFlavorHost(private val app: NoemaApplication, scope: Coroutine
         app.startActivity(Intent(app, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
     }
+
+    private companion object {
+        const val LOCAL_REPLAY_BINDING = "user-started-local-cua-replay"
+        val activePhases = setOf(CuaPhase.Arming, CuaPhase.Observing, CuaPhase.Executing)
+    }
 }
+
+internal data class CuaLocalReplayView(
+    val running: Boolean = false, val message: String? = null, val result: CuaScriptReceipt? = null,
+)
 
 internal fun ModelProfile.cuaBinding(): String = canonicalCallArguments(buildJsonObject {
     put("profile", profileId)

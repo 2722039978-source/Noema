@@ -37,6 +37,7 @@ data class PublicNodeFields(
     val nodeRef: String, val role: String, val safeLabel: String,
     val bounds: NodeBounds? = null, val clickable: Boolean = false, val scrollable: Boolean = false,
     val editable: Boolean = false, val manual: Boolean = false,
+    val text: String? = null, val contentDesc: String? = null, val resourceId: String? = null,
 ) {
     init { require(nodeRef.isNotBlank() && safeLabel.codePointCount(0, safeLabel.length) <= 80) }
 }

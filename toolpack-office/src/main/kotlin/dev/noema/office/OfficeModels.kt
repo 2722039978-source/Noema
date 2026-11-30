@@ -1,6 +1,7 @@
 package dev.noema.office
 
 import dev.noema.skills.PreviewKind
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -15,9 +16,36 @@ enum class OfficeFormat(val extension: String, val mime: String, val previewKind
 }
 
 @Serializable
-data class OfficePage(val title: String, val rows: List<List<String>>)
+enum class OfficeTheme {
+    @SerialName("editorial_blue") EditorialBlue,
+    @SerialName("midnight_indigo") MidnightIndigo,
+    @SerialName("warm_terracotta") WarmTerracotta,
+    @SerialName("forest_slate") ForestSlate,
+}
 
 @Serializable
-data class OfficeArguments(val format: OfficeFormat, val name: String, val pages: List<OfficePage>)
+enum class SlideLayout(internal val wireName: String) {
+    @SerialName("cover") Cover("cover"),
+    @SerialName("cards") Cards("cards"),
+    @SerialName("timeline") Timeline("timeline"),
+    @SerialName("split") Split("split"),
+    @SerialName("table") Table("table"),
+}
+
+@Serializable
+data class OfficePage(
+    val title: String,
+    val rows: List<List<String>>,
+    val layout: SlideLayout? = null,
+    val subtitle: String? = null,
+)
+
+@Serializable
+data class OfficeArguments(
+    val format: OfficeFormat,
+    val name: String,
+    val pages: List<OfficePage>,
+    val theme: OfficeTheme = OfficeTheme.EditorialBlue,
+)
 
 data class OfficePreview(val format: OfficeFormat, val pages: List<OfficePage>)

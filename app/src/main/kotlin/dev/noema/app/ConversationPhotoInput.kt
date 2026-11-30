@@ -39,6 +39,11 @@ internal class DraftPhotos {
     var pickImages: () -> Unit = {}
 
     fun remove(image: ConversationImage) { images = images - image }
+
+    fun replace(original: ConversationImage, cropped: ConversationImage) {
+        images = images.map { if (it === original) cropped else it }
+        message = null
+    }
 }
 
 @Composable

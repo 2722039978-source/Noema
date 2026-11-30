@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 
 internal const val MAX_RUN_TOOL_CALLS = 40
 
@@ -33,7 +34,8 @@ interface RunPermissionBoundary : PermissionEngine {
     fun invalidateRun(scope: SessionScope)
 }
 
-data class RunStatus(val state: AgentTurnState, val lastSeq: Long)
+/** A journal failure is live-only. Its state has no confirmed durable watermark of its own. */
+data class RunStatus(val state: AgentTurnState, val lastSeq: Long, val journalFailure: String? = null)
 
 data class TurnPrompt<S : SessionScope>(
     val scope: S,
@@ -176,7 +178,7 @@ class RunCoordinator<S : SessionScope>(
 
     private suspend fun runTurn(input: ModelMessage.User, effort: ReasoningEffort) {
         try {
-            if (resume != null && journal.checkpoint(scope)?.state != resume.paused) return
+            if (resume != null && atRunBoundary(RunDiagnostic.LedgerRead) { journal.checkpoint(scope)?.state } != resume.paused) return
             change(AgentTurnState.Input)
             checkRunning()
             if (input.text.isBlank() && input.attachments.isEmpty()) {
@@ -187,10 +189,12 @@ class RunCoordinator<S : SessionScope>(
         } catch (_: SupersededWriter) {
             // An existing owner already advanced this journal. Do not dispatch or overwrite it.
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { finishCancellation() }
+            withContext(NonCancellable) {
+                try { finishCancellation() } catch (failure: RunBoundaryFailure) { exposeJournalFailure(failure.diagnostic) }
+            }
             throw cancelled
-        } catch (_: Exception) {
-            change(AgentTurnState.Failed(RunFailure.Verification, "无法核验本轮状态"))
+        } catch (failure: Exception) {
+            reportFailure((failure as? RunBoundaryFailure)?.diagnostic ?: RunDiagnostic.State)
         } finally {
             synchronized(gate) {
                 closed = true
@@ -200,6 +204,36 @@ class RunCoordinator<S : SessionScope>(
             }
             driver.close(scope)
         }
+    }
+
+    private suspend fun reportFailure(diagnostic: RunDiagnostic) {
+        if (diagnostic == RunDiagnostic.LedgerRead || diagnostic == RunDiagnostic.LedgerWrite) {
+            exposeJournalFailure(diagnostic)
+            return
+        }
+        try {
+            val inFlight = inFlightCall
+            if (inFlight != null || inFlightDelivery) {
+                val paused = AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null)
+                val events = buildList {
+                    if (inFlight != null) add(AgentEvent.ToolFailed(inFlight, unknownEffect(diagnostic.message)))
+                    add(AgentEvent.StateChanged(paused))
+                }
+                publish(events, paused)
+            } else change(diagnostic.failed())
+        } catch (_: SupersededWriter) {
+            // The active owner is responsible for publishing the checkpoint.
+        } catch (failure: RunBoundaryFailure) {
+            exposeJournalFailure(failure.diagnostic)
+        }
+    }
+
+    private fun exposeJournalFailure(diagnostic: RunDiagnostic) {
+        // An append may have completed before throwing. A second write could use a stale watermark.
+        val state = if (inFlightCall != null || inFlightDelivery) {
+            AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null)
+        } else diagnostic.failed()
+        mutableStatus.value = status.value.copy(state = state, journalFailure = diagnostic.message)
     }
 
     private suspend fun advance(input: ModelMessage.User, effort: ReasoningEffort) {
@@ -217,14 +251,14 @@ class RunCoordinator<S : SessionScope>(
             val prompt = TurnPrompt(scope, epoch, (resume?.attempt ?: 0) + ++requests, effort, messages.toList(), continuation)
             change(AgentTurnState.Reasoning(prompt.attempt, effort))
             val staged = prepare(prompt) ?: return
-            val request = staged.snapshotDraft().withGrant(staged.egress)
+            val request = atRunBoundary(RunDiagnostic.RequestEncoding) { staged.snapshotDraft().withGrant(staged.egress) }
             if (request.profile.protocol != provider.protocol || request.scope != scope || request.requested != effort ||
                 (profile != null && request.profile != profile)) {
                 change(AgentTurnState.Failed(RunFailure.Protocol, "模型请求与当前轮次不匹配"))
                 return
             }
             profile = request.profile
-            val response = read(request)
+            val response = atRunBoundary(RunDiagnostic.StreamDecode) { read(request) }
             when (val terminal = response.terminal) {
                 is LlmStreamEvent.Failed -> {
                     val transient = terminal.reason == StreamFailure.Network || terminal.reason == StreamFailure.RateLimited
@@ -236,8 +270,17 @@ class RunCoordinator<S : SessionScope>(
                     if (terminal.reason == StreamFailure.Authentication && terminal.http == null) {
                         change(AgentTurnState.Paused(PauseReason.MissingCredential, ResumeStage.Reasoning, null))
                     } else {
-                        val failure = if (terminal.reason in PROTOCOL_FAILURES) RunFailure.Protocol else RunFailure.Provider
-                        change(AgentTurnState.Failed(failure, terminal.userMessage()))
+                        val failure = when (terminal.reason) {
+                            in PROTOCOL_FAILURES -> RunFailure.Protocol
+                            StreamFailure.SourceValidation -> RunFailure.Verification
+                            else -> RunFailure.Provider
+                        }
+                        val message = when (terminal.reason) {
+                            StreamFailure.Malformed -> "[STREAM-DECODE] ${terminal.userMessage()}"
+                            StreamFailure.Truncated -> "[STREAM-INCOMPLETE] ${terminal.userMessage()}"
+                            else -> terminal.userMessage()
+                        }
+                        change(AgentTurnState.Failed(failure, message))
                     }
                     return
                 }
@@ -273,10 +316,10 @@ class RunCoordinator<S : SessionScope>(
                         val tool = tools.getValue(call.wireName)
                         val digest = try { canonicalCallArguments(call.arguments).sha256 }
                             catch (_: IllegalArgumentException) { null }
-                        val preparation = if (digest != null) driver.resolve(call, tool, scope, epoch) else ToolPreparation.Invalid(
-                            SkillResult.Failure(SkillFailureCode.InvalidArguments, "工具参数无法规范化", ToolEffectState.NotDispatched,
-                                modelSafe = true),
-                        )
+                        val preparation = if (digest == null) {
+                            ToolPreparation.Invalid(SkillResult.Failure(SkillFailureCode.InvalidArguments, "工具参数无法规范化",
+                                ToolEffectState.NotDispatched, modelSafe = true))
+                        } else atRunBoundary(RunDiagnostic.ToolPrepare) { driver.resolve(call, tool, scope, epoch) }
                         PreparedCall(call, tool, digest, preparation)
                     }
                     messages += ModelMessage.Assistant(response.text.takeIf(String::isNotEmpty), calls, request.requiredSourceRefs)
@@ -292,11 +335,14 @@ class RunCoordinator<S : SessionScope>(
                             repetition = null
                             continue
                         }
-                        when (val result = execute(plan) ?: return) {
+                        val result = atRunBoundary(RunDiagnostic.ToolAuthorization) { execute(plan) } ?: return
+                        when (result) {
                             is SkillResult.Success -> {
                                 val model = result.modelResult
                                 messages += ModelMessage.ToolReply(plan.call.callId, model.facts, model.sourceRefs.toSet())
-                                driver.toolFollowUp(plan.call.callId, result)?.let(followUps::add)
+                                atRunBoundary(RunDiagnostic.ToolResult) {
+                                    driver.toolFollowUp(plan.call.callId, result)?.let(followUps::add)
+                                }
                                 repetition = observedAction(plan, model)?.let { action ->
                                     val previousCount = repetition?.takeIf { it.action == action }?.count ?: 0
                                     Repetition(action, previousCount + 1)
@@ -334,7 +380,8 @@ class RunCoordinator<S : SessionScope>(
     }
 
     private suspend fun prepare(prompt: TurnPrompt<S>): LlmRequest? {
-        return when (val prepared = driver.prepare(prompt, null)) {
+        val prepared = atRunBoundary(RunDiagnostic.RequestEncoding) { driver.prepare(prompt, null) }
+        return when (prepared) {
             is ModelPreparation.Ready -> prepared.request
             is ModelPreparation.Pause -> pauseForPreparation(prepared.reason)
             is ModelPreparation.Ask -> {
@@ -349,7 +396,9 @@ class RunCoordinator<S : SessionScope>(
                     ApprovalAnswer.Rejected -> pauseForPreparation(PauseReason.MissingGrant)
                     ApprovalAnswer.Approved -> {
                         change(AgentTurnState.Reasoning(prompt.attempt, prompt.effort))
-                        val ready = when (val authorized = driver.prepare(prompt, prepared.challenge.id)) {
+                        val ready = when (val authorized = atRunBoundary(RunDiagnostic.RequestEncoding) {
+                            driver.prepare(prompt, prepared.challenge.id)
+                        }) {
                             is ModelPreparation.Ready -> authorized.request
                             is ModelPreparation.Pause -> return pauseForPreparation(authorized.reason)
                             is ModelPreparation.Ask -> return pauseForPreparation(PauseReason.MissingGrant)
@@ -397,6 +446,8 @@ class RunCoordinator<S : SessionScope>(
             } ?: LlmStreamEvent.Failed(StreamFailure.Network)
         } catch (invalid: InvalidStream) {
             LlmStreamEvent.Failed(invalid.reason)
+        } catch (_: IOException) {
+            throw RunBoundaryFailure(RunDiagnostic.StreamNetwork)
         }
         return ModelRead(text.toString(), sawSummary || text.isNotEmpty(), completion)
     }
@@ -451,14 +502,16 @@ class RunCoordinator<S : SessionScope>(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            unknownEffect()
+            unknownEffect("[TOOL-EXEC] 工具执行异常，未取得可核验结果")
         }
         val safeResult = if (result is SkillResult.Success && result.cards.any { card ->
                 card.turnId != scope.turn.turnId || card.runId != scope.turn.runId ||
                     card.callId != call.callId || card.skillId != tool.key.skillId
             }) unknownEffect() else result
-        val elapsed = (monotonicMs() - startedAt).coerceAtLeast(0)
-        val paused = withContext(NonCancellable) { recordResult(call.callId, skillId, safeResult, elapsed) }
+        val paused = atRunBoundary(RunDiagnostic.ToolResult) {
+            val elapsed = (monotonicMs() - startedAt).coerceAtLeast(0)
+            withContext(NonCancellable) { recordResult(call.callId, skillId, safeResult, elapsed) }
+        }
         if (paused) return null
         checkRunning()
         if (safeResult is SkillResult.Failure && preparation.required) {
@@ -516,7 +569,7 @@ class RunCoordinator<S : SessionScope>(
 
     private suspend fun deliver() {
         checkRunning()
-        val operations = driver.deliveryOperationIds(scope).toList()
+        val operations = atRunBoundary(RunDiagnostic.Delivery) { driver.deliveryOperationIds(scope).toList() }
         change(AgentTurnState.Executing(ExecutionStep.Delivery(operations)))
         checkRunning()
         synchronized(gate) {
@@ -529,7 +582,7 @@ class RunCoordinator<S : SessionScope>(
             throw cancelled
         } catch (_: Exception) {
             if (inFlightDelivery) TurnDelivery.Paused(PauseReason.EffectUnknown)
-            else TurnDelivery.Failed("无法核验交付状态")
+            else TurnDelivery.Failed(RunDiagnostic.Delivery.message)
         }
         withContext(NonCancellable) {
             when (delivery) {
@@ -569,16 +622,22 @@ class RunCoordinator<S : SessionScope>(
 
     private suspend fun publish(events: List<AgentEvent>, state: AgentTurnState = status.value.state) =
         withContext(NonCancellable) {
-            // Cancellation must preserve the watermark of an already committed transaction.
-            val current = status.value
-            val checkpoint = RunCheckpoint(scope, state, (state as? AgentTurnState.Paused)?.checkpointRef)
-            val update = JournalUpdate(scope, current.lastSeq, events.map { ScopedEvent(scope, it) }, checkpoint)
-            when (val result = journal.append(update)) {
-                is AppendResult.Stored -> {
-                    check(result.lastSeq == current.lastSeq + events.size)
-                    mutableStatus.value = RunStatus(state, result.lastSeq)
+            atRunBoundary(RunDiagnostic.LedgerWrite) {
+                // Cancellation must preserve the watermark of an already committed transaction.
+                val current = status.value
+                val checkpoint = RunCheckpoint(scope, state, (state as? AgentTurnState.Paused)?.checkpointRef)
+                val update = JournalUpdate(scope, current.lastSeq, events.map { ScopedEvent(scope, it) }, checkpoint)
+                val result = try { journal.append(update) } catch (_: CancellationException) {
+                    // Only the journal can cancel inside this block. Its write outcome is unknown.
+                    throw RunBoundaryFailure(RunDiagnostic.LedgerWrite)
                 }
-                is AppendResult.Stale -> throw SupersededWriter()
+                when (result) {
+                    is AppendResult.Stored -> {
+                        check(result.lastSeq == current.lastSeq + events.size)
+                        mutableStatus.value = RunStatus(state, result.lastSeq)
+                    }
+                    is AppendResult.Stale -> throw SupersededWriter()
+                }
             }
         }
 
@@ -627,8 +686,8 @@ class RunCoordinator<S : SessionScope>(
         else -> ResumeStage.Reasoning
     }
 
-    private fun unknownEffect() = SkillResult.Failure(
-        SkillFailureCode.EffectUnknown, "工具已进入执行，未取得可核验结果", ToolEffectState.EffectUnknown,
+    private fun unknownEffect(message: String = "工具已进入执行，未取得可核验结果") = SkillResult.Failure(
+        SkillFailureCode.EffectUnknown, message, ToolEffectState.EffectUnknown,
     )
 
     private data class PendingApproval(val challenge: ApprovalChallenge, val answer: CompletableDeferred<Boolean>)
@@ -645,8 +704,6 @@ class RunCoordinator<S : SessionScope>(
     private data class Repetition(val action: ObservedAction, val count: Int)
     private data class ModelRead(val text: String, val visibleOutput: Boolean, val terminal: LlmStreamEvent)
     private class InvalidStream(val reason: StreamFailure) : RuntimeException()
-    private class SupersededWriter : RuntimeException()
-
     private companion object {
         const val MAX_REQUESTS = 30
         const val MAX_RETRIES = 2
@@ -654,6 +711,6 @@ class RunCoordinator<S : SessionScope>(
         const val MAX_APPROVAL_MS = 120_000L
         const val MAX_CALL_ID = 256
         const val MAX_ANSWER_CHARS = 1_048_576
-        val PROTOCOL_FAILURES = setOf(StreamFailure.Malformed, StreamFailure.Truncated, StreamFailure.Filtered)
+        val PROTOCOL_FAILURES = setOf(StreamFailure.Malformed, StreamFailure.Truncated, StreamFailure.Filtered, StreamFailure.RequestEncoding)
     }
 }

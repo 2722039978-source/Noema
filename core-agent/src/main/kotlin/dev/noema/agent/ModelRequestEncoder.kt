@@ -208,12 +208,15 @@ class ModelRequestEncoder(
             when (draft.profile.protocol) {
                 LlmProtocol.OpenAiResponses -> {
                     put("type", "input_image")
-                    put("detail", "auto")
+                    put("detail", if (attachment.highDetail) "high" else "auto")
                     put("image_url", dataUri)
                 }
                 LlmProtocol.OpenAiChat, LlmProtocol.DeepSeekChat -> {
                     put("type", "image_url")
-                    put("image_url", buildJsonObject { put("url", dataUri) })
+                    put("image_url", buildJsonObject {
+                        put("url", dataUri)
+                        if (attachment.highDetail) put("detail", "high")
+                    })
                 }
                 LlmProtocol.AnthropicMessages -> {
                     put("type", "image")

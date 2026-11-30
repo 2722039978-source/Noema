@@ -113,9 +113,9 @@ class OkHttpModelTransportTest {
             assertTrue(permission.approveFromTrustedUi(challenge.id, owner, 0))
             val request = (preparer.prepare(prompt, challenge.id) as ModelPreparation.Ready).request
             val other = SessionScope.Persistent(TurnRef("other-conversation", "other-turn", "other-run"))
-            assertEquals(LlmStreamEvent.Failed(StreamFailure.Malformed), client.stream(request.copy(scope = other)).toList().single())
+            assertEquals(LlmStreamEvent.Failed(StreamFailure.RequestEncoding), client.stream(request.copy(scope = other)).toList().single())
             bytes = byteArrayOf(1, 2, 3)
-            assertEquals(LlmStreamEvent.Failed(StreamFailure.Provider), client.stream(request).toList().single())
+            assertEquals(LlmStreamEvent.Failed(StreamFailure.SourceValidation), client.stream(request).toList().single())
             assertEquals(0, server.requestCount)
 
             bytes = approvedBytes
@@ -128,7 +128,7 @@ class OkHttpModelTransportTest {
             assertEquals("查看这张图", content[0].getValue("text").jsonPrimitive.content)
             assertEquals("input_image", content[1].getValue("type").jsonPrimitive.content)
             assertEquals("data:image/png;base64,$png", content[1].getValue("image_url").jsonPrimitive.content)
-            assertEquals(LlmStreamEvent.Failed(StreamFailure.Provider), client.stream(request).toList().single())
+            assertEquals(LlmStreamEvent.Failed(StreamFailure.SourceValidation), client.stream(request).toList().single())
             assertEquals(1, server.requestCount)
         }
     }

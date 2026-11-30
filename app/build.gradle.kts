@@ -23,12 +23,17 @@ abstract class BundleAppLicense : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val sourceLicense: RegularFileProperty
 
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val sourceNotice: RegularFileProperty
+
     @get:OutputDirectory
     abstract val assetDirectory: DirectoryProperty
 
     @TaskAction
     fun bundle() {
         sourceLicense.get().asFile.copyTo(assetDirectory.file("LICENSE").get().asFile, overwrite = true)
+        sourceNotice.get().asFile.copyTo(assetDirectory.file("NOTICE").get().asFile, overwrite = true)
     }
 }
 
@@ -44,8 +49,8 @@ android {
         applicationId = "dev.noema.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.1.4"
+        versionCode = 6
+        versionName = "0.1.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "distribution"
@@ -158,6 +163,7 @@ androidComponents.onVariants { variant ->
     val variantSuffix = name.replaceFirstChar { it.uppercase() }
     val appLicense = tasks.register<BundleAppLicense>("bundle${variantSuffix}AppLicense") {
         sourceLicense.set(rootProject.layout.projectDirectory.file("LICENSE"))
+        sourceNotice.set(rootProject.layout.projectDirectory.file("NOTICE"))
     }
     variant.sources.assets?.addGeneratedSourceDirectory(appLicense, BundleAppLicense::assetDirectory)
     val full = variant.productFlavors.any { it.second == "full" }
@@ -182,6 +188,9 @@ androidComponents.onVariants { variant ->
                 check(components.filterIsInstance<ModuleComponentIdentifier>().none {
                     it.group == "androidx.compose.material" && it.module.startsWith("material-icons-extended")
                 }) { "Extended icon library in " + classpath.name }
+                check(components.filterIsInstance<ModuleComponentIdentifier>().none { it.group == "androidx.appcompat" }) {
+                    "AppCompat dependency in " + classpath.name
+                }
             }
             val androidNs = "http://schemas.android.com/apk/res/android"
             val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
@@ -196,7 +205,7 @@ androidComponents.onVariants { variant ->
             }
             val permissions = manifestElements.filter { it.tagName.startsWith("uses-permission") }
                 .mapTo(mutableSetOf()) { it.getAttributeNS(androidNs, "name") }
-            check(permissions.none { it in setOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_EXTERNAL_STORAGE") }) {
+            check(permissions.none { it.startsWith("android.permission.READ_MEDIA_") || it.endsWith("_EXTERNAL_STORAGE") }) {
                 "$name: media picker must use per-item URI grants"
             }
             for (permission in cuaManifestPermissions) {
@@ -229,6 +238,9 @@ androidComponents.onVariants { variant ->
             val apk = built.elements.single().path.toFile()
             check(apk.isFile && apk.extension == "apk") { "$name: metadata has no built APK" }
             val dexClasses = ZipFile(apk).use { zip ->
+                check(zip.getEntry("assets/LICENSE") != null && zip.getEntry("assets/NOTICE") != null) {
+                    "$name: APK is missing the license or third-party notices"
+                }
                 zip.entries().asSequence().filter { it.name.matches(Regex("classes[0-9]*\\.dex")) }
                     .flatMap { entry -> zip.getInputStream(entry).use { readDexClassNames(it.readBytes()) }.asSequence() }
                     .toSet()

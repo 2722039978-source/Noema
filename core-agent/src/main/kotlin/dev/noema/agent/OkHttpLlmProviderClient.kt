@@ -63,6 +63,11 @@ class ModelDestinationPolicy(
     fun allowsOfficial(profile: ModelProfile): Boolean =
         validatedUrl(profile)?.let { isOfficial(profile.protocol, it) } == true
 
+    internal fun deepSeekOcrUrl(profile: ModelProfile): HttpUrl? =
+        validatedUrl(profile)?.takeIf {
+            profile.protocol == LlmProtocol.DeepSeekChat && isOfficial(profile.protocol, it)
+        }?.let { DeepSeekOcrEndpoint.toString().toHttpUrlOrNull() }
+
     internal fun modelListUrl(profile: ModelProfile): HttpUrl? {
         if (!allows(profile)) return null
         val url = validatedUrl(profile) ?: return null
@@ -130,26 +135,30 @@ class OkHttpLlmProviderClient internal constructor(
             emit(LlmStreamEvent.Failed(StreamFailure.Provider))
             return@flow
         }
-        val prepared = try {
-            withContext(Dispatchers.IO) {
-                val draft = request.snapshotDraft()
-                val snapshot = draft.withGrant(request.egress)
-                val bytes = encoder.encode(draft)
-                PreparedRequest(snapshot, bytes, hashModelBody(bytes))
+        val prepared = atRunBoundary(RunDiagnostic.RequestEncoding) {
+            try {
+                withContext(Dispatchers.IO) {
+                    val draft = request.snapshotDraft()
+                    val snapshot = draft.withGrant(request.egress)
+                    val bytes = encoder.encode(draft)
+                    PreparedRequest(snapshot, bytes, hashModelBody(bytes))
+                }
+            } catch (_: IllegalArgumentException) {
+                emit(LlmStreamEvent.Failed(StreamFailure.RequestEncoding))
+                return@flow
+            } catch (_: IOException) {
+                emit(LlmStreamEvent.Failed(StreamFailure.RequestEncoding))
+                return@flow
             }
-        } catch (_: IllegalArgumentException) {
-            emit(LlmStreamEvent.Failed(StreamFailure.Malformed))
-            return@flow
-        } catch (_: IOException) {
-            emit(LlmStreamEvent.Failed(StreamFailure.Provider))
-            return@flow
         }
         if (prepared.sha256 != prepared.snapshot.egress.bodyDigest) {
-            emit(LlmStreamEvent.Failed(StreamFailure.Provider))
+            emit(LlmStreamEvent.Failed(StreamFailure.SourceValidation))
             return@flow
         }
 
-        val credential = credentialProvider.credentialFor(prepared.snapshot.profile)?.takeIf { it.secret.isWireCredential() }
+        val credential = atRunBoundary(RunDiagnostic.CredentialRead) {
+            credentialProvider.credentialFor(prepared.snapshot.profile)
+        }?.takeIf { it.secret.isWireCredential() }
         if (credential == null) {
             emit(LlmStreamEvent.Failed(StreamFailure.Authentication))
             return@flow
@@ -162,11 +171,11 @@ class OkHttpLlmProviderClient internal constructor(
                 }
                 try {
                     currentCoroutineContext().ensureActive()
-                    if (!egress.consume(prepared.snapshot, prepared.sha256)) {
-                        emit(LlmStreamEvent.Failed(StreamFailure.Provider))
+                    if (!atRunBoundary(RunDiagnostic.SourceValidation) { egress.consume(prepared.snapshot, prepared.sha256) }) {
+                        emit(LlmStreamEvent.Failed(StreamFailure.SourceValidation))
                         return@coroutineScope
                     }
-                    if (!credential.isCurrent()) {
+                    if (!atRunBoundary(RunDiagnostic.CredentialRead) { credential.isCurrent() }) {
                         emit(LlmStreamEvent.Failed(StreamFailure.Authentication))
                         return@coroutineScope
                     }

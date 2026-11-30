@@ -72,7 +72,7 @@ class OfficeGenerateSkill(private val artifacts: ArtifactWriter) : SkillTool<Off
     )
 
     companion object {
-        val Key = SkillKey("office.generate", "1", sha256("office.generate/v1/Pptx+Docx+Xlsx/name/pages:title,rows".encodeToByteArray()))
+        val Key = SkillKey("office.generate", "2", sha256("office.generate/v2/Pptx+Docx+Xlsx/name/theme/pages:title,rows,layout,subtitle".encodeToByteArray()))
         private val officeQueue = Mutex()
 
         private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)

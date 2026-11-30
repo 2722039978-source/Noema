@@ -50,7 +50,7 @@ class AccessibilityScreenshotPixelsDeviceTest {
             raw.setPixels(pixels, 0, width, 0, 0, width, height)
             val display = NodeBounds(0, 0, width, height)
             val jpeg = checkNotNull(encodeCuaScreenshot(raw, CuaScreenshotPlan(display, 0, listOf(display), emptySet())))
-            assertTrue(jpeg.size in 1..150_000)
+            assertTrue(jpeg.size in 1..180_000)
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
             assertTrue(bounds.outHeight in 1..1080)

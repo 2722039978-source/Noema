@@ -80,11 +80,10 @@ internal object CuaGesturePolicy {
         val maskedHits = observed.masked.filter { it.bounds.contains(point) }
         if (maskedHits.any(CuaMaskedRegion::sensitive)) return manual
         val hits = observed.hitCandidates.filter { it.bounds?.contains(point) == true }
-        if (hits.none {
+        val knownControl = hits.any {
                 it.clickable || it.editable ||
                     (it.isLeaf && it.role != CuaNodeRole.Container && it.role != CuaNodeRole.ScrollArea)
             }
-        ) return unknown
         val hit = named ?: hits.filter { it.clickable || it.editable }.maxByOrNull { it.path.size }
         val possibleEffects = observed.hitCandidates.mapNotNull { node ->
             node.hazard?.takeIf { node.bounds?.contains(point) == true || hit?.path?.isAncestorOf(node.path) == true }
@@ -94,6 +93,9 @@ internal object CuaGesturePolicy {
         if (observed.masked.any { it.sensitive && hit?.path?.isAncestorOf(it.path) == true }) return manual
         if (maskedHits.isNotEmpty()) return unknown
         val omitted = observed.pixelOnlyMasks.any { it.contains(point) }
+        if (!knownControl && (named != null || forText || !observed.coordinateWindowProven ||
+                !observed.proofComplete || observed.hasSensitiveContent || omitted)
+        ) return unknown
         val nodeClick = !forText && hit?.clickable == true && (named != null || (omitted && hits.none {
             it.clickable && it.path != hit.path && !it.path.isAncestorOf(hit.path) && !hit.path.isAncestorOf(it.path)
         }))
@@ -120,6 +122,18 @@ internal object CuaGesturePolicy {
         if (named != null) {
             val bounds = named.bounds?.intersection(window) ?: return unknown
             return directionalSwipe(direction, bounds, named, observed, obstructions)
+        }
+        if (operation.point != null) {
+            val start = observed.snapshot.displayBounds?.pixel(operation.point) ?: return unknown
+            if (!window.contains(start) || !observed.coordinateWindowProven) return unknown
+            val end = when (direction) {
+                CuaSwipeDirection.Up -> start.copy(y = maxOf(window.top, start.y - window.height / 3))
+                CuaSwipeDirection.Down -> start.copy(y = minOf(window.bottom - 1, start.y + window.height / 3))
+                CuaSwipeDirection.Left -> start.copy(x = maxOf(window.left, start.x - window.width / 3))
+                CuaSwipeDirection.Right -> start.copy(x = minOf(window.right - 1, start.x + window.width / 3))
+            }
+            if (maxOf(kotlin.math.abs(end.x - start.x), kotlin.math.abs(end.y - start.y)) < MIN_SCROLL_SPAN) return unknown
+            return checkSwipe(CuaGesturePlan(start, end), null, observed, obstructions)
         }
         val scrollAreas = observed.hitCandidates.filter { direction in it.scrollDirections && it.bounds != null }
             .sortedByDescending { it.bounds!!.width.toLong() * it.bounds.height }

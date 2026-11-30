@@ -12,6 +12,7 @@ import dev.noema.skills.SkillResult
 import dev.noema.skills.SkillUiPayload
 import dev.noema.skills.ToolEffectState
 import dev.noema.skills.TurnRef
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
@@ -27,6 +28,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.net.URI
 
 class RunCoordinatorTest {
@@ -35,6 +37,83 @@ class RunCoordinatorTest {
     private val tool = ProviderTool("noema_t0001", SkillKey("calendar.query", "1", "b".repeat(64)), "Query", JsonObject(emptyMap()), setOf("schema"))
     private val call = ProviderCall("call", tool.wireName, JsonObject(emptyMap()), setOf("input"))
     private val input = ModelMessage.User("Read the schedule", setOf("input"))
+
+    @Test
+    fun exceptionStagesProduceSafeDiagnosticsWithoutProviderOrSourceText() = runBlocking {
+        val secret = "sk-private-credential and confidential attachment text"
+        val decode = Fixture { flow { throw IllegalArgumentException(secret) } }
+        val network = Fixture { flow { throw IOException(secret) } }
+        val encode = Fixture { error("must not send") }.apply {
+            prepareModel = { _, _ -> throw IllegalArgumentException(secret) }
+        }
+        val source = Fixture { error("must not send") }.apply {
+            val realPreparer = ModelTurnPreparer(
+                ModelCapabilities(profile, 8192, 2048, false), ModelRequestEncoder(),
+                ModelDestinationPolicy(setOf(profile)), LocalPermissionEngine(PermissionFactsProvider { error("must not issue a grant") }),
+                "fixture", revalidateSources = { throw SecurityException(secret) },
+            )
+            prepareModel = { prompt, approval -> realPreparer.prepare(prompt, approval) }
+        }
+        val cases = listOf(Triple(decode, "STREAM-DECODE", RunFailure.Protocol),
+            Triple(network, "STREAM-NETWORK", RunFailure.Provider),
+            Triple(encode, "REQUEST-ENCODE", RunFailure.Protocol),
+            Triple(source, "SOURCE-CHECK", RunFailure.Verification))
+        for ((fixture, code, reason) in cases) {
+            val run = fixture.coordinator(this)
+            requireNotNull(run.start(input)).join()
+            val failure = run.status.value.state as AgentTurnState.Failed
+            assertEquals(reason, failure.reason)
+            assertTrue(failure.safeMessage, failure.safeMessage.startsWith("[$code]"))
+            assertFalse(fixture.journal.entries.toString().contains(secret))
+            assertEquals(0, fixture.dispatchCount)
+        }
+    }
+
+    @Test
+    fun ledgerFailureNeverRetriesAnAmbiguousAppendAndPreservesTheLastConfirmedWatermark() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call))) }
+        var appendFailures = 0
+        fixture.journal.beforeAppend = { update ->
+            if (update.events.any { it.event is AgentEvent.EffectRecorded }) {
+                appendFailures++
+                throw IOException("private receipt contents")
+            }
+            check(appendFailures == 0) { "Must not write after an unverified append" }
+        }
+        val run = fixture.coordinator(this)
+        requireNotNull(run.start(input)).join()
+        assertEquals(1, fixture.dispatchCount)
+        assertEquals(1, appendFailures)
+        assertEquals(fixture.journal.entries.size.toLong(), run.status.value.lastSeq)
+        assertEquals(AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null), run.status.value.state)
+        assertTrue(run.status.value.journalFailure.orEmpty().startsWith("[LEDGER-WRITE]"))
+        assertFalse(fixture.journal.entries.toString().contains("private receipt contents"))
+    }
+
+    @Test
+    fun appendCancelledAfterDurableWriteDoesNotAttemptACancellationAppend() = runBlocking {
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(listOf(call))) }
+        var lastConfirmation = 0L
+        var writes = 0
+        fixture.journal.beforeAppend = { update ->
+            writes++
+            check(lastConfirmation == 0L) { "Append attempted after local write returned no confirmation" }
+            if (update.events.any { it.event is AgentEvent.EffectRecorded }) lastConfirmation = update.expectedLastSeq
+        }
+        fixture.journal.afterAppend = { update ->
+            if (update.events.any { it.event is AgentEvent.EffectRecorded }) throw CancellationException("private log data")
+        }
+        val run = fixture.coordinator(this)
+        val job = requireNotNull(run.start(input))
+        job.join()
+        assertFalse(job.isCancelled)
+        assertEquals(5, writes)
+        assertEquals(lastConfirmation, run.status.value.lastSeq)
+        assertTrue(run.status.value.journalFailure.orEmpty().startsWith("[LEDGER-WRITE]"))
+        assertEquals(AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null), run.status.value.state)
+        assertTrue(fixture.journal.entries.any { it.event is AgentEvent.EffectRecorded })
+        assertFalse(fixture.journal.entries.toString().contains("private log data"))
+    }
 
     @Test
     fun textTurnPublishesOnlyJournaledPhases() = runBlocking {
@@ -599,7 +678,7 @@ class RunCoordinatorTest {
         var deliveryIds: List<String> = emptyList()
         var finishDelivery: suspend () -> TurnDelivery = { TurnDelivery.Verified(DeliveryOutcome.Completed, emptyList()) }
         var decide: (PermissionRequest, String?) -> PermissionDecision = { request, _ -> grant(request) }
-        var prepareModel: ((TurnPrompt<SessionScope.Persistent>, String?) -> ModelPreparation)? = null
+        var prepareModel: (suspend (TurnPrompt<SessionScope.Persistent>, String?) -> ModelPreparation)? = null
         private val card = SkillUiPayload.CalendarReceipt(CalendarOperation.Query, emptyList(), 0, null, CalendarOutcome.Observed, "receipt")
         var result: SkillResult = SkillResult.Success(ModelResult("No events", listOf("tool-source")),
             listOf(CardEnvelope(1, 0, card.kind, "card", 1, scope.turn.turnId, scope.turn.runId, call.callId, tool.key.skillId, card)), "receipt")
@@ -656,12 +735,16 @@ class RunCoordinatorTest {
 
     private inner class TestJournal : RunJournal<SessionScope.Persistent> {
         val entries = mutableListOf<JournalEntry>()
+        var beforeAppend: (JournalUpdate<SessionScope.Persistent>) -> Unit = {}
+        var afterAppend: (JournalUpdate<SessionScope.Persistent>) -> Unit = {}
         private var checkpoint: RunCheckpoint<SessionScope.Persistent>? = null
 
         override suspend fun append(update: JournalUpdate<SessionScope.Persistent>): AppendResult {
+            beforeAppend(update)
             if (update.expectedLastSeq != entries.size.toLong()) return AppendResult.Stale(entries.size.toLong())
             update.events.forEach { entries += JournalEntry(update.scope.turn, entries.size + 1L, 0L, it.event) }
             checkpoint = update.checkpoint
+            afterAppend(update)
             return AppendResult.Stored(entries.size.toLong())
         }
 

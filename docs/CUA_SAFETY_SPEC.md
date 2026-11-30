@@ -1,6 +1,6 @@
 # Noema · 跨应用读屏与操控安全
 
-**v0.1.4 · 单 APK，minSdk 26、targetSdk 36。** Full 的操作范围由用户从前台普通对话选定，绑定解锁设备上的一个目标应用和一个对话。Play 在构建时移除整个 CUA 工具包。
+**v0.1.5 · 单 APK，minSdk 26、targetSdk 36。** Full 的操作范围由用户从前台普通对话选定，绑定解锁设备上的一个目标应用和一个对话。Play 在构建时移除整个 CUA 工具包。
 
 节点采集器只交付脱敏值。执行器在 full 模块用系统刚刚观察到的目标校验每个提案。悬浮窗显示状态与可执行动作分别建模。 [节点快照](../toolpack-cua/src/main/kotlin/dev/noema/cua/UiNodeSnapshot.kt) · [动作与最终拦截](../toolpack-cua/src/main/kotlin/dev/noema/cua/CuaSafetyInterceptor.kt) · [悬浮窗状态](../toolpack-cua/src/main/kotlin/dev/noema/cua/FloatingOverlayState.kt)
 
@@ -42,7 +42,7 @@ L2-1 从当前 APK 的可见 Activity 引导悬浮窗、通知与无障碍授权
 
 ## 3. 截屏与旧版 Debug 投屏
 
-Full 在 Android 11+ 用 `AccessibilityService.takeScreenshot` 采集默认显示器。采集前后核对目标窗口、当前授权和画面遮蔽范围。屏幕敏感输入、受保护包或系统安全页交给用户。系统栏、输入法、悬浮窗、未核验区域及可编辑输入值保留遮蔽。可安全使用的画面转为长边不超过 1080 px、最多 150,000 字节的 JPEG。截屏请求至少间隔 1,100 ms，遇到系统节流会短暂等待再试。API 26–29 提供节点树。JPEG 仅在当前轮内存中保留最新一帧。 [Android AccessibilityService](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshot(int,%20java.util.concurrent.Executor,%20android.accessibilityservice.AccessibilityService.TakeScreenshotCallback))
+Full 在 Android 11+ 用 `AccessibilityService.takeScreenshot` 采集默认显示器。采集前后核对目标窗口、当前授权和画面遮蔽范围。屏幕敏感输入、受保护包或系统安全页交给用户。Android 11–13 的完整目标窗口画面需要通过窗口归属和节点树复核。系统栏、输入法、悬浮窗、未知区域及可编辑输入值保留遮蔽。Android 14+ 可能从服务可见的树里移除敏感节点，画面仅保留已核验的公开控件区域。可安全使用的画面转为长边不超过 1080 px、最多 180,000 字节的 JPEG。截屏请求至少间隔 1,100 ms，遇到系统节流会短暂等待再试。API 26–29 提供节点树。JPEG 仅在当前轮内存中保留最新一帧。 [Android 截屏接口](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshot(int,%20java.util.concurrent.Executor,%20android.accessibilityservice.AccessibilityService.TakeScreenshotCallback)) · [Android 节点敏感性](https://developer.android.com/reference/androidx/core/view/accessibility/AccessibilityNodeInfoCompat#setAccessibilityDataSensitive(boolean))
 
 1. 只有可调试的 full 宿主、精确的 `dev.noema.cua.test` 模板包和一致的签名同时成立时，L2-1 才展示旧版单帧投屏入口。创建系统同意 Intent、处理同意结果和创建 VirtualDisplay 前均复核模板和当前会话。resultData 和令牌一次性驻内存。
 2. 用户同意后启动同 APK 独立的可见前台服务，先 startForeground 并指定可用平台上的 mediaProjection 类型，再 getMediaProjection、registerCallback，最后创建一次 VirtualDisplay。Manifest 声明 FOREGROUND_SERVICE、服务类型及 API 34+ 的 FOREGROUND_SERVICE_MEDIA_PROJECTION。目标 36 不从开机广播启动。Android 14+ 每次新的捕获会话重新取得同意，每个实例只建一次 VirtualDisplay。 [MediaProjection 生命周期](https://developer.android.com/media/grow/media-projection) · [FGS 类型前置条件](https://developer.android.com/develop/background-work/services/fgs/service-types)
@@ -74,8 +74,11 @@ canDrawOverlays 和 addView 成功只表明取得权限并请求了窗口。系�
 | `cua.swipe` | 用手指方向或两组全屏 0..1000 坐标在目标窗口内滑动。 |
 | `cua.input_text` | 用节点短 ID 或坐标聚焦，重新确认可编辑节点后使用 `ACTION_SET_TEXT`。 |
 | `cua.system_action` | 从当前获准目标发出 Android 返回或回桌面动作。 |
+| `cua.run_script` | 顺序执行最多 30 个本地动作。每步重查窗口、目标和执行许可。等待步骤轮询刷新，已分发的动作只核对回执。 |
 
 普通步骤共用当前会话的目标授权。每次分发从当前窗口重取安全信息，优先处理可见的应用内弹窗。偏离目标窗口或经过受保护的区域时拒绝分发。脱敏结果可用于对话或通过同一对话的 `workspace.write` 写入自管工作区。
+
+脚本在连续动作送达后使用 140 ms 的界面稳定等待。工具回执汇总步骤、停止原因、可安全读取的终态树和至多一张终态 JPEG。用户可以在「读屏与操控」手动保存通过核验的脚本。回放启动时复查保存时的目标包名和 APK 签名，并使用本机权限、急停和人工接管规则。
 
 | 动作/情形 | 本地硬下限与结束条件 |
 |---|---|

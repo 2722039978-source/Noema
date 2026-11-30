@@ -12,14 +12,14 @@ class ModelDisclosureScope(
     private val activeEpoch: () -> Long?,
 ) : PermissionFactsProvider {
     private data class Source(
-        val disclosure: ModelDisclosure?, val parents: Set<String>, val depth: Int, val permitsOtherDestinations: Boolean,
+        val disclosure: ModelDisclosure?, val parents: Set<String>, val permitsOtherDestinations: Boolean,
     )
     private val sources = mutableMapOf<String, Source>()
 
     @Synchronized
     fun register(sourceRef: String, disclosure: ModelDisclosure, permitsOtherDestinations: Boolean = true) {
         require(sourceRef.isNotBlank())
-        record(sourceRef, Source(disclosure, emptySet(), 0, permitsOtherDestinations))
+        record(sourceRef, Source(disclosure, emptySet(), permitsOtherDestinations))
     }
 
     @Synchronized
@@ -30,10 +30,10 @@ class ModelDisclosureScope(
         permitsOtherDestinations: Boolean = true,
     ) {
         require(sourceRef.isNotBlank() && parents.isNotEmpty() && sourceRef !in parents)
-        val depth = parents.maxOf { requireNotNull(sources[it]).depth } + 1
-        require(depth <= 32)
-        record(sourceRef, Source(minimumDisclosure, parents.toSet(), depth,
-            permitsOtherDestinations && parents.all { requireNotNull(sources[it]).permitsOtherDestinations }))
+        // Parents must already exist and their edges cannot be changed, so registration cannot create a cycle.
+        val registeredParents = parents.toSet()
+        require(registeredParents.all(sources::containsKey))
+        record(sourceRef, Source(minimumDisclosure, registeredParents, permitsOtherDestinations))
     }
 
     @Synchronized
@@ -43,31 +43,26 @@ class ModelDisclosureScope(
         }
     }
 
-    /** Recursively revalidate all sources through the resource owner before an outbound request. */
+    /** Revalidate each unique ancestor through its resource owner before an outbound request. */
     suspend fun revalidateSources(sourceRefs: Set<String>): Boolean {
-        val closure = synchronized(this) {
-            if (activeEpoch() == null || sourceRefs.isEmpty()) return false
-            val visited = linkedSetOf<String>()
-            fun visit(ref: String): Boolean {
-                if (!visited.add(ref)) return true
-                val source = sources[ref] ?: return false
-                return source.disclosure != ModelDisclosure.LocalOnly && source.parents.all(::visit)
-            }
-            if (!sourceRefs.all(::visit)) return false
-            visited
+        val (epoch, refs) = synchronized(this) {
+            val epoch = activeEpoch() ?: return false
+            val access = sourceAccess(sourceRefs) ?: return false
+            if (access.disclosure == ModelDisclosure.LocalOnly) return false
+            epoch to access.refs
         }
-        return closure.all { sourceIsCurrent(it) }
+        if (!refs.all { sourceIsCurrent(it) }) return false
+        return synchronized(this) {
+            activeEpoch() == epoch && refs.none { sources[it]?.disclosure == ModelDisclosure.LocalOnly }
+        }
     }
 
     /** A separate destination always requires its own approval. This check never grants one. */
     @Synchronized
     fun canRequestExternalDisclosure(sourceRefs: Set<String>): Boolean {
         if (scope !is SessionScope.Persistent || activeEpoch() == null || sourceRefs.isEmpty()) return false
-        val resolved = mutableMapOf<String, ModelDisclosure>()
-        return sourceRefs.all { ref ->
-            val access = disclosure(ref, resolved)
-            sources[ref]?.permitsOtherDestinations == true && access != null && access != ModelDisclosure.LocalOnly
-        }
+        val access = sourceAccess(sourceRefs) ?: return false
+        return access.permitsOtherDestinations && access.disclosure != ModelDisclosure.LocalOnly
     }
 
     @Synchronized
@@ -79,8 +74,7 @@ class ModelDisclosureScope(
             scope, profile, egress.requestId, egress.orderedSourceRefs.toSet(), egress.bodyDigest, request.epoch,
         )
         if (request != expected) return null
-        val resolved = mutableMapOf<String, ModelDisclosure>()
-        val sourceAccess = egress.orderedSourceRefs.map { disclosure(it, resolved) ?: return null }.maxBy { it.ordinal }
+        val sourceAccess = sourceAccess(egress.orderedSourceRefs)?.disclosure ?: return null
         return PermissionFacts(
             epoch = epoch,
             privacyAllows = sourceAccess != ModelDisclosure.LocalOnly,
@@ -96,12 +90,25 @@ class ModelDisclosureScope(
         sources[sourceRef] = source
     }
 
-    private fun disclosure(sourceRef: String, resolved: MutableMap<String, ModelDisclosure>): ModelDisclosure? {
-        resolved[sourceRef]?.let { return it }
-        val source = sources[sourceRef] ?: return null
-        val inherited = source.parents.map { disclosure(it, resolved) ?: return null }
-        val access = (inherited + listOfNotNull(source.disclosure)).maxBy { it.ordinal }
-        resolved[sourceRef] = access
-        return access
+    /** Call under the ledger monitor so withdrawal and the entire ancestry read are ordered. */
+    private fun sourceAccess(sourceRefs: Collection<String>): SourceAccess? {
+        if (sourceRefs.isEmpty()) return null
+        val visited = linkedSetOf<String>()
+        val pending = ArrayDeque(sourceRefs)
+        var disclosure = ModelDisclosure.AlreadyAuthorized
+        var permitsOtherDestinations = true
+        while (pending.isNotEmpty()) {
+            val ref = pending.removeFirst()
+            if (!visited.add(ref)) continue
+            val source = sources[ref] ?: return null
+            source.disclosure?.let { disclosure = maxOf(disclosure, it) }
+            permitsOtherDestinations = permitsOtherDestinations && source.permitsOtherDestinations
+            pending.addAll(source.parents)
+        }
+        return SourceAccess(visited, disclosure, permitsOtherDestinations)
     }
+
+    private data class SourceAccess(
+        val refs: Set<String>, val disclosure: ModelDisclosure, val permitsOtherDestinations: Boolean,
+    )
 }

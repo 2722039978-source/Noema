@@ -17,6 +17,12 @@ import dev.noema.agent.ResumeStage
 import dev.noema.agent.RunCheckpoint
 import dev.noema.agent.ScopedEvent
 import dev.noema.agent.ReasoningEffort
+import dev.noema.agent.DeepSeekReasoning
+import dev.noema.agent.EffectiveReasoning
+import dev.noema.agent.ReasoningSupport
+import dev.noema.skills.CalendarOperation
+import dev.noema.skills.CalendarOutcome
+import dev.noema.skills.CardEnvelope
 import dev.noema.skills.SessionScope
 import dev.noema.skills.TurnRef
 import dev.noema.storage.RamTurnJournal
@@ -26,6 +32,7 @@ import dev.noema.storage.StoredTurn
 import dev.noema.skills.SkillFailureCode
 import dev.noema.skills.SkillKey
 import dev.noema.skills.SkillResult
+import dev.noema.skills.SkillUiPayload
 import dev.noema.skills.ToolEffectState
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flow
@@ -48,6 +55,53 @@ import org.junit.Test
 import java.net.URI
 
 class ConversationRuntimeTest {
+    @Test
+    fun laterToolSuccessOrDeliveryClearsTransientErrorWhileKeepingTheFailureInHistory() {
+        val owner = SessionScope.Persistent(TurnRef("chat", "turn", "run"))
+        val failure = AgentEvent.ToolFailed("first", SkillResult.Failure(SkillFailureCode.InvalidArguments,
+            "该控件无法输入", ToolEffectState.NotDispatched, modelSafe = true), "cua.input_text")
+        val payload = SkillUiPayload.CalendarReceipt(CalendarOperation.Query, emptyList(), 0, null, CalendarOutcome.Observed, "ok")
+        val success = AgentEvent.CardUpsert(CardEnvelope(1, 0, payload.kind, "card", 1, "turn", "run", "second", "calendar.query", payload))
+        val delivered = AgentTurnState.Delivered(DeliveryOutcome.Completed, emptyList())
+        val paused = AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null)
+        fun restore(finalState: AgentTurnState, vararg events: AgentEvent): ConversationTurn {
+            val entries = (listOf(failure) + events + AgentEvent.StateChanged(finalState)).mapIndexed { i, event ->
+                StoredJournalEntry(JournalEntry(owner.turn, i + 1L, i.toLong(), event), i.toLong())
+            }
+            return StoredConversation("chat", "任务", 0L, listOf(StoredTurn(owner, "任务", ReasoningEffort(), null,
+                RunCheckpoint(owner, finalState, null), entries, emptyList(), emptyList()))).toTranscript().turns.single()
+        }
+        assertEquals("该控件无法输入", restore(paused).failureMessage)
+        assertNull(restore(paused, success).failureMessage)
+        assertNull(restore(delivered).failureMessage)
+        assertEquals("失败：该控件无法输入", restore(delivered, success).toolHistory["first"]?.result)
+    }
+
+    @Test
+    fun activeInteractiveTurnUsesLowEffortUnlessUserSelectedUltra() = runBlocking {
+        val profile = ModelProfile("deepseek", "1", "deepseek-flash", URI("https://api.deepseek.com/chat/completions"), LlmProtocol.DeepSeekChat)
+        val caps = ModelCapabilities(profile, 65_536, 4096, true, ReasoningSupport.DeepSeek(DeepSeekReasoning.Effort))
+        val model = ConversationModelConnection(caps, ModelCredentialProvider { null })
+        val cases = listOf(Triple(true, ReasoningEffort(.72f), "low"), Triple(true, ReasoningEffort(.84f), "max"),
+            Triple(false, ReasoningEffort(.72f), "high"))
+        for ((activeCua, effort, expected) in cases) {
+            val runtime = ConversationRuntime(temporary = false, parent = this, ownsInteractiveTurn = { activeCua })
+            try {
+                runtime.followModels(MutableStateFlow(listOf(ConfiguredConversationModel("DeepSeek", true, model))))
+                withTimeout(2_000) { runtime.state.first { it.model != null } }
+                runtime.setEffort(null, effort)
+                val id = requireNotNull(runtime.submit(null, "检查目标"))
+                val finished = withTimeout(2_000) {
+                    runtime.state.first { it.conversation(id)?.turns?.single()?.state is AgentTurnState.Paused }
+                }
+                val transcript = requireNotNull(finished.conversation(id))
+                assertEquals(EffectiveReasoning.DeepSeekThinking(true, expected), transcript.turns.single().effectiveReasoning)
+                assertEquals(effort, transcript.effort)
+            } finally {
+                runtime.close()
+            }
+        }
+    }
     @Test
     fun textCoalescingPreservesOrderAndFlushesBeforeTerminalState() = runBlocking {
         val owner = SessionScope.Ephemeral(TurnRef("chat", "turn", "run"))

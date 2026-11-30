@@ -34,7 +34,7 @@ class CuaOverlayController(
     private val confirmVisible: (String) -> Unit,
     private val returnToNoema: (String) -> Unit,
 ) {
-    private class OverlaySession(val id: String, val displayId: Int) {
+    private class OverlaySession(val id: String, val displayId: Int, val confirmOnVisible: Boolean) {
         var position = OverlayPosition(.96f, .72f)
         var confirmed by mutableStateOf(false)
         var status by mutableStateOf(OverlayStatus.Paused)
@@ -69,12 +69,12 @@ class CuaOverlayController(
     }
 
     @MainThread
-    fun show(sessionId: String, displayId: Int): Boolean {
+    fun show(sessionId: String, displayId: Int, confirmOnVisible: Boolean = false): Boolean {
         requireMain()
         if (sessionId.isBlank() || !canMount()) return false
         val current = session
         if (current != null) return current.id == sessionId && mounted != null
-        val next = OverlaySession(sessionId, displayId)
+        val next = OverlaySession(sessionId, displayId, confirmOnVisible)
         session = next
         if (!attach(next)) {
             session = null
@@ -240,6 +240,7 @@ class CuaOverlayController(
                 stopFromWindow(active, StopReason.PermissionLost)
             }
         }
+        if (active.confirmOnVisible) confirm(active)
     }
 
     private fun positionLayout(active: OverlaySession, window: Mounted): Boolean {

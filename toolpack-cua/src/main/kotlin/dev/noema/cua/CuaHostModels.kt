@@ -64,20 +64,27 @@ enum class CuaSystemAction { Back, Home }
 sealed interface CuaOperation {
     data object LaunchTarget : CuaOperation
     data object Observe : CuaOperation
-    data class Tap(val nodeRef: String?, val point: CuaPoint?) : CuaOperation {
-        init { require((nodeRef == null) != (point == null) && point?.normalized != false) }
+    data class Tap(
+        val nodeRef: String?, val point: CuaPoint?, val selector: ElementSelector? = null,
+    ) : CuaOperation {
+        init { require(listOfNotNull(nodeRef, point, selector).size == 1 && point?.normalized != false) }
     }
     data class Swipe(
         val direction: CuaSwipeDirection? = null, val nodeRef: String? = null,
         val start: CuaPoint? = null, val end: CuaPoint? = null,
+        val point: CuaPoint? = null, val selector: ElementSelector? = null,
     ) : CuaOperation {
         init {
-            require(if (direction != null) start == null && end == null
-                else nodeRef == null && start?.normalized == true && end?.normalized == true && start != end)
+            require(if (direction != null) start == null && end == null && point?.normalized != false &&
+                listOfNotNull(nodeRef, point, selector).size <= 1
+                else nodeRef == null && point == null && selector == null &&
+                    start?.normalized == true && end?.normalized == true && start != end)
         }
     }
-    class InputText(val nodeRef: String?, val value: String, val point: CuaPoint? = null) : CuaOperation {
-        init { require((nodeRef == null) != (point == null) && point?.normalized != false) }
+    class InputText(
+        val nodeRef: String?, val value: String, val point: CuaPoint? = null, val selector: ElementSelector? = null,
+    ) : CuaOperation {
+        init { require(listOfNotNull(nodeRef, point, selector).size == 1 && point?.normalized != false) }
     }
     data class SystemAction(val action: CuaSystemAction) : CuaOperation
 }
@@ -89,6 +96,13 @@ internal val CuaOperation.nodeRef: String? get() = when (this) {
     else -> null
 }
 
+internal val CuaOperation.selector: ElementSelector? get() = when (this) {
+    is CuaOperation.Tap -> selector
+    is CuaOperation.Swipe -> selector
+    is CuaOperation.InputText -> selector
+    else -> null
+}
+
 data class CuaStepRequest(
     val snapshotId: String?,
     val step: CuaStepKey,
@@ -97,6 +111,8 @@ data class CuaStepRequest(
     val epoch: Long,
     val modelBinding: String? = null,
     val captureImage: Boolean = true,
+    val scriptId: String? = null,
+    val condition: CuaScriptTarget? = null,
     val callerActive: () -> Boolean,
 )
 
@@ -115,6 +131,7 @@ data class CuaStepResult(
 /** JPEG bytes belong only to the in-memory tool invocation. Audit records contain the sanitized tree. */
 data class CuaToolReceipt(
     val result: CuaStepResult, val record: CuaAuditRecord?, val screenshotJpeg: ByteArray? = null,
+    val conditionMatched: Boolean? = null,
 )
 
 data class CuaAuditRecord(

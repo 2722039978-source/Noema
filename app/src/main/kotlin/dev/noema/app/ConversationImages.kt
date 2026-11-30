@@ -39,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -46,6 +47,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -105,6 +107,20 @@ internal suspend fun importConversationImage(bitmap: Bitmap): ConversationImage 
 } finally {
     if (!bitmap.isRecycled) bitmap.recycle()
 }
+
+internal suspend fun cropConversationImage(image: ConversationImage, drawArea: Rect, overlay: Rect): ConversationImage =
+    withContext(Dispatchers.Default) {
+        val original = BitmapFactory.decodeByteArray(image.bytes, 0, image.bytes.size)
+            ?: throw IOException("Image could not be decoded")
+        try {
+            val crop = sourceCropBounds(drawArea, overlay, IntSize(original.width, original.height))
+                ?: throw IOException("Image crop is empty")
+            if (crop.width == original.width && crop.height == original.height) return@withContext image
+            encodeConversationImage(Bitmap.createBitmap(original, crop.left, crop.top, crop.width, crop.height))
+        } finally {
+            original.recycle()
+        }
+    }
 
 @RequiresApi(28)
 private fun decodeSelectedImage(context: Context, uri: Uri): Bitmap =

@@ -66,16 +66,20 @@ class ModelTurnPreparer(
             protocolSessionId = protocolSessionId,
             continuationRef = ref,
         )
-        if (!revalidateSources(draft.requiredSourceRefs)) return ModelPreparation.Pause(PauseReason.MissingGrant)
-        val digest = try {
-            withContext(Dispatchers.IO) { encoder.bodyDigest(draft) }
-        } catch (_: ModelContinuationException) {
-            return ModelPreparation.Pause(PauseReason.ModelContinuationUnavailable)
-        } catch (_: IllegalArgumentException) {
-            return ModelPreparation.Pause(PauseReason.ModelRequestEncoding)
+        if (!atRunBoundary(RunDiagnostic.SourceValidation) { revalidateSources(draft.requiredSourceRefs) }) {
+            return ModelPreparation.Pause(PauseReason.MissingGrant)
+        }
+        val digest = atRunBoundary(RunDiagnostic.RequestEncoding) {
+            try {
+                withContext(Dispatchers.IO) { encoder.bodyDigest(draft) }
+            } catch (_: ModelContinuationException) {
+                return ModelPreparation.Pause(PauseReason.ModelContinuationUnavailable)
+            } catch (_: IllegalArgumentException) {
+                return ModelPreparation.Pause(PauseReason.ModelRequestEncoding)
+            }
         }
         val egress = modelEgressPermission(prompt.scope, profile, draft.requestId, draft.requiredSourceRefs, digest, prompt.epoch)
-        return when (val result = permission.evaluate(egress, approvalId)) {
+        return when (val result = atRunBoundary(RunDiagnostic.SourceValidation) { permission.evaluate(egress, approvalId) }) {
             is PermissionDecision.Allow -> ModelPreparation.Ready(draft.withGrant(EgressGrantRef(
                 result.grant.id, draft.requestId, profile.endpoint, draft.requiredSourceRefs, digest,
             )))

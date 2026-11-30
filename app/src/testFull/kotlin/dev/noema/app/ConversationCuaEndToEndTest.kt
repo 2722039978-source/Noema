@@ -9,6 +9,9 @@ import dev.noema.agent.ModelProfile
 import dev.noema.agent.ReasoningSupport
 import dev.noema.cua.CuaAuditRecord
 import dev.noema.cua.CuaBlockReason
+import dev.noema.cua.CuaScript
+import dev.noema.cua.CuaScriptReceipt
+import dev.noema.cua.CuaScriptRunner
 import dev.noema.cua.CuaOperation
 import dev.noema.cua.CuaPhase
 import dev.noema.cua.CuaPoint
@@ -71,6 +74,44 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /** Only device/Room effects and the HTTPS server are simulated. The app's run and wire paths are real. */
 class ConversationCuaEndToEndTest {
+    @Test fun calculatorTwelveKeysAreOneLocalScriptAndOneTerminalImage() = runBlocking {
+        val digits = "123456789012"
+        val device = SimulatedDevice(calculator = true)
+        val steps = digits.map { digit -> """{"action":"tap","selector":{"text":"$digit","role":"Action"}}""" }
+        ModelFixture { index, body ->
+            require(body.text("reasoning_effort") == "low")
+            when (index) {
+                0 -> chatCall(body, "cua.run_script", "calculator-script", """{"steps":[${steps.joinToString(",")}]}""")
+                1 -> {
+                    val reply = body.messages().single { it.text("role") == "tool" }.text("content").orEmpty()
+                    require(reply.contains("12/12 步 · 已完成"))
+                    require(reply.contains("12 tap · Dispatched"))
+                    require(reply.contains("Verified 本机脱敏窗口"))
+                    require(body.toString().contains("[最新屏幕画面]"))
+                    chatText("已输入全部数字。")
+                }
+                else -> error("Unexpected model request $index")
+            }
+        }.use { model ->
+            val runtime = runtime(this, device, SimulatedWorkspace())
+            try {
+                runtime.followModels(MutableStateFlow(model.choices(DeepSeek)))
+                awaitModel(runtime, DeepSeek)
+                val id = requireNotNull(runtime.submit(null, "在计算器依次输入这 12 位数字",
+                    VisibleConversationPage("calculator-page", null) { true }))
+                val finished = awaitTurn(runtime, id, 1)
+                assertTrue(model.violations.toString(), finished.state is AgentTurnState.Delivered)
+                assertEquals(digits, device.digits.toString())
+                assertEquals(1, device.scriptCalls)
+                assertEquals(1, device.dispatched.count { it.captureImage })
+                assertEquals(1, device.audits.size)
+                assertEquals(listOf(0, 1), model.screenCounts.toList())
+            } finally {
+                runtime.close()
+            }
+        }
+    }
+
     @Test fun scenarioAInterruptedVisualRoundContinuesOnDeepSeekAndAfterSwitchingToOpenAi() = runBlocking {
         for (nextModel in listOf(DeepSeek, OpenAi)) {
             ModelFixture { index, body ->
@@ -210,6 +251,7 @@ class ConversationCuaEndToEndTest {
         }
         return ConversationRuntime(false, parent, localTools = tools, workspaceRoot = { Managed },
             workspaceSession = { owner, _, canWrite -> workspace.access(owner, canWrite) },
+            ownsInteractiveTurn = { device.calculator && device.currentTask(it) != null },
             onVisibleTurnRegistered = device::bind)
     }
 
@@ -223,12 +265,17 @@ class ConversationCuaEndToEndTest {
                 .conversation(id)).turns.last()
         }
 
-    private class SimulatedDevice(private val protectedAction: CuaActionClass? = null) : CuaSkillHost {
+    private class SimulatedDevice(
+        private val protectedAction: CuaActionClass? = null, val calculator: Boolean = false,
+    ) : CuaSkillHost {
         @Volatile var phase = CuaPhase.Observing
         var firstModel: ModelProfile? = null
         var currentModel: ModelProfile? = null
         val dispatched = mutableListOf<CuaStepRequest>()
         val audits = mutableListOf<CuaAuditEntity>()
+        val digits = StringBuilder()
+        var scriptCalls = 0
+            private set
         private var owner: SessionScope.Persistent? = null
 
         fun bind(page: VisibleConversationPage, turn: SessionScope.Persistent, model: ModelProfile?) {
@@ -245,6 +292,11 @@ class ConversationCuaEndToEndTest {
         override fun canDisclose(scope: SessionScope, sessionId: String) =
             owner == scope && sessionId == Session && phase != CuaPhase.Stopped
 
+        override suspend fun runScript(script: CuaScript, request: CuaStepRequest): CuaScriptReceipt {
+            scriptCalls++
+            return CuaScriptRunner().run(script, request, ::perform)
+        }
+
         override suspend fun perform(request: CuaStepRequest): CuaToolReceipt {
             require(request.owner == owner && request.callerActive() && phase == CuaPhase.Observing)
             if (protectedAction == CuaActionClass.Handoff || (protectedAction != null && request.operation is CuaOperation.Tap)) {
@@ -253,7 +305,10 @@ class ConversationCuaEndToEndTest {
                     CuaRisk.High, DecisionKind.Ask, CuaEffectState.HandedToUser, 0, CuaBlockReason.NeedsManual), null)
             }
             // The target refreshes between the visual reply and the coordinate call.
-            if (request.operation is CuaOperation.Tap) require(request.snapshotId == "snapshot-1" && request.snapshotId != "refresh-2")
+            if (request.operation is CuaOperation.Tap) {
+                if (calculator) digits.append(requireNotNull((request.operation as CuaOperation.Tap).selector?.text))
+                else require(request.snapshotId == "snapshot-1" && request.snapshotId != "refresh-2")
+            }
             dispatched += request
             val number = dispatched.size
             val bounds = NodeBounds(0, 0, 1080, 2160)
@@ -269,7 +324,7 @@ class ConversationCuaEndToEndTest {
             val effect = if (action == CuaActionClass.Observe) CuaEffectState.Verified else CuaEffectState.Dispatched
             return CuaToolReceipt(CuaStepResult(shot.snapshotId, request.step, action, "公开界面", CuaRisk.Low,
                 DecisionKind.Allow, effect, 10), CuaAuditRecord(shot.snapshotId, Package, 1, 0, 1, shot),
-                jpeg(number))
+                jpeg(number).takeIf { request.captureImage })
         }
 
         override fun targetLabel(packageName: String) = "高德地图"

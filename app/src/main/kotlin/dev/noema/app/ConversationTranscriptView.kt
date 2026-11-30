@@ -422,7 +422,7 @@ private fun turnStatus(state: AgentTurnState): String = when (state) {
         PauseReason.EffectUnknown -> "等待核对执行结果"
         PauseReason.ProcessDeath -> "运行已中断"
         PauseReason.BackgroundRestricted -> "等待前台继续"
-        PauseReason.ModelRequestEncoding -> "模型请求编码失败"
+        PauseReason.ModelRequestEncoding -> "[REQUEST-ENCODE] 模型请求编码失败"
         PauseReason.ModelContinuationUnavailable -> "模型工具续传信息已失效"
     }
 }

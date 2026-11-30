@@ -119,7 +119,7 @@ class ModelRequestEncoderTest {
         val privateBlocks = JsonArray(listOf(JsonPrimitive("earlier reasoning")))
         val initial = draft(LlmProtocol.DeepSeekChat, reasoning)
         val ref = requireNotNull(encoder.retainContinuation(initial.granted(), privateBlocks, listOf(call)))
-        val image = ModelAttachment("shot", "image/jpeg", setOf("shot-source"))
+        val image = ModelAttachment("shot", "image/jpeg", setOf("shot-source"), highDetail = false)
         val imageEncoder = ModelRequestEncoder { owner, attachment ->
             byteArrayOf(1, 2, 3).takeIf { owner == scope && attachment == image }
         }
@@ -132,8 +132,9 @@ class ModelRequestEncoderTest {
         assertEquals(listOf("user", "assistant", "tool", "user"), wire.map { it.getValue("role").jsonPrimitive.content })
         assertFalse("reasoning_content" in wire[1])
         assertEquals(JsonPrimitive("result"), wire[2]["content"])
-        assertEquals(JsonPrimitive("data:image/jpeg;base64,AQID"),
-            wire[3].getValue("content").jsonArray[1].jsonObject.getValue("image_url").jsonObject["url"])
+        val screenshotUrl = wire[3].getValue("content").jsonArray[1].jsonObject.getValue("image_url").jsonObject
+        assertEquals(JsonPrimitive("data:image/jpeg;base64,AQID"), screenshotUrl["url"])
+        assertNull(screenshotUrl["detail"])
 
         val active = call.copy(callId = "after-image")
         assertThrows(ModelContinuationException::class.java) {
@@ -186,7 +187,7 @@ class ModelRequestEncoderTest {
     }
 
     @Test fun openAiFunctionOutputsStayTextBeforeAnImageUserItem() {
-        val image = ModelAttachment("shot", "image/jpeg", setOf("shot-source"))
+        val image = ModelAttachment("shot", "image/jpeg", setOf("shot-source"), highDetail = false)
         val imageEncoder = ModelRequestEncoder { _, attachment -> byteArrayOf(1, 2, 3).takeIf { attachment == image } }
         val second = call.copy(callId = "call-2")
         val messages = listOf(input, ModelMessage.Assistant(null, listOf(call, second), emptySet()),
@@ -202,7 +203,24 @@ class ModelRequestEncoderTest {
         assertEquals(JsonPrimitive("user"), items[5]["role"])
         val imagePart = items[5].getValue("content").jsonArray[1].jsonObject
         assertEquals(JsonPrimitive("input_image"), imagePart["type"])
+        assertEquals(JsonPrimitive("auto"), imagePart["detail"])
         assertEquals(JsonPrimitive("data:image/jpeg;base64,AQID"), imagePart["image_url"])
+    }
+
+    @Test fun userUploadsRequestHighDetailInAllOpenAiStyleWireFormats() {
+        val photo = ModelAttachment("photo", "image/png", setOf("turn-image:photo"))
+        val writer = ModelRequestEncoder { _, _ -> byteArrayOf(1, 2, 3) }
+        val messages = listOf(input.copy(attachments = listOf(photo)))
+        val protocols = listOf(LlmProtocol.OpenAiChat, LlmProtocol.DeepSeekChat, LlmProtocol.OpenAiResponses)
+
+        for (protocol in protocols) {
+            val body = wire(draft(protocol, EffectiveReasoning.EndpointDefault, messages), writer)
+            val responses = protocol == LlmProtocol.OpenAiResponses
+            val image = body.getValue(if (responses) "input" else "messages").jsonArray.single()
+                .jsonObject.getValue("content").jsonArray.last().jsonObject
+            val detail = if (responses) image["detail"] else image.getValue("image_url").jsonObject["detail"]
+            assertEquals(protocol.name, JsonPrimitive("high"), detail)
+        }
     }
 
     @Test fun fourInputImagesAndTwoScreenObservationsFitTheWireLimit() {

@@ -68,6 +68,34 @@ class CuaGesturePolicyTest {
         assertEquals(CuaGesturePlan(CuaPoint(400, 600), CuaPoint(400, 600)), actual.gesture)
     }
 
+    @Test fun provedWindowAllowsCustomDrawnCoordinatesButNeverAnOcclusionOrPrivateRegion() {
+        val canvas = snapshot().copy(coordinateWindowProven = true)
+        val region = NodeBounds(55, 55, 65, 65)
+        assertEquals(CuaGesturePlan(point, point), CuaGesturePolicy.evaluate(tap, canvas, emptyList()).gesture)
+        assertEquals(CuaActionClass.Unknown, CuaGesturePolicy.evaluate(tap, canvas, listOf(region)).effect)
+        assertEquals(CuaActionClass.Unknown, CuaGesturePolicy.evaluate(tap,
+            canvas.copy(proofComplete = false, pixelOnlyMasks = setOf(region)), emptyList()).effect)
+        assertEquals(CuaActionClass.Handoff, CuaGesturePolicy.evaluate(tap,
+            canvas.copy(masked = listOf(CuaMaskedRegion(region, listOf(0), true))), emptyList()).effect)
+        assertEquals(CuaActionClass.Pay,
+            CuaGesturePolicy.evaluate(tap, canvas.copy(screenHazard = CuaActionClass.Pay), emptyList()).effect)
+    }
+
+    @Test fun platformSensitivityBoundaryControlsUnmappedCoordinatesAndScreenshotExpansion() {
+        val viewport = listOf(NodeBounds(0, 0, 500, 600))
+        val shot = snapshot("n1" to publicButton.copy(publicPixelBounds = box))
+        for (sdk in listOf(26, 30, 33, 34, 36)) {
+            val safe = canAccountForHiddenSensitivity(sdk)
+            assertEquals(sdk <= 33, safe)
+            val counted = shot.copy(coordinateWindowProven = safe)
+            assertEquals(if (safe) viewport else listOf(box), screenshotVisibleAreas(viewport, counted))
+            assertEquals(listOf(box), screenshotVisibleAreas(viewport, counted.copy(proofComplete = false)))
+            val custom = snapshot().copy(coordinateWindowProven = safe)
+            assertEquals(if (safe) CuaActionClass.Select else CuaActionClass.Unknown,
+                CuaGesturePolicy.evaluate(tap, custom, emptyList()).effect)
+        }
+    }
+
     @Test fun explicitSwipeUsesItsActualPathAndAvoidsOverlayAndPasswordRegions() {
         val shot = snapshot()
         val swipe = CuaOperation.Swipe(start = CuaPoint(100, 100), end = CuaPoint(800, 800))

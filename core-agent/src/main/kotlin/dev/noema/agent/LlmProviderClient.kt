@@ -32,7 +32,9 @@ data class ProviderTool(
 data class ProviderCall(val callId: String, val wireName: String, val arguments: JsonObject, val sourceRefs: Set<String>) {
     init { require(wireNamePattern.matches(wireName)) }
 }
-data class ModelAttachment(val artifactId: String, val mime: String, val sourceRefs: Set<String>) {
+data class ModelAttachment(
+    val artifactId: String, val mime: String, val sourceRefs: Set<String>, val highDetail: Boolean = true,
+) {
     init { require(artifactId.isNotBlank() && sourceRefs.isNotEmpty()) }
 }
 data class EgressGrantRef(val grantId: String, val requestId: String, val endpoint: URI, val sourceRefs: Set<String>, val bodyDigest: String) {
@@ -94,7 +96,10 @@ internal fun modelSourceRefs(
     continuation?.let { addAll(it.sourceRefs) }
 }
 
-enum class StreamFailure { Network, RateLimited, Authentication, ProxyAuthentication, Tls, Malformed, Truncated, Filtered, Provider }
+enum class StreamFailure {
+    Network, RateLimited, Authentication, ProxyAuthentication, Tls, Malformed, Truncated, Filtered, Provider,
+    RequestEncoding, SourceValidation,
+}
 
 sealed interface LlmStreamEvent {
     data class TextDelta(val text: String) : LlmStreamEvent
@@ -116,6 +121,8 @@ sealed interface LlmStreamEvent {
             StreamFailure.Truncated -> "模型没有完整发送回复，请重试或检查输出预算"
             StreamFailure.Filtered -> "模型服务拦截了本次回复，请调整输入后重试"
             StreamFailure.Provider -> "模型服务未完成请求，请检查模型配置后重试"
+            StreamFailure.RequestEncoding -> RunDiagnostic.RequestEncoding.message
+            StreamFailure.SourceValidation -> RunDiagnostic.SourceValidation.message
         }
     }
 }

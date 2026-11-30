@@ -21,6 +21,7 @@ import android.os.UserHandle
 import android.os.UserManager
 import android.provider.Settings
 import java.util.Locale
+import java.security.MessageDigest
 
 internal class CuaPlatform(val context: Context, private val icon: Int) {
     private val notifications = context.getSystemService(NotificationManager::class.java)
@@ -218,7 +219,18 @@ internal fun <App> selectCuaTargets(
 
 internal data class InstalledTarget(
     val packageName: String, val uid: Int, val lastUpdateUtcMs: Long, val signers: Set<Signature>,
-)
+) {
+    val signerSetSha256: String by lazy { cuaSignerSetSha256(signers.map(Signature::toByteArray)) }
+}
+
+/** Canonical current APK signer set, independent of query order or APK update time. */
+internal fun cuaSignerSetSha256(certificates: Collection<ByteArray>): String {
+    require(certificates.isNotEmpty())
+    val digest = MessageDigest.getInstance("SHA-256")
+    fun hash(bytes: ByteArray) = digest.digest(bytes).joinToString("") { "%02x".format(Locale.ROOT, it) }
+    val fingerprints = certificates.map(::hash).toSortedSet()
+    return hash(fingerprints.joinToString("\n").encodeToByteArray())
+}
 
 class CuaStopReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

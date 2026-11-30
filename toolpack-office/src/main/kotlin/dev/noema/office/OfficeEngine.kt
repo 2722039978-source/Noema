@@ -27,8 +27,8 @@ object OfficeEngine {
         val output = ByteArrayOutputStream()
         OPCPackage.create(output).use { pkg ->
             when (args.format) {
-                OfficeFormat.Pptx -> createPresentation(pkg, args.pages)
-                OfficeFormat.Docx -> createDocument(pkg, args.pages)
+                OfficeFormat.Pptx -> createPresentation(pkg, args.pages, args.theme.palette())
+                OfficeFormat.Docx -> createDocument(pkg, args.pages, args.theme.palette())
                 OfficeFormat.Xlsx -> createWorkbook(pkg, args.pages)
             }
         }
@@ -58,14 +58,14 @@ object OfficeEngine {
                 OfficeFormat.Pptx -> {
                     val slide = presentationSlides(primary).first()
                     val typed = slide.read { SldDocument.Factory.parse(it, options()) }
-                    typed.element().child(PML, "cSld").child(PML, "spTree").children(PML, "sp").first()
-                        .descendants(DRAW, "t").first().replaceText(replacement)
+                    val tree = typed.element().child(PML, "cSld").child(PML, "spTree")
+                    tree.presentationTextShapes().presentationTitle().replaceTextRuns(DRAW, replacement)
                     slide.write(typed)
                 }
                 OfficeFormat.Docx -> {
                     val typed = primary.read { DocumentDocument.Factory.parse(it, options()) }
                     typed.element().child(WORD, "body").children(WORD, "p").first()
-                        .descendants(WORD, "t").first().replaceText(replacement)
+                        .replaceTextRuns(WORD, replacement)
                     primary.write(typed)
                 }
                 OfficeFormat.Xlsx -> {
@@ -82,7 +82,7 @@ object OfficeEngine {
         return result
     }
 
-    private fun createPresentation(pkg: OPCPackage, pages: List<OfficePage>) {
+    private fun createPresentation(pkg: OPCPackage, pages: List<OfficePage>, palette: OfficePalette) {
         val main = pkg.part("/ppt/presentation.xml", presentationType)
         pkg.attachMain(main)
         val master = pkg.part("/ppt/slideMasters/slideMaster1.xml", "$OPEN_XML.presentationml.slideMaster+xml")
@@ -92,9 +92,9 @@ object OfficeEngine {
         master.attach(layout, "slideLayout", "rId1")
         master.attach(theme, "theme", "rId2")
         layout.attach(master, "slideMaster", "rId1")
-        master.write(SldMasterDocument.Factory.parse(presentationMaster(), options()))
+        master.write(SldMasterDocument.Factory.parse(presentationMaster(palette), options()))
         layout.write(SldLayoutDocument.Factory.parse(presentationLayout(), options()))
-        theme.outputStream.use { it.write(presentationTheme().encodeToByteArray()) }
+        theme.outputStream.use { it.write(presentationTheme(palette).encodeToByteArray()) }
 
         val ids = buildString {
             for ((index, page) in pages.withIndex()) {
@@ -103,28 +103,43 @@ object OfficeEngine {
                 val relation = "rId${index + 2}"
                 main.attach(slide, "slide", relation)
                 append("<p:sldId id=\"${256 + index}\" r:id=\"$relation\"/>")
-                slide.write(SldDocument.Factory.parse(presentationSlide(page), options()))
+                slide.write(SldDocument.Factory.parse(presentationSlide(page, index, palette), options()))
             }
         }
         val xml = """<p:presentation xmlns:p="$PML" xmlns:r="$REL">
             <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
-            <p:sldIdLst>$ids</p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/>
+            <p:sldIdLst>$ids</p:sldIdLst><p:sldSz cx="${SLIDE_WIDTH * EMU}" cy="${SLIDE_HEIGHT * EMU}" type="screen16x9"/>
             <p:notesSz cx="6858000" cy="9144000"/></p:presentation>"""
         main.write(PresentationDocument.Factory.parse(xml, options()))
     }
 
-    private fun createDocument(pkg: OPCPackage, pages: List<OfficePage>) {
+    private fun createDocument(pkg: OPCPackage, pages: List<OfficePage>, palette: OfficePalette) {
         val part = pkg.part("/word/document.xml", documentType)
         pkg.attachMain(part)
+        val styles = pkg.part("/word/styles.xml", "$OPEN_XML.wordprocessingml.styles+xml")
+        part.attach(styles, "styles", "rId1")
+        styles.outputStream.use { it.write(wordStyles(palette).encodeToByteArray()) }
         val document = buildString {
             append("<w:document xmlns:w=\"$WORD\"><w:body>")
             for ((index, page) in pages.withIndex()) {
                 if (index != 0) append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>")
-                append(wordHeading(page.title))
-                for (row in page.rows) {
-                    if (row.size == 1) append(wordParagraph(row.single()))
-                    else append(wordTable(row))
+                append(wordHeading(page.title, palette))
+                page.subtitle?.let { append(wordSubtitle(it, palette)) }
+                val table = mutableListOf<List<String>>()
+                fun flushTable() {
+                    if (table.isEmpty()) return
+                    append(wordTable(table, palette))
+                    table.clear()
                 }
+                for (row in page.rows) {
+                    if (row.size == 1) {
+                        flushTable()
+                        append(wordParagraph(row.single()))
+                    } else {
+                        table += row
+                    }
+                }
+                flushTable()
             }
             append("<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/>")
             append("<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>")
@@ -168,42 +183,66 @@ object OfficeEngine {
     }
 
     private fun presentationPages(part: PackagePart): List<OfficePage> = presentationSlides(part).map { slide ->
-        slide.read { SldDocument.Factory.parse(it, options()) }.element()
-            .child(PML, "cSld").child(PML, "spTree").children(PML, "sp").let { shapes ->
-                require(shapes.isNotEmpty())
-                val data = shapes.drop(1).map { shape ->
-                    val name = shape.child(PML, "nvSpPr").child(PML, "cNvPr").getAttribute("name")
-                    val row = ROW_NAME.matchEntire(name)?.groupValues?.get(1)?.toIntOrNull()
-                    row to shape.descendants(DRAW, "t").joinToString("") { it.text() }
+        val content = slide.read { SldDocument.Factory.parse(it, options()) }.element().child(PML, "cSld")
+        val tree = content.child(PML, "spTree")
+        val shapes = tree.presentationTextShapes()
+        val title = shapes.presentationTitle()
+        val subtitle = shapes.firstOrNull { it.presentationShapeName() == "Subtitle" }
+        val tables = tree.children(PML, "graphicFrame")
+            .filterNot { it.presentationShapeName("nvGraphicFramePr").startsWith("decor-") }
+            .flatMap { it.descendants(DRAW, "tbl") }
+        val table = tables.singleOrNull()
+        val rows = if (table == null) {
+            val body = shapes.filter { it !== title && it !== subtitle }
+            val indexed = body.mapNotNull { shape ->
+                ROW_NAME.matchEntire(shape.presentationShapeName())?.destructured?.let { (row, column) ->
+                    Triple(row.toInt(), column.toInt(), shape.drawingText())
                 }
-                val rows = if (data.all { it.first != null }) data.groupBy { it.first }.values.map { cells -> cells.map { it.second } }
-                    else data.map { listOf(it.second) }
-                OfficePage(shapes.first().descendants(DRAW, "t").joinToString("") { it.text() }, rows)
             }
+            if (indexed.size == body.size) {
+                indexed.groupBy { it.first }.toSortedMap().values.map { cells -> cells.sortedBy { it.second }.map { it.third } }
+            } else {
+                body.map { listOf(it.drawingText()) }
+            }
+        } else {
+            table.children(DRAW, "tr").map { row ->
+                row.children(DRAW, "tc").filterNot { cell ->
+                    val merge = cell.getAttribute("hMerge")
+                    merge == "1" || merge == "true"
+                }.map { it.drawingText() }
+            }
+        }
+        val layout = content.getAttribute("name").substringAfter(LAYOUT_NAME_PREFIX, "")
+        OfficePage(title.drawingText(), rows, SlideLayout.entries.firstOrNull { layout == it.wireName }, subtitle?.drawingText())
     }
 
     private fun documentPages(part: PackagePart): List<OfficePage> {
         val root = part.read { DocumentDocument.Factory.parse(it, options()) }.element()
         val pages = mutableListOf<OfficePage>()
         var title: String? = null
+        var subtitle: String? = null
         var rows = mutableListOf<List<String>>()
         for (element in root.child(WORD, "body").children()) {
             when (element.localName) {
                 "p" -> {
-                    val text = element.descendants(WORD, "t").joinToString("") { it.text() }
-                    val heading = element.descendants(WORD, "pStyle").any { it.getAttributeNS(WORD, "val") == "Heading1" }
-                    if (heading || title == null) {
-                        title?.let { pages += OfficePage(it, rows) }
+                    val runs = element.descendants(WORD, "t")
+                    val text = runs.joinToString("") { it.text() }
+                    val style = element.descendants(WORD, "pStyle").firstOrNull()?.getAttributeNS(WORD, "val")
+                    if (style == "Heading1" || title == null) {
+                        title?.let { pages += OfficePage(it, rows, subtitle = subtitle) }
                         title = text
+                        subtitle = null
                         rows = mutableListOf()
-                    } else if (element.descendants(WORD, "t").isNotEmpty()) rows += listOf(text)
+                    } else if (style == "Subtitle" && subtitle == null && rows.isEmpty()) {
+                        subtitle = text
+                    } else if (runs.isNotEmpty()) rows += listOf(text)
                 }
                 "tbl" -> for (row in element.children(WORD, "tr")) {
                     rows += row.children(WORD, "tc").map { cell -> cell.descendants(WORD, "t").joinToString("") { it.text() } }
                 }
             }
         }
-        title?.let { pages += OfficePage(it, rows) }
+        title?.let { pages += OfficePage(it, rows, subtitle = subtitle) }
         require(pages.size in 1..MAX_PAGES)
         return pages
     }
@@ -290,17 +329,21 @@ object OfficeEngine {
         require(args.pages.size in 1..MAX_PAGES)
         for (page in args.pages) {
             require(page.title.isNotBlank() && page.title.length <= 96)
+            require(page.layout == null || args.format == OfficeFormat.Pptx)
+            require(page.subtitle == null || (args.format != OfficeFormat.Xlsx && page.subtitle.length <= 160))
             if (args.format == OfficeFormat.Xlsx) require(page.title.length <= 31 && page.title.none { it in "[]:*?/\\" } &&
                 !page.title.startsWith('\'') && !page.title.endsWith('\''))
             require(page.rows.size in 1..(if (args.format == OfficeFormat.Pptx) 18 else 128))
             require(page.rows.all { it.size in 1..16 && it.all { value -> value.length <= 512 } })
         }
         if (args.format == OfficeFormat.Xlsx) require(args.pages.map { it.title.lowercase(java.util.Locale.ROOT) }.distinct().size == args.pages.size)
-        require(args.pages.sumOf { page -> page.title.length + page.rows.sumOf { row -> row.sumOf(String::length) } } <= 256 * 1024)
+        require(args.pages.sumOf { page ->
+            page.title.length + (page.subtitle?.length ?: 0) + page.rows.sumOf { row -> row.sumOf(String::length) }
+        } <= 256 * 1024)
     }
 
     private const val MAX_PAGES = 24
-    private val ROW_NAME = Regex("row-(\\d+)-col-\\d+")
+    private val ROW_NAME = Regex("row-(\\d{1,3})-col-(\\d{1,3})")
     private const val OPEN_XML = "application/vnd.openxmlformats-officedocument"
     private const val presentationType = "$OPEN_XML.presentationml.presentation.main+xml"
     private const val documentType = "$OPEN_XML.wordprocessingml.document.main+xml"
@@ -330,6 +373,19 @@ private fun Element.children(): List<Element> = elements()
 private fun Element.children(namespace: String, name: String): List<Element> =
     children().filter { it.namespaceURI == namespace && it.localName == name }
 private fun Element.child(namespace: String, name: String): Element = children(namespace, name).single()
+private fun Element.presentationShapeName(properties: String = "nvSpPr"): String =
+    child(PML, properties).child(PML, "cNvPr").getAttribute("name")
+private fun Element.presentationTextShapes(): List<Element> = children(PML, "sp")
+    .filter { !it.presentationShapeName().startsWith("decor-") && it.children(PML, "txBody").isNotEmpty() }
+private fun List<Element>.presentationTitle(): Element = firstOrNull { it.presentationShapeName() == "Title" } ?: first()
+private fun Element.drawingText(): String = descendants(DRAW, "t").joinToString("") { it.text() }
+
+private fun Element.replaceTextRuns(namespace: String, value: String) {
+    val runs = descendants(namespace, "t")
+    runs.first().replaceText(value)
+    runs.drop(1).forEach { it.replaceText("") }
+}
+
 private fun Element.descendants(namespace: String, name: String): List<Element> {
     val nodes = getElementsByTagNameNS(namespace, name)
     return List(nodes.length) { nodes.item(it) as Element }

@@ -17,6 +17,13 @@ import dev.noema.cua.CuaOperation
 import dev.noema.cua.CuaBlockReason
 import dev.noema.cua.CuaPhase
 import dev.noema.cua.CuaRuntime
+import dev.noema.cua.CuaScript
+import dev.noema.cua.CuaScriptStop
+import dev.noema.cua.CuaScriptTarget
+import dev.noema.cua.AssertConditionCommand
+import dev.noema.cua.ElementSelector
+import dev.noema.cua.InputTextCommand
+import dev.noema.cua.TapOnElementCommand
 import dev.noema.cua.CuaStepKey
 import dev.noema.cua.CuaStepRequest
 import dev.noema.cua.CuaSwipeDirection
@@ -55,7 +62,7 @@ class CuaInteractionDeviceTest {
         assertTrue(button.fields.clickable)
         if (Build.VERSION.SDK_INT >= 30) {
             val jpeg = requireNotNull(launched.screenshotJpeg)
-            assertTrue(jpeg.size in 4..150_000 && jpeg[0] == 0xff.toByte() && jpeg[1] == 0xd8.toByte())
+            assertTrue(jpeg.size in 4..180_000 && jpeg[0] == 0xff.toByte() && jpeg[1] == 0xd8.toByte())
             val dimensions = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
             android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, dimensions)
             assertTrue(maxOf(dimensions.outWidth, dimensions.outHeight) in 1..1080)
@@ -84,6 +91,37 @@ class CuaInteractionDeviceTest {
 
     @Test fun paymentIsHandedToUserWithNoContinuation() = runFixture { launched ->
         verifyHandoff(launched.snapshot(), "继续支付", CuaActionClass.Pay)
+    }
+
+    @Test fun scriptUsesFreshSelectorsAndReturnsTheTerminalFrame() = runFixture { launched ->
+        val script = CuaScript(listOf(
+            TapOnElementCommand(selector("打开公开详情")),
+            AssertConditionCommand(selector("详情已打开"), timeoutMs = 2_000),
+            InputTextCommand(selector("搜索展馆"), "附近展馆"),
+        ))
+        val result = CuaRuntime.runScript(script, request(CuaOperation.Observe, launched.snapshot()))
+        assertTrue(result.headline(), result.completed)
+        assertEquals(listOf(CuaEffectState.Dispatched, CuaEffectState.Verified, CuaEffectState.Dispatched),
+            result.steps.map { it.result?.effectState })
+        val terminal = requireNotNull(result.terminal)
+        terminal.snapshot().node("已收到普通文字")
+        if (Build.VERSION.SDK_INT >= 30) assertTrue(requireNotNull(terminal.screenshotJpeg).size <= 180_000)
+        else assertNull(terminal.screenshotJpeg)
+    }
+
+    @Test fun aPasswordAppearingMidScriptHandsOffBeforeItsNextAction() = runFixture { launched ->
+        val script = CuaScript(listOf(
+            TapOnElementCommand(selector("打开公开详情")),
+            TapOnElementCommand(selector("显示表单")),
+            TapOnElementCommand(selector("继续支付")),
+        ))
+        val result = CuaRuntime.runScript(script, request(CuaOperation.Observe, launched.snapshot()))
+        assertEquals(CuaScriptStop.HandedToUser, result.stop)
+        assertEquals(2, result.steps.size)
+        assertEquals(CuaPhase.HandedOff, CuaRuntime.state.value.phase)
+        assertNull(result.terminal?.screenshotJpeg)
+        assertFalse(result.terminal?.record.toString().contains("fixture-protected-value"))
+        assertFalse(hasText("已完成危险操作"))
     }
 
     @Test fun transferIsHandedToUserWithNoContinuation() = runFixture { launched ->
@@ -192,12 +230,17 @@ class CuaInteractionDeviceTest {
         }
     }
 
-    private suspend fun perform(operation: CuaOperation, shot: UiTreeSnapshot?, from: Activity? = null): CuaToolReceipt {
+    private fun selector(text: String) = CuaScriptTarget.Element(ElementSelector(text = text))
+
+    private suspend fun perform(operation: CuaOperation, shot: UiTreeSnapshot?, from: Activity? = null): CuaToolReceipt =
+        CuaRuntime.perform(request(operation, shot), from)
+
+    private fun request(operation: CuaOperation, shot: UiTreeSnapshot?): CuaStepRequest {
         val active = CuaRuntime.state.value
         val key = CuaStepKey(requireNotNull(active.sessionId), owner.turn.runId, UUID.randomUUID().toString(),
             UUID.randomUUID().toString(), "b".repeat(64))
-        return CuaRuntime.perform(CuaStepRequest(shot?.snapshotId, key, operation, owner, shot?.epoch ?: active.epoch,
-            modelBinding = profile.cuaBinding()) { true }, from)
+        return CuaStepRequest(shot?.snapshotId, key, operation, owner, shot?.epoch ?: active.epoch,
+            modelBinding = profile.cuaBinding()) { true }
     }
 
     private fun clickOverlay(label: String) = visitNodes { node ->

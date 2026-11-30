@@ -32,13 +32,8 @@ internal fun screenshotPlan(window: LocalWindow, tree: LocalWindow.Collection, o
     if (window.screenshotViewport.isEmpty() || tree.hasPassword || tree.screenHazard != null) {
         return null
     }
-    // Android may suppress sensitive nodes from a non-accessibility-tool service altogether.
-    // Only exposed, positively identified public leaves can contribute pixels.
-    val publicLeaves = tree.hitCandidates.mapNotNull { it.publicPixelBounds }
-    val publicAreas = window.screenshotViewport.flatMap { viewport ->
-        publicLeaves.mapNotNull(viewport::intersection)
-    }.distinct()
-    if (publicAreas.isEmpty()) return null
+    val visibleAreas = screenshotVisibleAreas(window.screenshotViewport, tree)
+    if (visibleAreas.isEmpty()) return null
     val masks = buildSet {
         add(overlay)
         addAll(window.screenshotOcclusions)
@@ -46,7 +41,14 @@ internal fun screenshotPlan(window: LocalWindow, tree: LocalWindow.Collection, o
         tree.masked.mapTo(this) { it.bounds }
         tree.hitCandidates.filter { it.role == CuaNodeRole.Input }.mapNotNullTo(this) { it.bounds }
     }
-    return CuaScreenshotPlan(display, window.rotation, publicAreas, masks)
+    return CuaScreenshotPlan(display, window.rotation, visibleAreas, masks)
+}
+
+internal fun screenshotVisibleAreas(viewport: List<NodeBounds>, tree: LocalWindow.Collection): List<NodeBounds> {
+    if (tree.coordinateWindowProven && tree.proofComplete) return viewport
+    // When protected branches may be hidden by the platform, only positively identified public leaves lend pixels.
+    val leaves = tree.hitCandidates.mapNotNull { it.publicPixelBounds }
+    return viewport.flatMap { visible -> leaves.mapNotNull(visible::intersection) }.distinct()
 }
 
 internal sealed interface CuaScreenshotRead {
@@ -138,4 +140,4 @@ private fun hasVisiblePixels(bitmap: Bitmap): Boolean {
 
 private fun NodeBounds.toRect() = Rect(left, top, right, bottom)
 
-private const val MAX_JPEG_BYTES = 150_000
+private const val MAX_JPEG_BYTES = 180_000

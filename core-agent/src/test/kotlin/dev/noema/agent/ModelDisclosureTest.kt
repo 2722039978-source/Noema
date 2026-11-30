@@ -91,4 +91,51 @@ class ModelDisclosureTest {
         assertFalse(ledger.revalidateSources(setOf("result")))
         assertFalse(ledger.canRequestExternalDisclosure(setOf("result")))
     }
+
+    @Test fun longToolChainsCheckUniqueAncestorsAndNeverRelaxTheirRestrictions(): Unit = runBlocking {
+        val scope = SessionScope.Persistent(TurnRef("c", "t", "r"))
+        val profile = ModelProfile("p", "1", "m", URI("https://api.openai.com/v1/responses"), LlmProtocol.OpenAiResponses)
+        val checked = mutableListOf<String>()
+        var versionMatches = true
+        val ledger = ModelDisclosureScope(scope, profile, sourceIsCurrent = { ref ->
+            checked += ref
+            ref != "original" || versionMatches
+        }) { 42 }
+        ledger.register("original", ModelDisclosure.ConfirmForRequest, permitsOtherDestinations = false)
+        ledger.register("user", ModelDisclosure.AlreadyAuthorized)
+        var head = "original"
+        repeat(80) { index ->
+            val next = "step-$index"
+            ledger.derive(next, setOf(head, "user"))
+            head = next
+        }
+        val refs = setOf(head, "step-35")
+        val request = modelEgressPermission(scope, profile, "req", refs, "a".repeat(64), 42)
+        assertTrue(requireNotNull(ledger.current(request)).requiresConfirmation)
+        assertFalse(ledger.canRequestExternalDisclosure(refs))
+        assertTrue(ledger.revalidateSources(refs))
+        assertEquals(82, checked.size)
+        assertEquals(82, checked.toSet().size)
+        versionMatches = false
+        assertFalse(ledger.revalidateSources(refs))
+        ledger.withdraw("step-0")
+        assertFalse(requireNotNull(ledger.current(request)).privacyAllows)
+        assertFalse(ledger.revalidateSources(refs))
+        assertThrows(IllegalArgumentException::class.java) { ledger.derive("next", setOf("unknown")) }
+        assertThrows(IllegalArgumentException::class.java) { ledger.derive("original", setOf(head)) }
+    }
+
+    @Test fun revocationDuringAsynchronousOwnerCheckInvalidatesTheSnapshot() = runBlocking {
+        val scope = SessionScope.Persistent(TurnRef("c", "t", "r"))
+        val profile = ModelProfile("p", "1", "m", URI("https://api.openai.com/v1/responses"), LlmProtocol.OpenAiResponses)
+        lateinit var ledger: ModelDisclosureScope
+        ledger = ModelDisclosureScope(scope, profile, sourceIsCurrent = {
+            ledger.withdraw("original")
+            true
+        }) { 42 }
+        ledger.register("original", ModelDisclosure.AlreadyAuthorized)
+        ledger.derive("result", setOf("original"))
+        assertFalse(ledger.revalidateSources(setOf("result")))
+        assertFalse(ledger.canRequestExternalDisclosure(setOf("result")))
+    }
 }

@@ -22,6 +22,7 @@ internal class LocalWindow(
     val screenshotViewport: List<NodeBounds> = emptyList(),
     val rotation: Int = 0,
     val screenshotOcclusions: List<NodeBounds> = coverage,
+    val coordinateWindowProven: Boolean = false,
 ) {
     data class Candidate(
         val path: List<Int>,
@@ -36,8 +37,11 @@ internal class LocalWindow(
         val focused: Boolean,
         val scrollDirections: Set<CuaSwipeDirection>,
         val hazard: CuaActionClass?,
-        val publicPixelBounds: NodeBounds? = null,
         val isLeaf: Boolean = true,
+        val text: String? = null,
+        val contentDesc: String? = null,
+        val resourceId: String? = null,
+        val publicPixelBounds: NodeBounds? = null,
     )
 
     data class Collection(
@@ -51,6 +55,7 @@ internal class LocalWindow(
         val hasSensitiveContent: Boolean = false,
         val hasPassword: Boolean = false,
         val pixelOnlyMasks: Set<NodeBounds> = emptySet(),
+        val coordinateWindowProven: Boolean = false,
     ) {
         fun rebound(expected: Candidate): String? {
             val node = hitCandidates.singleOrNull { it.semanticKey == expected.semanticKey } ?: return null
@@ -124,7 +129,8 @@ internal class LocalWindow(
                 val ref = "n" + (candidates.size + 1)
                 candidates[ref] = target
                 PublicNodeFields(ref, target.role.name, target.label, rectangle, target.clickable,
-                    target.scrollDirections.isNotEmpty(), target.editable, target.hazard != null)
+                    target.scrollDirections.isNotEmpty(), target.editable, target.hazard != null,
+                    target.text, target.contentDesc, target.resourceId)
             } else null
             val children = buildList {
                 val count = node.childCount
@@ -153,7 +159,7 @@ internal class LocalWindow(
             val snapshot = UiTreeSnapshot(UUID.randomUUID().toString(), sessionId, epoch, packageName, windowId,
                 windowVersion, Collections.unmodifiableList(roots), truncated || !complete, displayBounds, bounds.toNodeBounds())
             return Collection(snapshot, candidates.toMap(), hitCandidates.toList(), masked.toList(), redacted, complete,
-                screenHazard, sensitiveContent, hasPassword, pixelOnlyMasks.toSet())
+                screenHazard, sensitiveContent, hasPassword, pixelOnlyMasks.toSet(), coordinateWindowProven)
         } finally {
             seen.filterNot { it === root }.forEach { it.release() }
         }
@@ -222,12 +228,14 @@ internal class LocalWindow(
         val editable = enabled && metadata.editable && metadata.canSetText
         val fingerprint = hash(semanticKey, rectangle, description, text, enabled,
             metadata.clickable, editable, directions)
-        val pixels = rectangle.takeIf {
+        val publicPixels = rectangle.takeIf {
             !metadata.hasChildren && metadata.className?.startsWith("android.widget.") == true &&
                 role in pixelLeafRoles && label.isNotBlank() && hazard == null
         }
         return Candidate(path, identity, semanticKey, fingerprint, label, role, rectangle, enabled && metadata.clickable,
-            editable, node.isFocused, directions, hazard, pixels, !metadata.hasChildren)
+            editable, node.isFocused, directions, hazard, !metadata.hasChildren,
+            (if (editable) label else text).takeIf(String::isNotBlank), description.takeIf(String::isNotBlank),
+            metadata.resourceName?.takeIf(safeResourceId::matches), publicPixels)
     }
 
     private fun hasOwner(node: AccessibilityNodeInfo) =
@@ -290,6 +298,7 @@ internal class LocalWindow(
         const val MAX_DEPTH = 24
         const val COLLECTION_BUDGET_MS = 120L
         const val HEX = "0123456789abcdef"
+        val safeResourceId = Regex("[A-Za-z0-9_.:$/-]{1,240}")
         val pixelLeafRoles = setOf(CuaNodeRole.Text, CuaNodeRole.Image, CuaNodeRole.Action, CuaNodeRole.Choice)
         val screenWideHazards = setOf(
             CuaActionClass.Pay, CuaActionClass.Transfer, CuaActionClass.GrantSensitivePermission, CuaActionClass.Handoff,

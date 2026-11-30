@@ -1,0 +1,98 @@
+package dev.noema.app
+
+import dev.noema.agent.LlmProtocol
+import dev.noema.agent.LocalPermissionEngine
+import dev.noema.agent.ModelAttachment
+import dev.noema.agent.ModelCapabilities
+import dev.noema.agent.ModelCredentialProvider
+import dev.noema.agent.ModelDisclosure
+import dev.noema.agent.ModelDisclosureScope
+import dev.noema.agent.ModelProfile
+import dev.noema.agent.PermissionDecision
+import dev.noema.agent.PermissionFactsProvider
+import dev.noema.agent.ProviderCall
+import dev.noema.agent.ToolPreparation
+import dev.noema.skills.SessionScope
+import dev.noema.skills.SkillResult
+import dev.noema.skills.ToolDraftRef
+import dev.noema.skills.ToolEffectState
+import dev.noema.skills.ToolWorkspaceAccess
+import dev.noema.skills.TurnRef
+import dev.noema.skills.WorkspaceFileRef
+import dev.noema.storage.WorkspaceEntry
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.InputStream
+import java.net.URI
+
+class VisionOcrSkillTest {
+    private val owner = SessionScope.Persistent(TurnRef("conv", "turn", "run"))
+    private val profile = ModelProfile("deepseek", "rev", "deepseek-flash",
+        URI("https://api.deepseek.com/chat/completions"), LlmProtocol.DeepSeekChat)
+    private val connection = ConversationModelConnection(
+        ModelCapabilities(profile, 100_000, 4096, true), ModelCredentialProvider { "test-token" },
+    )
+    private val image = ModelAttachment("photo", "image/png", setOf("user-photo"))
+    private val declaration = AppSkillRuntime().apply {
+        installVisionOcr { _, _, _ -> error("An unapproved or changed input cannot create an OCR artifact") }
+    }
+    private val disclosure = ModelDisclosureScope(owner, profile) { 0 }.apply {
+        register("user-photo", ModelDisclosure.AlreadyAuthorized, permitsOtherDestinations = false)
+    }
+
+    @Test fun attachmentToolRequiresItsOwnApprovalEvenForAnOfficialDeepSeekTurn() = runBlocking {
+        val noVision = declaration.session(owner, "ocr", disclosure, emptySet(), null) { 0 }
+        assertTrue(noVision.tools().none { it.key.skillId == VisionOcrSkillId })
+        assertFalse(noVision.systemMessage()?.text.orEmpty().contains(VisionOcrSkillId))
+        val vision = VisionOcrTurn(owner, connection, profile.endpoint, listOf(image), { _, _ -> byteArrayOf(1, 2) },
+            null, emptySet(), { null })
+        val session = declaration.session(owner, "请识别图片", disclosure, emptySet(), null, visionOcr = vision) { 0 }
+        checkNotNull(session.systemMessage())
+        val tool = session.tools().single { it.key.skillId == VisionOcrSkillId }
+        val arguments = buildJsonObject { put("attachmentIndex", 1) }
+        val call = ProviderCall("photo-ocr", tool.wireName, arguments, setOf("user-photo"))
+        val preparation = session.resolve(call, tool, owner, 0) as ToolPreparation.Valid
+        val permission = LocalPermissionEngine(PermissionFactsProvider(session::permissionFacts))
+        val challenge = permission.evaluate(preparation.request) as PermissionDecision.Ask
+        assertTrue(challenge.challenge.humanSummary.contains("https://api.deepseek.com/v1/tools/ocr"))
+        assertTrue(challenge.challenge.humanSummary.contains("第 1 张图片"))
+        assertTrue(challenge.challenge.humanSummary.contains("SHA-256"))
+        assertFalse(disclosure.canRequestExternalDisclosure(setOf("user-photo")))
+        assertTrue(permission.evaluate(preparation.request, challenge.challenge.id) is PermissionDecision.Deny)
+    }
+
+    @Test fun changedWorkspaceBytesFailBeforeTheRecognizeRequest() = runBlocking {
+        val file = WorkspaceFileRef("root", "stable-resource-id")
+        var contents = "%PDF-fixture-1".encodeToByteArray()
+        val workspace = object : ToolWorkspaceAccess<SessionScope.Persistent> {
+            override val scope = owner
+            override suspend fun read(file: WorkspaceFileRef) = contents.inputStream()
+            override suspend fun stage(opId: String, target: WorkspaceFileRef, content: InputStream): ToolDraftRef =
+                error("OCR is a read-only workspace tool")
+        }
+        val vision = VisionOcrTurn(owner, connection, profile.endpoint, emptyList(), { _, _ -> null }, workspace,
+            setOf("root")) { ref -> WorkspaceEntry(ref.resourceId, "fixture.pdf", false, contents.size.toLong()) }
+        val session = declaration.session(owner, "ocr", disclosure, setOf("root"), workspace,
+            verifyWorkspaceSource = { true }, visionOcr = vision) { 0 }
+        checkNotNull(session.systemMessage())
+        val tool = session.tools().single { it.key.skillId == VisionOcrSkillId }
+        val arguments = buildJsonObject { put("workspaceId", file.workspaceId); put("resourceId", file.resourceId) }
+        val call = ProviderCall("file-ocr", tool.wireName, arguments, setOf("user-photo"))
+        val preparation = session.resolve(call, tool, owner, 0) as ToolPreparation.Valid
+        val permission = LocalPermissionEngine(PermissionFactsProvider(session::permissionFacts))
+        val decision = permission.evaluate(preparation.request) as PermissionDecision.Ask
+        assertTrue(permission.approveFromTrustedUi(decision.challenge.id, owner, 0))
+        val grant = (permission.evaluate(preparation.request, decision.challenge.id) as PermissionDecision.Allow).grant
+        assertTrue(permission.consumeTool(preparation.request, grant))
+        contents = "%PDF-fixture-2".encodeToByteArray()
+
+        val denied = preparation.execute(grant) as SkillResult.Failure
+        assertEquals(ToolEffectState.NotDispatched, denied.effectState)
+        assertTrue(denied.userMessage.contains("已改变"))
+    }
+}

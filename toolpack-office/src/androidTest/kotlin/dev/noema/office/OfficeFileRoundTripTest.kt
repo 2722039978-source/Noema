@@ -18,21 +18,31 @@ class OfficeFileRoundTripTest {
         val folder = Files.createTempDirectory(context.cacheDir.toPath(), "office-round-trip-").toFile()
         try {
             for (format in OfficeFormat.entries) {
-                val page = OfficePage("Sample", listOf(listOf("Revenue", "36")))
-                val initial = OfficeEngine.generate(OfficeArguments(format, "sample", listOf(page)))
+                val rows = listOf(listOf("指标", "数值", "备注"), listOf("收入", "36"))
+                val page = when (format) {
+                    OfficeFormat.Pptx -> OfficePage("演示文稿", rows, SlideLayout.Table, "经营数据")
+                    OfficeFormat.Docx -> OfficePage("经营报告", rows, subtitle = "经营数据")
+                    OfficeFormat.Xlsx -> OfficePage("经营数据", rows)
+                }
+                val initial = OfficeEngine.generate(OfficeArguments(format, "sample", listOf(page), OfficeTheme.ForestSlate))
                 val original = File(folder, "sample.${format.extension}")
                 original.writeBytes(initial)
                 val actual = original.readBytes()
                 assertEquals(digest(initial), digest(actual))
                 assertEquals(listOf(page), OfficeEngine.verify(format, actual).pages)
 
-                val modified = OfficeEngine.edit(format, actual, "Updated")
+                val modified = OfficeEngine.edit(format, actual, "已编辑")
                 val copy = File(folder, "updated.${format.extension}")
                 copy.writeBytes(modified)
                 val reopened = copy.readBytes()
                 assertEquals(digest(modified), digest(reopened))
                 val edited = OfficeEngine.verify(format, reopened).pages.single()
-                assertEquals("Updated", if (format == OfficeFormat.Xlsx) edited.rows.first().first() else edited.title)
+                val expected = if (format == OfficeFormat.Xlsx) {
+                    page.copy(rows = listOf(listOf("已编辑", "数值", "备注"), rows.last()))
+                } else {
+                    page.copy(title = "已编辑")
+                }
+                assertEquals(expected, edited)
                 assertFalse(actual.contentEquals(reopened))
                 assertEquals(listOf(page), OfficeEngine.verify(format, original.readBytes()).pages)
             }
