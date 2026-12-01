@@ -13,6 +13,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -38,10 +39,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLSocketFactory
 
+private const val LOOPBACK_HOST = "127.0.0.1"
+
 class OkHttpModelTransportTest {
     private val certificate = HeldCertificate.Builder()
         .commonName("Noema loopback fixture")
-        .addSubjectAlternativeName("127.0.0.1")
+        .addSubjectAlternativeName(LOOPBACK_HOST)
         .addSubjectAlternativeName("api.openai.com")
         .addSubjectAlternativeName("api.deepseek.com")
         .build()
@@ -58,7 +61,7 @@ class OkHttpModelTransportTest {
                 """{"type":"response.output_text.delta","delta":"你好"}""",
                 """{"type":"response.completed","response":{"status":"completed","output":[]}}""",
             ))
-            val input = draft(server.url("/v1/responses").toUri())
+            val input = draft(server.loopbackUrl("/v1/responses").toUri())
             val digest = encoder.bodyDigest(input)
             val gate = ModelEgressGate { snapshot, bodyHash ->
                 snapshot.requiredSourceRefs == setOf("user-input") && bodyHash == digest
@@ -82,7 +85,7 @@ class OkHttpModelTransportTest {
     @Test fun confirmedMultimodalRequestSendsOnlyTheApprovedBytesFromItsOwnScope() = runBlocking {
         server().use { server ->
             server.enqueue(sse("""{"type":"response.completed","response":{"status":"completed","output":[]}}"""))
-            val draft = draft(server.url("/v1/responses").toUri())
+            val draft = draft(server.loopbackUrl("/v1/responses").toUri())
             val profile = draft.profile
             val owner = draft.scope
             val image = ModelAttachment("artifact-owned-by-this-run", "image/png", setOf("photo-source"))
@@ -135,7 +138,7 @@ class OkHttpModelTransportTest {
 
     @Test fun deniedPolicyAndChangedBodyNeverOpenAConnection() = runBlocking {
         server().use { server ->
-            val input = draft(server.url("/v1/responses").toUri())
+            val input = draft(server.loopbackUrl("/v1/responses").toUri())
             val request = input.granted()
             val client = client(input.profile, ModelEgressGate { _, _ -> false })
             assertTrue(client.stream(request).toList().single() is LlmStreamEvent.Failed)
@@ -150,7 +153,7 @@ class OkHttpModelTransportTest {
 
     @Test fun ephemeralScopeCannotSendToApprovedCompatibleEndpoint() = runBlocking {
         server().use { server ->
-            val input = draft(server.url("/v1/responses").toUri(), SessionScope.Ephemeral(turn))
+            val input = draft(server.loopbackUrl("/v1/responses").toUri(), SessionScope.Ephemeral(turn))
             var checked = false
             val client = client(input.profile, ModelEgressGate { _, _ -> checked = true; true })
             assertTrue(client.stream(input.granted()).toList().single() is LlmStreamEvent.Failed)
@@ -162,10 +165,10 @@ class OkHttpModelTransportTest {
     @Test fun redirectAndRetryAfterZeroNeverReplayAuthorizedRequest() = runBlocking {
         server().use { server ->
             server().use { redirect ->
-                server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", redirect.url("/leak")))
+                server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", redirect.loopbackUrl("/leak")))
                 server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
                 server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "2"))
-                val input = draft(server.url("/v1/responses").toUri())
+                val input = draft(server.loopbackUrl("/v1/responses").toUri())
                 val client = client(input.profile, ModelEgressGate { _, _ -> true })
                 assertTrue(client.stream(input.granted()).toList().single() is LlmStreamEvent.Failed)
                 assertTrue(client.stream(input.granted()).toList().single() is LlmStreamEvent.Failed)
@@ -181,7 +184,7 @@ class OkHttpModelTransportTest {
 
     @Test fun nonSuccessJsonExposesOnlyReviewedDiagnosticsAndNeverEchoesCredentialsOrBody() = runBlocking {
         server().use { server ->
-            val input = draft(server.url("/v1/responses").toUri())
+            val input = draft(server.loopbackUrl("/v1/responses").toUri())
             val client = client(input.profile, ModelEgressGate { _, _ -> true })
             suspend fun fail(code: Int, body: String): LlmStreamEvent.Failed {
                 server.enqueue(MockResponse().setResponseCode(code).setBody(body))
@@ -218,7 +221,7 @@ class OkHttpModelTransportTest {
 
     @Test fun setupProbeVerifiesTheModelUsingOnlyTheAuthenticatedCatalogRequest() = runBlocking {
         server().use { server ->
-            val input = draft(server.url("/relay/v1/responses").toUri())
+            val input = draft(server.loopbackUrl("/relay/v1/responses").toUri())
             val profile = input.profile
             val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
             val destination = ModelDestinationPolicy(setOf(profile))
@@ -244,7 +247,7 @@ class OkHttpModelTransportTest {
 
     @Test fun unsupportedCompatibleCatalogFallsBackOnceWithAShortReasoningProbe() = runBlocking {
         server().use { server ->
-            val profile = draft(server.url("/relay/v1/responses").toUri()).profile.copy(modelId = "gpt-5.4-mini")
+            val profile = draft(server.loopbackUrl("/relay/v1/responses").toUri()).profile.copy(modelId = "gpt-5.4-mini")
             val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true,
                 reasoning = ReasoningSupport.OpenAi(listOf("low", "medium", "high", "xhigh")))
             val destination = ModelDestinationPolicy(setOf(profile))
@@ -272,7 +275,7 @@ class OkHttpModelTransportTest {
 
     @Test fun customCatalogWithoutJsonSupportCanFallBackWithoutRetryingGeneration() = runBlocking {
         server().use { server ->
-            val profile = draft(server.url("/relay/v1/chat/completions").toUri()).profile.copy(protocol = LlmProtocol.OpenAiChat)
+            val profile = draft(server.loopbackUrl("/relay/v1/chat/completions").toUri()).profile.copy(protocol = LlmProtocol.OpenAiChat)
             val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
             val destination = ModelDestinationPolicy(setOf(profile))
             val credential = ModelCredential("test-token") { true }
@@ -296,7 +299,7 @@ class OkHttpModelTransportTest {
 
     @Test fun setupProbeDoesNotGenerateAfterAuthenticationOrModelCatalogFailures() = runBlocking {
         server().use { server ->
-            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val profile = draft(server.loopbackUrl("/v1/responses").toUri()).profile
             val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
             val destination = ModelDestinationPolicy(setOf(profile))
             val credential = ModelCredential("test-token") { true }
@@ -348,7 +351,7 @@ class OkHttpModelTransportTest {
 
     @Test fun revokedCredentialAfterTheCatalogRequestNeverReachesGeneration() = runBlocking {
         server().use { server ->
-            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val profile = draft(server.loopbackUrl("/v1/responses").toUri()).profile
             val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
             server.enqueue(MockResponse().setResponseCode(404))
             val credential = ModelCredential("test-token") { server.requestCount == 0 }
@@ -361,7 +364,7 @@ class OkHttpModelTransportTest {
     @Test fun catalogResponseCannotAuthorizeUseOfAConfigRevisionRevokedMidRequest() = runBlocking {
         for (reply in listOf(MockResponse().setResponseCode(404), MockResponse().setBody("""{"data":[{"id":"model"}]}"""))) {
             server().use { server ->
-                val profile = draft(server.url("/v1/responses").toUri()).profile
+                val profile = draft(server.loopbackUrl("/v1/responses").toUri()).profile
                 val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
                 server.enqueue(reply)
                 val result = ModelSetupClient(network).probe(capability, ModelDestinationPolicy(setOf(profile)),
@@ -374,7 +377,7 @@ class OkHttpModelTransportTest {
 
     @Test fun aRedactedAuthenticationCodeOnNotFoundCannotTriggerGeneration() = runBlocking {
         server().use { server ->
-            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val profile = draft(server.loopbackUrl("/v1/responses").toUri()).profile
             val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
             server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"invalid_api_key"}}"""))
             val result = ModelSetupClient(network).probe(capability, ModelDestinationPolicy(setOf(profile)),
@@ -387,7 +390,7 @@ class OkHttpModelTransportTest {
 
     @Test fun aCatalog503WithRetryAfterZeroIsReportedWithoutReplayingTheGet() = runBlocking {
         server().use { server ->
-            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val profile = draft(server.loopbackUrl("/v1/responses").toUri()).profile
             val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
             val setup = ModelSetupClient(network)
             server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
@@ -403,7 +406,7 @@ class OkHttpModelTransportTest {
 
     @Test fun catalogChecksTheVersionAgainAtTheNetworkBoundaryBeforeSendingHeaders() = runBlocking {
         server().use { server ->
-            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val profile = draft(server.loopbackUrl("/v1/responses").toUri()).profile
             val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
             val checks = AtomicInteger()
             server.enqueue(MockResponse().setBody("""{"data":[{"id":"model"}]}"""))
@@ -429,7 +432,7 @@ class OkHttpModelTransportTest {
 
     @Test fun cancellingTheSetupProbeClosesItsCatalogCallWithoutReturningAFailure() = runBlocking {
         server().use { server ->
-            val profile = draft(server.url("/v1/responses").toUri()).profile
+            val profile = draft(server.loopbackUrl("/v1/responses").toUri()).profile
             val capability = ModelCapabilities(profile, 128_000, 16_384, supportsTools = true)
             val setup = ModelSetupClient(network)
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
@@ -448,7 +451,7 @@ class OkHttpModelTransportTest {
     @Test fun setupListsModelIdsOnTheSameApprovedOriginWithoutRedirectingTheKey() = runBlocking {
         server().use { server ->
             server().use { redirect ->
-                val profile = draft(server.url("/relay/v1/responses").toUri()).profile
+                val profile = draft(server.loopbackUrl("/relay/v1/responses").toUri()).profile
                 val destination = ModelDestinationPolicy(setOf(profile))
                 val credential = ModelCredential("test-token") { true }
                 val setup = ModelSetupClient(network)
@@ -464,7 +467,7 @@ class OkHttpModelTransportTest {
                 assertEquals("/relay/v1/models", request.path)
                 assertEquals("Bearer test-token", request.getHeader("Authorization"))
 
-                server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", redirect.url("/leak")))
+                server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", redirect.loopbackUrl("/leak")))
                 val denied = setup.listModels(profile, destination, credential) { true } as ModelListResult.Failed
                 assertTrue(denied.message.contains("HTTP 302"))
                 assertEquals(0, redirect.requestCount)
@@ -477,7 +480,7 @@ class OkHttpModelTransportTest {
             proxy(serverTls.sslSocketFactory()).use { proxy ->
                 proxy.enqueue(tunnelAccepted())
                 proxy.enqueue(sse("""{"type":"response.completed","response":{"status":"completed","output":[]}}"""))
-                val input = draft(direct.url("/v1/responses").toUri())
+                val input = draft(direct.loopbackUrl("/v1/responses").toUri())
                 val selector = selectorFor(proxy)
                 val client = client(input.profile, ModelEgressGate { _, _ -> true }, network.newBuilder().proxySelector(selector).build())
                 assertEquals(LlmStreamEvent.Completed(emptyList()), client.stream(input.granted()).toList().single())
@@ -500,7 +503,7 @@ class OkHttpModelTransportTest {
         server().use { direct ->
             authenticationProxy().use { proxy ->
                 repeat(2) { proxy.enqueue(MockResponse().setResponseCode(407).setHeader("Proxy-Authenticate", "Basic realm=proxy")) }
-                val input = draft(direct.url("/v1/responses").toUri())
+                val input = draft(direct.loopbackUrl("/v1/responses").toUri())
                 val oldSelector = ProxySelector.getDefault()
                 try {
                     ProxySelector.setDefault(selectorFor(proxy))
@@ -530,7 +533,7 @@ class OkHttpModelTransportTest {
         server().use { direct ->
             proxy(proxyTls.sslSocketFactory()).use { proxy ->
                 proxy.enqueue(tunnelAccepted())
-                val input = draft(direct.url("/v1/responses").toUri())
+                val input = draft(direct.loopbackUrl("/v1/responses").toUri())
                 val proxied = network.newBuilder().proxySelector(selectorFor(proxy))
                     .sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build()
                 val client = client(input.profile, ModelEgressGate { _, _ -> true }, proxied)
@@ -549,7 +552,7 @@ class OkHttpModelTransportTest {
             authenticationProxy().use { proxy ->
                 direct.enqueue(sse("""{"type":"response.completed","response":{"status":"completed","output":[]}}"""))
                 proxy.enqueue(MockResponse().setResponseCode(407).setHeader("Proxy-Authenticate", "Basic realm=proxy"))
-                val input = draft(direct.url("/v1/responses").toUri())
+                val input = draft(direct.loopbackUrl("/v1/responses").toUri())
                 var useProxy = false
                 val selector = object : ProxySelector() {
                     override fun select(uri: URI): List<Proxy> = if (useProxy) selectorFor(proxy).select(uri) else listOf(Proxy.NO_PROXY)
@@ -574,7 +577,7 @@ class OkHttpModelTransportTest {
     @Test fun cancelsPendingResponseWithoutPublishingNetworkFailure() = runBlocking {
         server().use { server ->
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-            val input = draft(server.url("/v1/responses").toUri())
+            val input = draft(server.loopbackUrl("/v1/responses").toUri())
             val observed = mutableListOf<LlmStreamEvent>()
             val job = launch {
                 client(input.profile, ModelEgressGate { _, _ -> true }).stream(input.granted()).toList(observed)
@@ -612,24 +615,32 @@ class OkHttpModelTransportTest {
         EgressGrantRef("test-grant", requestId, profile.endpoint, requiredSourceRefs, encoder.bodyDigest(this)),
     )
 
+    // MockWebServer.url() resolves the canonical hostname, which can differ from the certificate SAN.
+    private fun MockWebServer.loopbackUrl(path: String): HttpUrl = HttpUrl.Builder()
+        .scheme("https")
+        .host(LOOPBACK_HOST)
+        .port(port)
+        .encodedPath(path)
+        .build()
+
     private fun server(): MockWebServer = MockWebServer().apply {
         useHttps(serverTls.sslSocketFactory(), false)
-        start(InetAddress.getByName("127.0.0.1"), 0)
+        start(InetAddress.getByName(LOOPBACK_HOST), 0)
     }
 
     private fun proxy(tls: SSLSocketFactory): MockWebServer = MockWebServer().apply {
         useHttps(tls, tunnelProxy = true)
-        start(InetAddress.getByName("127.0.0.1"), 0)
+        start(InetAddress.getByName(LOOPBACK_HOST), 0)
     }
 
     private fun authenticationProxy(): MockWebServer = MockWebServer().apply {
-        start(InetAddress.getByName("127.0.0.1"), 0)
+        start(InetAddress.getByName(LOOPBACK_HOST), 0)
     }
 
     private fun tunnelAccepted() = MockResponse().setResponseCode(200).setSocketPolicy(SocketPolicy.UPGRADE_TO_SSL_AT_END)
 
     private fun selectorFor(proxy: MockWebServer): ProxySelector = object : ProxySelector() {
-        override fun select(uri: URI): List<Proxy> = listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxy.port)), Proxy.NO_PROXY)
+        override fun select(uri: URI): List<Proxy> = listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress(LOOPBACK_HOST, proxy.port)), Proxy.NO_PROXY)
         override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
     }
 

@@ -15,7 +15,7 @@ python -B tools/linux-runtime/fetch-termux-qemu.py
 两张 virtio 网卡都用 `romfile=`，AArch64 `virt` 机器用 `-nodefaults` 直接引导内核。该启动路径不需要将 QEMU 的 UEFI 固件或其他机型 ROM 装入 APK。原生运行仍需在 Android 设备上验收。[Android 16 KiB 页兼容要求](https://developer.android.com/guide/practices/page-sizes)
 
 ```powershell
-.gradlew.bat -Pnoema.linux.requireBinaries=true :app:verifyFlavorIsolation :app:lintFullDebug :app:lintPlayDebug
+.\gradlew.bat -Pnoema.linux.requireBinaries=true :app:verifyFlavorIsolation :app:verifyReleaseFlavorIsolation :app:lintFullDebug :app:lintPlayDebug
 python -B tools/linux-runtime/fetch-termux-qemu.py --verify-apk app/build/outputs/apk/full/debug/app-full-debug.apk
 ```
 
@@ -37,7 +37,7 @@ python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace sf
 
 Windows 可直接用 `python -B tools/linux-runtime/build-alpine.py`。QEMU 如未编译 `fsdev`，可运行 `--workspace sftp --check-egress` 测试。GitHub workflow 在 Linux 宿主运行 9p 与 SFTP 两种检查，并核对 Full APK 内的本机代码。工作流将三份发行文件保存为 `noema-alpine-aarch64` artifact。指定的 Git 标签已有同名 Release 时，工作流校验标签提交和现有文件散列。已经齐全的文件还会校验归档 manifest 和构建来源。
 
-工作流在 Ubuntu runner 上安装并校验 Google Android 命令行工具，使用 SDK Platform 36、Build Tools 36.0.0 和 JDK 21。从默认分支发起检查，输入的发布标签决定检出的源码。 [Android 命令行工具](https://developer.android.com/studio#command-line-tools-only)
+工作流在 Ubuntu runner 上安装并校验 Google Android 命令行工具，使用 SDK Platform 36、Build Tools 36.0.0 和 JDK 21。手动指定 `release_tag` 时，Alpine 使用该标签的源码，APK 门禁使用启动工作流的 Git 提交。`v*` 标签推送触发时，两项检查均使用该标签的提交。 [Android 命令行工具](https://developer.android.com/studio#command-line-tools-only)
 
 ```powershell
 gh workflow run build-linux-runtime.yml --repo 2722039978-source/Noema --ref main -f release_tag=v0.1.6

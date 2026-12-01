@@ -19,32 +19,14 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  verify-android:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    outputs:
-      commit: ${{ steps.source.outputs.commit }}
-      tag: ${{ steps.source.outputs.tag }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
-          fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Identify checked-out source
-        id: source
-        env:
-          DISPATCH_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          commit=$(git rev-parse HEAD)
-          tag=${DISPATCH_TAG:-${GITHUB_REF#refs/tags/}}
-          if [[ -n "$DISPATCH_TAG" || "$GITHUB_REF" == refs/tags/* ]]; then
-            [[ "$tag" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]
-            [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$commit" ]]
-            echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          fi
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
@@ -52,10 +34,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Install Linux guest tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-utils openssh-client unzip
       - name: Install Android SDK
         run: |
           set -euo pipefail
@@ -84,11 +62,46 @@ jobs:
           :toolpack-cua:testDebugUnitTest :toolpack-linux:testDebugUnitTest
       - name: Require Linux runtime in the Full APK and verify flavor isolation
         run: |
-          ./gradlew -Pnoema.linux.requireBinaries=true :app:verifyFlavorIsolation :app:lintFullDebug :app:lintPlayDebug
+          ./gradlew -Pnoema.linux.requireBinaries=true :app:verifyFlavorIsolation \
+            :app:verifyReleaseFlavorIsolation :app:lintFullDebug :app:lintPlayDebug
           shopt -s nullglob
           apks=(app/build/outputs/apk/full/debug/*.apk)
           [[ ${#apks[@]} -eq 1 ]]
           python -B tools/linux-runtime/fetch-termux-qemu.py --verify-apk "${apks[0]}"
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify checked-out source
+        id: source
+        env:
+          DISPATCH_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          tag=${DISPATCH_TAG:-${GITHUB_REF#refs/tags/}}
+          if [[ -n "$DISPATCH_TAG" || "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$tag" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]
+            [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$commit" ]]
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Install Linux guest tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-utils openssh-client
       - name: Build Alpine release asset
         run: bash tools/linux-runtime/build-alpine-image.sh
       - name: Boot guest with 9p and SSH-only default networking
@@ -107,7 +120,7 @@ jobs:
           compression-level: 0
 
   attach:
-    needs: build
+    needs: [build, verify-android]
     if: needs.build.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
