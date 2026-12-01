@@ -1,0 +1,17 @@
+# JSch loads algorithm implementations and user-auth handlers by class name.
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.Cipher { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.HASH { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.MAC { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.Signature { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.Compression { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.Random { public <init>(); }
+-keep class com.jcraft.jsch.** extends com.jcraft.jsch.KeyExchange { public <init>(); }
+-keep class com.jcraft.jsch.** extends com.jcraft.jsch.UserAuth { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.KeyPairGenECDSA { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.KeyPairGenEdDSA { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.DH { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.ECDH { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.XDH { public <init>(); }
+-keep class com.jcraft.jsch.** implements com.jcraft.jsch.KDF { public <init>(); }
+-dontwarn org.bouncycastle.**
+-dontwarn com.sun.jna.**

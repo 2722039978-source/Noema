@@ -207,6 +207,7 @@ internal fun CredentialFallbackDialogs(
     onCancel: () -> Unit,
     onChooseDebug: (CredentialDebugConfirmation?) -> Unit,
     onWrite: (suspend (ByteArray) -> CredentialWrite) -> Unit,
+    secretLabel: String = "API Key",
 ) {
     when (dialog) {
         null, CredentialDialog.Entry -> Unit
@@ -251,7 +252,7 @@ internal fun CredentialFallbackDialogs(
             onInvalidated = onCancel,
             dismissEnabled = !saving,
             title = { Text("确认 Debug 降级存储") },
-            text = { Text("软件级密钥保护弱于 TEE 或 StrongBox。确认后，Noema 会将加密后的 API Key 保存在本机，并显示降级状态。") },
+            text = { Text("软件级密钥保护弱于 TEE 或 StrongBox。确认后，Noema 会将加密后的 $secretLabel 保存在本机，并显示降级状态。") },
             confirmButton = { confirmation ->
                 TextButton(
                     onClick = { confirmation.approve { onWrite { store.confirmDebug(dialog.approval, it) } } },

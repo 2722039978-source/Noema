@@ -58,6 +58,12 @@ internal data class AppToolPolicy(
     val scopeAvailable: (SessionScope) -> Boolean = { true },
     val userBoundDeviceTask: Boolean = false,
     val resultSourceCurrent: ((String, SessionScope) -> Boolean)? = null,
+    val workspaceInput: ((JsonObject, Set<String>) -> String?)? = null,
+    val sharesWithExternalDestination: (JsonObject, SessionScope) -> Boolean = { _, _ -> true },
+    val allowsWithoutConfirmation: (JsonObject, SessionScope) -> Boolean = { _, _ -> false },
+    val showCompleteArguments: Boolean = false,
+    val indexWhenAvailable: Boolean = false,
+    val approvalTarget: (String) -> String = { it },
 )
 
 internal data class ExternalToolInvocation(
@@ -65,6 +71,8 @@ internal data class ExternalToolInvocation(
     val args: JsonObject,
     val sourceRefs: Set<String>,
     val revalidate: suspend () -> Boolean = { true },
+    val workspaceId: String? = null,
+    val workspaceIsManaged: Boolean = false,
     val isCurrent: () -> Boolean,
 )
 
@@ -120,6 +128,7 @@ internal class AppSkillSession(
         val request: PermissionRequest, val args: JsonObject, val policy: AppToolPolicy,
         val manifest: SkillManifest, val sourceRefs: Set<String>,
         val target: String, val visionUpload: PreparedVisionOcr?,
+        val workspaceRoot: String?, val external: Boolean,
     )
     private val mode = if (owner is SessionScope.Persistent) SessionMode.Persistent else SessionMode.Ephemeral
     private val explicitlyScoped = registry.index.value.asSequence().map { it.key }
@@ -127,7 +136,7 @@ internal class AppSkillSession(
             (key.skillId.isWorkspaceSkill() && workspaceToolAvailable(key.skillId)) ||
                 (memoryEnabled && key.skillId.startsWith("memory.")) ||
                 (key.skillId == VisionOcrSkillId && visionOcr != null) ||
-                policies[key]?.let { it.userBoundDeviceTask && it.scopeAvailable(owner) } == true
+                policies[key]?.let { (it.userBoundDeviceTask || it.indexWhenAvailable) && it.scopeAvailable(owner) } == true
         }.mapTo(mutableSetOf()) { it.skillId }
     private val discovered = registry.discover(mode, task, explicitlyScoped).filter {
         workspaceToolAvailable(it.key.skillId) && visionToolAvailable(it.key) &&
@@ -212,9 +221,16 @@ internal class AppSkillSession(
         val policy = policies[tool.key] ?: return invalid("工具缺少本机执行策略")
         if (!workspaceToolAvailable(tool.key.skillId)) return invalid("工作区授权已失效")
         if (!LocalJsonSchema.accepts(selection.detail.inputSchema, call.arguments)) return invalid("参数不符合已披露的 Schema")
-        if (policy.externalDispatch != null && call.arguments.toString().length > 4_096) {
+        if (policy.externalDispatch != null && !policy.showCompleteArguments && call.arguments.toString().length > 4_096) {
             return invalid("远程参数超过可完整审阅的长度")
         }
+        if (policy.showCompleteArguments && call.arguments.toString().encodeToByteArray().size > 8_192) {
+            return invalid("参数超过可完整审阅的长度")
+        }
+        val workspaceId = if (tool.key.skillId.isWorkspaceSkill()) call.arguments.string("workspaceId")?.takeIf(roots::contains)
+            else policy.workspaceInput?.invoke(call.arguments, roots)?.takeIf(roots::contains)
+        val workspaceRoot = workspaceId?.let(::workspaceRootSource)
+        val external = policy.externalDispatch != null && policy.sharesWithExternalDestination(call.arguments, scope)
         val target = policy.verifyTarget(call.arguments, roots, scope) ?: return invalid("无法确认工具目标")
         val typed = try { installation.plan(call.arguments) } catch (_: IllegalArgumentException) {
             return invalid("工具参数无法按类型读取")
@@ -240,7 +256,9 @@ internal class AppSkillSession(
         val request = PermissionRequest(scope, PermissionSubject.Tool(call.callId, tool.key, policy.action),
             digest, upload?.fingerprint(requireNotNull(visionOcr).modelOrigin) ?: target, epoch, PermissionGate.Tool)
         val sourceRefs = call.sourceRefs.toSet()
-        requests[call.callId] = Bound(request, call.arguments, policy, selection.manifest, sourceRefs, target, upload)
+        val dispatchSources = if (workspaceRoot == null) sourceRefs else sourceRefs + workspaceRoot
+        requests[call.callId] = Bound(request, call.arguments, policy, selection.manifest, dispatchSources, target, upload,
+            workspaceRoot, external)
         val repeatIntent = if (policy.userBoundDeviceTask) canonicalCallArguments(JsonObject(call.arguments - "snapshotId")).sha256
         else null
         return ToolPreparation.Valid(request, repeatIntent = repeatIntent) { grant ->
@@ -248,10 +266,9 @@ internal class AppSkillSession(
                 workspaceToolAvailable(tool.key.skillId) &&
                 policy.verifyTarget(call.arguments, roots, scope) == target && policy.osAvailable() && policy.scopeAvailable(scope) &&
                 (upload?.workspaceParent == null || workspacePermissionCurrent()) &&
-                (policy.externalDispatch == null || disclosure.canRequestExternalDisclosure(sourceRefs))
-            val workspaceRoot = call.arguments.string("workspaceId")
-                ?.takeIf { tool.key.skillId.isWorkspaceSkill() && it in roots }
-                ?.let(::workspaceRootSource)
+                (workspaceRoot == null || workspacePermissionCurrent()) &&
+                (policy.externalDispatch == null || policy.sharesWithExternalDestination(call.arguments, scope) == external) &&
+                (!external || disclosure.canRequestExternalDisclosure(dispatchSources))
             if (!isCurrent() ||
                 (policy.userBoundDeviceTask && (!currentModel() || !disclosure.revalidateSources(sourceRefs))) ||
                 (workspaceRoot != null && !disclosure.revalidateSources(sourceRefs + workspaceRoot)) ||
@@ -266,8 +283,9 @@ internal class AppSkillSession(
                     isCurrent = ::isCurrent, revalidate = { disclosure.revalidateSources(uploadSources) && currentModel() })) {
                     typed(context)
                 }
-            } else policy.externalDispatch?.invoke(ExternalToolInvocation(context, call.arguments, sourceRefs,
-                revalidate = { disclosure.revalidateSources(sourceRefs) && currentModel() }, isCurrent = ::isCurrent)) {
+            } else policy.externalDispatch?.invoke(ExternalToolInvocation(context, call.arguments, dispatchSources,
+                revalidate = { disclosure.revalidateSources(dispatchSources) && currentModel() }, isCurrent = ::isCurrent,
+                workspaceId = workspaceId, workspaceIsManaged = workspaceIsManaged)) {
                 typed(context)
             } ?: typed(context)
             if (result is SkillResult.Success) {
@@ -324,21 +342,27 @@ internal class AppSkillSession(
             policy.action == "ManagedWorkspaceWrite"
         val autoDeviceTask = policy.userBoundDeviceTask && call.key.skillId.startsWith("cua.") &&
             effect == SkillEffect.DeviceWrite && policy.scopeAvailable(owner)
-        val requiresConfirmation = policy.externalDispatch != null || policy.confirm ||
-            (workspaceCall && !automatic) || (!normalLowRisk && !autoManagedWrite && !autoDeviceTask)
+        val workspaceAllowsAutomatic = record.workspaceRoot == null ||
+            (workspaceIsManaged && workspaceUsesAutomaticApproval && workspacePermissionCurrent())
+        val explicitlyAllowed = !record.external && workspaceAllowsAutomatic && policy.allowsWithoutConfirmation(record.args, owner)
+        val lowRisk = normalLowRisk || autoManagedWrite || autoDeviceTask || explicitlyAllowed
+        val requiresConfirmation = record.external || policy.confirm || (workspaceCall && !automatic) || !lowRisk
         return PermissionFacts(
             epoch = currentEpoch,
             available = registry.active(call.key, mode) != null && visionToolAvailable(call.key),
             insideSelectedScope = workspaceToolAvailable(call.key.skillId) &&
                 (record.visionUpload?.workspaceParent == null || workspacePermissionCurrent()) &&
+                (record.workspaceRoot == null || workspacePermissionCurrent()) &&
+                (policy.externalDispatch == null || policy.sharesWithExternalDestination(record.args, owner) == record.external) &&
                 policy.verifyTarget(record.args, roots, owner) == record.target,
             osAuthorized = policy.osAvailable() && policy.scopeAvailable(owner),
-            privacyAllows = policy.externalDispatch == null || disclosure.canRequestExternalDisclosure(record.sourceRefs),
+            privacyAllows = !record.external || disclosure.canRequestExternalDisclosure(record.sourceRefs),
             durableEffect = effect in setOf(SkillEffect.Publish, SkillEffect.Delete, SkillEffect.DeviceWrite, SkillEffect.Unknown),
             requiresConfirmation = requiresConfirmation,
-            lowRisk = !requiresConfirmation && (normalLowRisk || autoManagedWrite || autoDeviceTask),
-            humanSummary = record.manifest.index.shortTitle + " · " + request.targetFingerprint +
+            lowRisk = !requiresConfirmation && lowRisk,
+            humanSummary = record.manifest.index.shortTitle + " · " + policy.approvalTarget(request.targetFingerprint) +
                 if (record.visionUpload != null) "\n识别模式 " + record.visionUpload.purpose.wireValue
+                else if (policy.showCompleteArguments) "\n本次调用完整参数\n" + record.args.toString().visibleControls()
                 else if (policy.externalDispatch != null) "\n将发送以下完整参数\n" + record.args.toString()
                 else if (call.key.skillId == "memory.upsert") "\n标题 ${record.args.string("title")}\n${record.args.string("content")}"
                 else "\n参数 " + record.args.toString().take(600),
@@ -380,7 +404,7 @@ internal class AppSkillSession(
         const val controlName = "select_skills"
         val controlKey = SkillKey("noema.select_skills", "1", "0".repeat(64))
         val selectSchema = Json.parseToJsonElement(
-            """{"type":"object","properties":{"ids":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","maxLength":150}}},"required":["ids"],"additionalProperties":false}""",
+            """{"type":"object","properties":{"ids":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","maxLength":160}}},"required":["ids"],"additionalProperties":false}""",
         ) as JsonObject
     }
 }
@@ -403,3 +427,11 @@ internal fun <A : Any> packSkill(
 
 internal fun JsonObject.string(name: String): String? =
     (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+internal fun String.visibleControls(): String = buildString(length) {
+    for (char in this@visibleControls) {
+        if (char.isISOControl() || char in '\u202A'..'\u202E' || char in '\u2066'..'\u2069') {
+            append("\\u" + char.code.toString(16).padStart(4, '0'))
+        } else append(char)
+    }
+}

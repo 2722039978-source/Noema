@@ -43,6 +43,9 @@ import java.io.File
 import java.util.UUID
 
 internal class AppFlavorHost(private val app: NoemaApplication, private val scope: CoroutineScope) : CuaSkillHost {
+    val linux by lazy { LinuxEnvironment(app, scope) }
+    val localMcp by lazy { LocalMcpRuntime(linux, app.artifacts) }
+
     val projection = CuaProjectionPort(app, object : CuaProjectionAuthority {
         override fun isCurrent(binding: CuaProjectionBinding) = CuaRuntime.isCurrent(binding)
         override fun currentWindow(binding: CuaProjectionBinding) = CuaRuntime.currentWindow(binding)
@@ -91,7 +94,13 @@ internal class AppFlavorHost(private val app: NoemaApplication, private val scop
         }
     }
 
-    fun installSkills(registry: AppSkillRuntime) = registry.installCua(this)
+    fun installSkills(registry: AppSkillRuntime) {
+        registry.installCua(this)
+        registry.installLinux(linux, app.artifacts)
+        localMcp.attach(registry)
+    }
+
+    fun onAppHidden() = linux.onHidden()
 
     fun arm(targetPackage: String, origin: VisibleConversationPage, profile: ModelProfile): Boolean {
         visibleActivity() ?: return false

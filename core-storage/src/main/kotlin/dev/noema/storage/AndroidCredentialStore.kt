@@ -13,9 +13,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.URI
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 
-enum class CredentialPurpose { ModelApi, McpApi }
+enum class CredentialPurpose { ModelApi, McpApi, SshSecret }
 
 @ConsistentCopyVisibility
 data class CredentialBinding private constructor(
@@ -25,7 +26,11 @@ data class CredentialBinding private constructor(
 ) {
     init {
         require(id.isNotBlank() && id.length <= 160 && id.none(Char::isISOControl))
-        require(httpsOrigin(URI(origin)) == origin)
+        val endpoint = URI(origin)
+        require(when (purpose) {
+            CredentialPurpose.ModelApi, CredentialPurpose.McpApi -> httpsOrigin(endpoint) == origin
+            CredentialPurpose.SshSecret -> sshOrigin(requireNotNull(endpoint.host), endpoint.port) == origin
+        })
     }
 
     companion object {
@@ -37,6 +42,22 @@ data class CredentialBinding private constructor(
 
         fun forMcp(serverId: String, endpoint: URI) =
             CredentialBinding(serverId, httpsOrigin(endpoint), CredentialPurpose.McpApi)
+
+        fun forSsh(profileId: String, host: String, port: Int) =
+            CredentialBinding(profileId, sshOrigin(host, port), CredentialPurpose.SshSecret)
+
+        private fun sshOrigin(host: String, port: Int): String {
+            require(port in 1..65535 && host.isNotBlank() && host.length <= 253 &&
+                host.none { it.isWhitespace() || it.isISOControl() || it in "/@%?#\\" })
+            val address = host.removeSurrounding("[", "]").lowercase(Locale.ROOT)
+            val uri = try {
+                URI("ssh", null, address, port, null, null, null)
+            } catch (invalid: java.net.URISyntaxException) {
+                throw IllegalArgumentException("Invalid SSH host", invalid)
+            }
+            require(uri.host != null && uri.port == port)
+            return uri.toASCIIString()
+        }
     }
 }
 

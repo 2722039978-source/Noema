@@ -48,7 +48,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         val app = application as NoemaApplication
-        if (app.foregroundActivity === this) app.foregroundActivity = null
+        if (app.foregroundActivity === this) {
+            app.foregroundActivity = null
+            app.flavorHost.onAppHidden()
+        }
         super.onStop()
     }
 }

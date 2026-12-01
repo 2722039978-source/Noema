@@ -272,7 +272,7 @@ class AndroidWorkspaceStore(
                         ?: throw IOException("Target no longer exists")
                     stageManaged(scope, opId, ManagedSlot(head.workspaceId, head.parentId, head.nameKey), bytes)
                 } else {
-                    stageSaf(scope, opId, workspace, target.resourceId, bytes)
+                    requireNotNull(stageSaf(scope, opId, workspace, target.resourceId, bytes))
                 }
                 ToolDraftRef(draft.opId, draft.proposedHash.hex, draft.opId)
             }
@@ -288,12 +288,32 @@ class AndroidWorkspaceStore(
 
             override suspend fun writeText(
                 workspaceId: String, path: String, bytes: ByteArray, callId: String,
+            ): ManagedWorkspaceWriteReceipt? = conditionalWrite(workspaceId, path, bytes, callId, null)
+
+            override suspend fun writeTextIfUnchanged(
+                workspaceId: String, path: String, bytes: ByteArray, callId: String, expectedSha256: String?,
+            ): ManagedWorkspaceWriteReceipt? =
+                conditionalWrite(workspaceId, path, bytes, callId, BaseHash(expectedSha256?.let(::Sha256)))
+
+            private suspend fun conditionalWrite(
+                workspaceId: String, path: String, bytes: ByteArray, callId: String, expected: BaseHash?,
             ): ManagedWorkspaceWriteReceipt? = gate.withLock {
                 val root = requireCurrentGrant(workspaceId)
                 if (authorizedRoot != root || root.backendKind != "Managed") {
                     throw SecurityException("Text writes require an explicitly selected managed workspace")
                 }
-                writeManagedText(scope, workspaceId, path, bytes, callId, isAuthorized)
+                writeManagedText(scope, workspaceId, path, bytes, callId, isAuthorized, expected)
+            }
+
+            override suspend fun stageIfUnchanged(
+                opId: String, target: WorkspaceFileRef, content: InputStream, expectedSha256: String,
+            ): ToolDraftRef? = gate.withLock {
+                val bytes = withContext(Dispatchers.IO) { readWorkspaceBytes(content) }
+                val workspace = requireCurrentGrant(target.workspaceId)
+                if (workspace.backendKind != "SAF") throw SecurityException("Conditional drafts require SAF")
+                val draft = stageSaf(scope, opId, workspace, target.resourceId, bytes, Sha256(expectedSha256), isAuthorized)
+                    ?: return@withLock null
+                ToolDraftRef(draft.opId, draft.proposedHash.hex, draft.opId)
             }
 
             private suspend fun requireCurrentGrant(workspaceId: String): WorkspaceEntity {
@@ -309,9 +329,11 @@ class AndroidWorkspaceStore(
         }
     }
 
+    private data class BaseHash(val value: Sha256?)
+
     private suspend fun writeManagedText(
         scope: SessionScope.Persistent, workspaceId: String, path: String, bytes: ByteArray, callId: String,
-        isAuthorized: () -> Boolean,
+        isAuthorized: () -> Boolean, expected: BaseHash? = null,
     ): ManagedWorkspaceWriteReceipt? {
         val parts = requireNotNull(managedWorkspacePathParts(path))
         require(callId.isNotBlank() && bytes.size <= ManagedWorkspaceTextLimit && managedWorkspaceIsText(bytes))
@@ -328,6 +350,7 @@ class AndroidWorkspaceStore(
             return ManagedWorkspaceWriteReceipt(replay.opId, token, proposed.hex, operation.baseHash)
         }
         val before = managedVersion(slot)
+        if (expected != null && before.contentHash != expected.value) return null
         val previous = dao.fileOpForTarget(scope.turn.turnId, workspaceId, managedLocator(slot))
         if (previous != null && (previous.undoState != null || when (previous.commitState) {
                 "Draft" -> previous.baseVersion != encodeVersion(before)
@@ -578,21 +601,36 @@ class AndroidWorkspaceStore(
 
     private suspend fun stageSaf(
         scope: SessionScope.Persistent, opId: String, workspace: WorkspaceEntity, targetId: String, bytes: ByteArray,
-    ): DraftRef {
+        expected: Sha256? = null,
+        isAuthorized: (() -> Boolean)? = null,
+    ): DraftRef? {
         val existing = dao.fileOpForTarget(scope.turn.turnId, workspace.workspaceId, targetId)
         if (existing != null && existing.commitState != "Draft") throw IOException("Committed operation cannot be modified")
         val document = workspace.document(targetId)
-        val baseline = existing?.baseHash?.let(::Sha256) ?: blobs.save(saf.read(workspace, document))
+        val previousBaseline = existing?.baseHash?.let(::Sha256)
+        val current = if (expected != null || previousBaseline == null) saf.read(workspace, document) else null
+        if (expected != null && (workspaceSha256(requireNotNull(current)) != expected ||
+                previousBaseline?.let { it != expected } == true)) return null
+        val baseline = previousBaseline ?: blobs.save(requireNotNull(current))
         val parent = saf.parentOf(workspace, targetId)
         val entry = saf.list(workspace, parent).singleOrNull { it.resourceId == targetId && !it.directory }
             ?: throw IOException("Target metadata unavailable")
-        val draft = stageBytes(scope, existing?.opId ?: opId, bytes)
-        val proposed = blobs.save(bytes)
-        dao.putFileOp((existing ?: WorkspaceFileOpEntity(
-            draft.opId, scope.turn.turnId, workspace.workspaceId, dao.nextOrdinal(scope.turn.turnId), "Replace",
-            targetId, entry.name, parent, true, null, baseline.hex, baseline.hex, true, proposed.hex, proposed.hex,
-        )).copy(proposedExists = true, proposedHash = proposed.hex, proposedBlob = proposed.hex))
-        return draft
+        suspend fun publishDraft(): DraftRef {
+            if (isAuthorized != null) {
+                ensureOwner(scope)
+                checkManagedBinding(isAuthorized)
+            }
+            val draft = stageBytes(scope, existing?.opId ?: opId, bytes)
+            val proposed = blobs.save(bytes)
+            if (isAuthorized != null) checkManagedBinding(isAuthorized)
+            dao.putFileOp((existing ?: WorkspaceFileOpEntity(
+                draft.opId, scope.turn.turnId, workspace.workspaceId, dao.nextOrdinal(scope.turn.turnId), "Replace",
+                targetId, entry.name, parent, true, null, baseline.hex, baseline.hex, true, proposed.hex, proposed.hex,
+            )).copy(proposedExists = true, proposedHash = proposed.hex, proposedBlob = proposed.hex))
+            if (isAuthorized != null) checkManagedBinding(isAuthorized)
+            return draft
+        }
+        return if (isAuthorized == null) publishDraft() else database.withTransaction { publishDraft() }
     }
 
     private suspend fun stageBytes(scope: SessionScope.Persistent, opId: String, bytes: ByteArray): DraftRef {

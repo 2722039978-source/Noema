@@ -1,6 +1,6 @@
 # Noema · 原生 Android 架构
 
-**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。可用功能及实测范围见 [v0.1.4 发布说明](releases/v0.1.4.md)。
+**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。可用功能及实测范围见 [v0.1.6 发布说明](releases/v0.1.6.md)。
 
 | 施工问题 | 唯一规范来源 |
 |---|---|
@@ -8,6 +8,7 @@
 | 技能注册、授权判定、工具返回、卡片协议、远程 MCP | [技能与界面协议](SKILL_UI_CONTRACT.md) |
 | 数据身份、持久化、草稿、写回、冲突和撤销 | [Room 与 SAF](STORAGE_SAF_SPEC.md) |
 | 跨应用读屏、投屏、审批执行口和急停 | [CUA 安全规格](CUA_SAFETY_SPEC.md) |
+| 内置 Alpine、外部 SSH、工作区桥接和本地 stdio MCP | [Linux 环境规范](LINUX_VM_SPEC.md) |
 | Compose Token、交互、路由签名和可访问性 | [视觉与导航](DESIGN_TOKENS_COMPOSE.md) |
 
 Sol 从五阶段状态、运行事件与持久化端口开始接线。上层面向带会话范围的 `RunJournal<S>` 编程，`core-storage` 实现普通和临时两种端口。模型请求按来源、目的端点、正文摘要授权，厂商续传引用额外绑定轮次、模式及协议会话。 [状态与事件](../core-agent/src/main/kotlin/dev/noema/agent/AgentTurnState.kt) · [运行日志端口](../core-agent/src/main/kotlin/dev/noema/agent/RunJournal.kt) · [模型请求与流事件](../core-agent/src/main/kotlin/dev/noema/agent/LlmProviderClient.kt) · [推理强度](../core-agent/src/main/kotlin/dev/noema/agent/ReasoningEffort.kt)
@@ -31,9 +32,10 @@ Sol 从五阶段状态、运行事件与持久化端口开始接线。上层面�
 | `:toolpack-mcp` · Kotlin/JVM | `:core-skills` | 远程 HTTP/SSE 协议、工具清单与本地结果适配。只持有绑定到该服务器的请求端口。 |
 | `:design-system` · Android library | `:core-skills` | Token、无副作用卡片、可访问性语义。通过回调交还导航或用户动作。 |
 | `:toolpack-cua` · Android library | `:core-skills`、`:design-system`（视觉阶段接入） | 本地强制动作门、脱敏快照与悬浮窗状态。通过模块和 flavor 编译期隔离，与 app 同 UID、同进程。 |
-| `:app` · Android application | `:core-agent`、`:core-skills`、`:core-storage`、`:design-system`、`:toolpack-workspace`、`:toolpack-office`、`:toolpack-device`、`:toolpack-mcp`，仅 full 添加 `:toolpack-cua` | 唯一主应用组装点、导航、运行宿主、已认证 OkHttp、full 组装本地 CUA 能力，play 仅保留普通卡片协议。 |
+| `:toolpack-linux` · Android library | `:core-skills` | 内置 VM 生命周期、镜像核验、QMP、SSH/SFTP、Linux 参数契约和本地 stdio MCP。下载、工作区与凭据由 app 注入。 |
+| `:app` · Android application | `:core-agent`、`:core-skills`、`:core-storage`、`:design-system`、`:toolpack-workspace`、`:toolpack-office`、`:toolpack-device`、`:toolpack-mcp`，仅 Full 添加 `:toolpack-cua`、`:toolpack-linux` | 唯一主应用组装点、导航、运行宿主与凭据，Full 组装 CUA 和 Linux 能力，Play 保留共享卡片协议。 |
 
-两个 JVM 核心须在普通 JDK 上编译，禁止 Android 插件、android.jar、android.*、androidx.* 及传递平台 API。fullImplementation 是接入 CUA 的唯一依赖边。play 的编译/运行图、DEX、合并 Manifest 均须剔除 CUA 服务、控窗及投屏权限。两个 flavor 的 applicationId 相同，每次分发其一。full 的模块隔离不能提供操作系统权限沙箱，所有真实 Android 动作集中在最终门之后。参见 [Gradle 构建变体](https://developer.android.com/build/build-variants)。
+两个 JVM 核心须在普通 JDK 上编译，禁止 Android 插件、android.jar、android.*、androidx.* 及传递平台 API。`fullImplementation` 是 CUA 和 Linux 的唯一依赖边。Play 的编译图、运行图、DEX、合并 Manifest 和 APK 内容排除 CUA 与 Linux 的运行实现。两版的 applicationId 相同，每次分发其一。CUA 与 app 同 UID，所有 Android 动作集中在最终门之后。Linux 二进制另计压缩 APK 体积，Office 的 25 MiB 预算独立核验。 [Gradle 构建变体](https://developer.android.com/build/build-variants)
 
 ## 2. 所有者、协程与并发
 

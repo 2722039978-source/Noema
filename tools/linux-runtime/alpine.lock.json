@@ -1,0 +1,16 @@
+{
+  "version": "3.24.4",
+  "repository": "https://dl-cdn.alpinelinux.org/alpine/v3.24",
+  "minirootfs": {
+    "path": "releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz",
+    "sha256": "4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de",
+    "size": 4029843
+  },
+  "kernel": {
+    "path": "main/aarch64/linux-virt-6.18.66-r0.apk",
+    "sha256": "f611b27c9cc359419409febd3b7776bab726def96c5a881a41be214b546cc46e",
+    "size": 41825165,
+    "release": "6.18.66-0-virt",
+    "aportsCommit": "cfa92ed927ba48d42ec1ce699f131ac98046e4ad"
+  }
+}

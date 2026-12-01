@@ -7,6 +7,7 @@ import org.w3c.dom.Element
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.ZipFile
+import java.util.zip.ZipEntry
 import javax.xml.parsers.DocumentBuilderFactory
 
 plugins {
@@ -49,8 +50,8 @@ android {
         applicationId = "dev.noema.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.1.5"
+        versionCode = 7
+        versionName = "0.1.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "distribution"
@@ -123,6 +124,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.1")
     if (officeEnabled) implementation(project(":toolpack-office"))
     add("fullImplementation", project(":toolpack-cua"))
+    add("fullImplementation", project(":toolpack-linux"))
     testImplementation("junit:junit:4.13.2")
     add("testFullImplementation", "com.squareup.okhttp3:mockwebserver:4.12.1")
     add("testFullImplementation", "com.squareup.okhttp3:okhttp-tls:4.12.1")
@@ -137,11 +139,11 @@ dependencies {
 
 val verifyFlavorIsolation = tasks.register("verifyFlavorIsolation") {
     group = "verification"
-    description = "Build both debug APKs and check the CUA dependency, classes and manifest permissions."
+    description = "Build both debug APKs and verify CUA and Linux isolation."
 }
 val verifyReleaseFlavorIsolation = tasks.register("verifyReleaseFlavorIsolation") {
     group = "verification"
-    description = "Build both minified release APKs and check CUA isolation using their DEX and R8 mappings."
+    description = "Build both minified release APKs and check CUA and Linux DEX and R8 mappings."
 }
 
 val cuaComponents = mapOf(
@@ -153,6 +155,10 @@ val cuaComponents = mapOf(
 val cuaClassName = Regex(
     "dev\\.noema\\.(?:cua\\..+|app\\.(?!CuaAudit(?:Node|Display|ScreenKt)(?:\\\$.*)?$)Cua[^.]+)",
 )
+// The shared DeepLinkTarget.LinuxCenter wire marker has no implementation in Play.
+val linuxClassName = Regex("(?:dev\\.noema\\.(?:linux\\..+|app\\.(?:Linux|LocalMcp)[^.]+)|com\\.jcraft\\.jsch\\..+)")
+val linuxRuntime = rootProject.layout.projectDirectory.dir("toolpack-linux/src/main/jniLibs/arm64-v8a")
+val linuxRequired = providers.gradleProperty("noema.linux.requireBinaries").map(String::toBooleanStrict).orElse(false)
 val cuaManifestPermissions = setOf(
     "android.permission.SYSTEM_ALERT_WINDOW",
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
@@ -167,6 +173,11 @@ androidComponents.onVariants { variant ->
     }
     variant.sources.assets?.addGeneratedSourceDirectory(appLicense, BundleAppLicense::assetDirectory)
     val full = variant.productFlavors.any { it.second == "full" }
+    if (full) {
+        // Android executes the JNI-packaged QEMU program from nativeLibraryDir.
+        variant.packaging.jniLibs.useLegacyPackaging.set(true)
+        variant.packaging.jniLibs.keepDebugSymbols.add("**/arm64-v8a/lib*.so")
+    }
     val release = variant.buildType == "release"
     val apkDir = variant.artifacts.get(SingleArtifact.APK)
     val apkLoader = variant.artifacts.getBuiltArtifactsLoader()
@@ -184,6 +195,13 @@ androidComponents.onVariants { variant ->
                 val components = classpath.get().incoming.resolutionResult.allComponents.map { it.id }
                 val projects = components.filterIsInstance<ProjectComponentIdentifier>().map { it.projectPath }
                 check((":toolpack-cua" in projects) == full) { "Unexpected CUA dependency in " + classpath.name }
+                check((":toolpack-linux" in projects) == full) { "Unexpected Linux dependency in " + classpath.name }
+                val hasSsh = components.filterIsInstance<ModuleComponentIdentifier>().any {
+                    it.group == "com.github.mwiede" && it.module == "jsch"
+                }
+                check(if (full) hasSsh || classpath.name.endsWith("CompileClasspath") else !hasSsh) {
+                    "Unexpected SSH dependency in " + classpath.name
+                }
                 check((":toolpack-office" in projects) == officeEnabled) { "Unexpected Office dependency in " + classpath.name }
                 check(components.filterIsInstance<ModuleComponentIdentifier>().none {
                     it.group == "androidx.compose.material" && it.module.startsWith("material-icons-extended")
@@ -197,6 +215,9 @@ androidComponents.onVariants { variant ->
             val xml = factory.newDocumentBuilder().parse(manifestFile.get().asFile)
             val appElement = xml.getElementsByTagName("application").item(0) as Element
             check(appElement.getAttributeNS(androidNs, "allowBackup") == "false")
+            check(appElement.getAttributeNS(androidNs, "extractNativeLibs") == full.toString()) {
+                "$name: native extraction must match the Full runtime policy"
+            }
             val sdk = xml.getElementsByTagName("uses-sdk").item(0) as Element
             check(sdk.getAttributeNS(androidNs, "minSdkVersion") == "26")
             check(sdk.getAttributeNS(androidNs, "targetSdkVersion") == "36")
@@ -210,6 +231,9 @@ androidComponents.onVariants { variant ->
             }
             for (permission in cuaManifestPermissions) {
                 check((permission in permissions) == full) { "$name: unexpected $permission" }
+            }
+            check(("android.permission.ACCESS_NETWORK_STATE" in permissions) == full) {
+                "$name: unexpected Linux NAT DNS permission"
             }
             for ((shortName, tag) in cuaComponents) {
                 val element = manifestElements.singleOrNull {
@@ -241,6 +265,23 @@ androidComponents.onVariants { variant ->
                 check(zip.getEntry("assets/LICENSE") != null && zip.getEntry("assets/NOTICE") != null) {
                     "$name: APK is missing the license or third-party notices"
                 }
+                check((zip.getEntry("assets/noema-licenses/jsch-LICENSE.txt") != null) == full) {
+                    "$name: unexpected JSch license packaging"
+                }
+                val nativeNames = linuxRuntime.asFile.listFiles().orEmpty().filter { it.extension == "so" }.map { it.name }
+                for (binary in nativeNames + listOf("libqemu-system-aarch64.so", "libqemu-img.so")) {
+                    val entry = zip.getEntry("lib/arm64-v8a/$binary")
+                    if (!full) check(entry == null) { "$name: Linux runtime binary in Play: $binary" }
+                    else if (linuxRequired.get() || binary in nativeNames) {
+                        check(entry != null && entry.method == ZipEntry.DEFLATED) {
+                            "$name: $binary must be packaged for extraction"
+                        }
+                    }
+                }
+                val hasRuntimeMetadata = zip.getEntry("assets/noema-linux/termux-qemu-provenance.json") != null
+                check(if (full) !linuxRequired.get() || hasRuntimeMetadata else !hasRuntimeMetadata) {
+                    "$name: unexpected Linux runtime metadata"
+                }
                 zip.entries().asSequence().filter { it.name.matches(Regex("classes[0-9]*\\.dex")) }
                     .flatMap { entry -> zip.getInputStream(entry).use { readDexClassNames(it.readBytes()) }.asSequence() }
                     .toSet()
@@ -254,18 +295,29 @@ androidComponents.onVariants { variant ->
                         renamed.takeIf { it.isNotEmpty() && cuaClassName.matches(original) }
                     }.toSet()
             }.orEmpty()
+            val mappedLinux = mapping?.get()?.asFile?.useLines { lines ->
+                lines.filter { it.isNotEmpty() && !it[0].isWhitespace() && it.endsWith(':') }
+                    .filter { linuxClassName.matches(it.substringBefore(" -> ")) }
+                    .map { it.substringAfter(" -> ").dropLast(1) }.toSet()
+            }.orEmpty()
             if (full) {
                 check(cuaComponents.keys.all { "dev.noema.cua.$it" in dexClasses }) {
                     "$name: full APK is missing a CUA system component class"
                 }
                 check(!release || mappedCua.any(dexClasses::contains)) { "$name: R8 mapping has no surviving CUA class" }
+                check(if (release) mappedLinux.any(dexClasses::contains) else dexClasses.any(linuxClassName::matches)) {
+                    "$name: Full APK is missing the Linux runtime classes"
+                }
             } else {
                 check(mappedCua.isEmpty() && dexClasses.none(cuaClassName::matches)) {
                     "$name: Play contains CUA classes in DEX or the R8 input mapping"
                 }
+                check(mappedLinux.isEmpty() && dexClasses.none(linuxClassName::matches)) {
+                    "$name: Play contains Linux or local MCP classes in DEX or the R8 input mapping"
+                }
             }
-            logger.lifecycle("{} verified (SDK 26/36, allowBackup=false, CUA={}, Office={}, picker uses URI grants)",
-                apk.name, full, officeEnabled)
+            logger.lifecycle("{} verified (SDK 26/36, allowBackup=false, CUA={}, Linux={}, Office={}, picker uses URI grants)",
+                apk.name, full, full, officeEnabled)
         }
     }
     (if (release) verifyReleaseFlavorIsolation else verifyFlavorIsolation).configure { dependsOn(checkVariant) }

@@ -23,6 +23,33 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class AndroidCredentialStoreTest {
     @Test
+    fun sshSecretCannotBeReadThroughAnotherHostPortOrPurpose() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = AndroidCredentialStore(context)
+        val id = UUID.randomUUID().toString()
+        val binding = CredentialBinding.forSsh(id, "ssh.example", 22)
+        val secret = "P.dGVzdA==.".encodeToByteArray()
+        try {
+            when (val written = store.storeHardware(binding, secret)) {
+                is CredentialWrite.NeedsChoice ->
+                    assertTrue(store.chooseMemoryOnly(written.offer, secret) is CredentialWrite.Stored)
+                is CredentialWrite.Stored -> assertTrue(written.choice is KeyStorageChoice.HardwareProtected)
+                is CredentialWrite.Failed -> error("SSH vault write failed ${written.reason}")
+            }
+            val lease = requireNotNull(store.credentialFor(binding))
+            assertEquals(secret.decodeToString(), lease.secret)
+            assertNull(store.keyFor(CredentialBinding.forSsh(id, "ssh.example", 2222)))
+            assertNull(store.keyFor(CredentialBinding.forSsh(id, "other.example", 22)))
+            assertNull(store.keyFor(CredentialBinding.forMcp(id, URI("https://ssh.example"))))
+            assertTrue(store.remove(binding))
+            assertFalse(lease.isCurrent())
+        } finally {
+            secret.fill(0)
+            store.remove(binding)
+        }
+    }
+
+    @Test
     fun persistentVaultUsesHardwareOrRequiresAnExplicitScopedChoice() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = AndroidCredentialStore(context)

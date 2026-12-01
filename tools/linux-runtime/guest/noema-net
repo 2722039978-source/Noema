@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+interface=$1
+dhcp_pid=
+
+clear_network() {
+    if [ -n "$dhcp_pid" ]; then
+        kill "$dhcp_pid" 2>/dev/null || true
+        wait "$dhcp_pid" 2>/dev/null || true
+        dhcp_pid=
+    fi
+    ip -4 addr flush dev "$interface"
+    ip -4 route flush dev "$interface"
+    : > /etc/resolv.conf
+}
+
+trap 'clear_network; exit 0' TERM INT
+clear_network
+ip link set "$interface" up
+while :; do
+    if [ "$(cat "/sys/class/net/$interface/carrier")" = 1 ]; then
+        if [ -z "$dhcp_pid" ] || ! kill -0 "$dhcp_pid" 2>/dev/null; then
+            udhcpc -f -i "$interface" -s /usr/libexec/noema-dhcp &
+            dhcp_pid=$!
+        fi
+    elif [ -n "$dhcp_pid" ]; then
+        clear_network
+    fi
+    sleep 1
+done

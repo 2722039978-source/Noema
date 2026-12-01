@@ -17,3 +17,5 @@ signing.properties
 *.aab
 *.idsig
 release-dist/
+/toolpack-linux/src/main/jniLibs/arm64-v8a/
+/toolpack-linux/src/main/assets/noema-linux/

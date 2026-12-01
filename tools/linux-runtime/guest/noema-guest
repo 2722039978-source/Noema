@@ -1,0 +1,72 @@
+#!/sbin/openrc-run
+
+description="Noema workspace and key-only SSH"
+
+depend() {
+    need localmount
+    after modules
+}
+
+find_interface() {
+    for address in /sys/class/net/*/address; do
+        if [ "$(cat "$address")" = "$1" ]; then
+            interface=${address%/address}
+            basename "$interface"
+            return 0
+        fi
+    done
+    return 1
+}
+
+start() {
+    ebegin "Starting Noema guest SSH"
+    modprobe -q -a virtio_net af_packet || return 1
+    host_interface=$(find_interface 52:54:00:12:34:50) || return 1
+    network_interface=$(find_interface 52:54:00:12:34:51) || return 1
+    ip link set lo up || return 1
+    ip link set "$host_interface" up || return 1
+    ip addr replace 10.0.2.15/24 dev "$host_interface" || return 1
+    python3 /usr/libexec/noema-authorized-key.py || return 1
+
+    host_key=/etc/dropbear/noema_ecdsa_host_key
+    if [ ! -s "$host_key" ]; then
+        umask 077
+        key_temp="${host_key}.new"
+        rm -f "$key_temp"
+        dropbearkey -t ecdsa -s 256 -f "$key_temp" || return 1
+        mv -f "$key_temp" "$host_key" || return 1
+    fi
+    fingerprint=$(dropbearkey -y -f "$host_key" | awk '$1 == "Fingerprint:" {print $2}')
+    case "$fingerprint" in
+        SHA256:*) ;;
+        *) eend 1 "Invalid Dropbear host key fingerprint"; return 1 ;;
+    esac
+
+    if modprobe -q 9p && modprobe -q 9pnet_virtio && \
+        mount -t 9p -o trans=virtio,version=9p2000.L,cache=none workspace /workspace; then
+        printf '%s\n' 'NOEMA_WORKSPACE_9P=1' >/dev/console
+    fi
+
+    start-stop-daemon --start --background --make-pidfile --pidfile /run/noema-net.pid \
+        --exec /usr/libexec/noema-net -- "$network_interface" || return 1
+    /usr/sbin/dropbear -s -j -k -r "$host_key" -p 10.0.2.15:22 -P /run/noema-dropbear.pid || return 1
+    for check in 1 2 3 4 5; do
+        if ss -H -ltn 'sport = :22' | grep -Fq '10.0.2.15:22'; then
+            printf 'NOEMA_SSH_HOST_KEY_SHA256=%s\nNOEMA_GUEST_READY=1\n' "$fingerprint" >/dev/console
+            eend 0
+            return 0
+        fi
+        sleep 1
+    done
+    eend 1 "Dropbear did not listen on the host-only address"
+}
+
+stop() {
+    ebegin "Stopping Noema guest SSH"
+    start-stop-daemon --stop --retry TERM/5/KILL/2 --pidfile /run/noema-dropbear.pid
+    start-stop-daemon --stop --retry TERM/5/KILL/2 --pidfile /run/noema-net.pid
+    if mountpoint -q /workspace; then
+        umount /workspace
+    fi
+    eend 0
+}

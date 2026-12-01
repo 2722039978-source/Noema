@@ -11,6 +11,7 @@ sealed interface DeepLinkTarget {
     @Serializable @SerialName("Drawer") data object Drawer : DeepLinkTarget
 
     @Serializable @SerialName("CuaCenter") data object CuaCenter : DeepLinkTarget
+    @Serializable @SerialName("LinuxCenter") data object LinuxCenter : DeepLinkTarget
     @Serializable @SerialName("Library") data object Library : DeepLinkTarget
     @Serializable @SerialName("Workspaces") data object Workspaces : DeepLinkTarget
     @Serializable @SerialName("MemoryBlocks") data object MemoryBlocks : DeepLinkTarget

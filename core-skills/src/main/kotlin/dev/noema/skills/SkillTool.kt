@@ -51,6 +51,13 @@ interface ToolWorkspaceAccess<out S : SessionScope> {
         throw SecurityException("Workspace listing is unavailable in this session")
     suspend fun writeText(workspaceId: String, path: String, bytes: ByteArray, callId: String): ManagedWorkspaceWriteReceipt? =
         throw SecurityException("Workspace writing is unavailable in this session")
+    /** A null expected SHA means that the target must still be absent. */
+    suspend fun writeTextIfUnchanged(
+        workspaceId: String, path: String, bytes: ByteArray, callId: String, expectedSha256: String?,
+    ): ManagedWorkspaceWriteReceipt? = throw SecurityException("Conditional writes are unavailable in this session")
+    suspend fun stageIfUnchanged(
+        opId: String, target: WorkspaceFileRef, content: java.io.InputStream, expectedSha256: String,
+    ): ToolDraftRef? = throw SecurityException("Conditional drafts are unavailable in this session")
 }
 
 data class ModelResult(

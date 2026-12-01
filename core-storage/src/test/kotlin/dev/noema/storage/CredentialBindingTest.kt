@@ -10,6 +10,28 @@ import java.net.URI
 
 class CredentialBindingTest {
     @Test
+    fun sshSecretBindsToCanonicalProfileHostAndExplicitPort() {
+        val binding = CredentialBinding.forSsh("server", "SSH.Example.com", 22)
+        assertEquals(CredentialPurpose.SshSecret, binding.purpose)
+        assertEquals("ssh://ssh.example.com:22", binding.origin)
+        assertEquals(binding, CredentialBinding.forSsh("server", "ssh.example.com", 22))
+        assertEquals("ssh://[::1]:8022", CredentialBinding.forSsh("server", "::1", 8022).origin)
+        assertNotEquals(binding, CredentialBinding.forSsh("different", "ssh.example.com", 22))
+        assertNotEquals(binding, CredentialBinding.forSsh("server", "ssh.example.com", 2222))
+        assertNotEquals(binding, CredentialBinding.forMcp("server", URI("https://ssh.example.com")))
+    }
+
+    @Test
+    fun sshSecretRejectsAmbiguousAuthoritiesAndPorts() {
+        for (invalid in listOf("", "ssh://host", "user@host", "host/path", "host:22", "host%1", " host")) {
+            assertThrows(invalid, IllegalArgumentException::class.java) { CredentialBinding.forSsh("ssh", invalid, 22) }
+        }
+        for (invalid in listOf(0, -1, 65_536)) {
+            assertThrows(IllegalArgumentException::class.java) { CredentialBinding.forSsh("ssh", "host", invalid) }
+        }
+    }
+
+    @Test
     fun bindingUsesCanonicalOriginAndKeepsModelAndMcpCredentialsSeparate() {
         val endpoint = URI("HTTPS://API.Example.com:443/v1/chat")
         val profile = ModelProfile("profile-1", "revision-1", "chat", endpoint, LlmProtocol.OpenAiChat)

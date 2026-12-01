@@ -1,5 +1,28 @@
 Noema
 
+Full edition Linux runtime
+
+mwiede/jsch 2.28.8 (JSch fork)
+https://github.com/mwiede/jsch
+JSch copyright (c) 2002-2015 Atsuhiko Yamanaka, JCraft, Inc.
+BSD 3-Clause. The license accompanies Full in assets/noema-licenses/jsch-LICENSE.txt.
+
+QEMU and Android runtime libraries from the official Termux package repository.
+QEMU is distributed under GPL-2.0 with per-file exceptions. Exact package
+checksums, source recipes, dependency licenses, and runtime packaging changes
+are recorded in assets/noema-linux and tools/linux-runtime/termux-qemu.lock.json.
+https://www.qemu.org/
+https://github.com/termux/termux-packages
+https://packages.termux.dev/
+
+The optional Alpine guest uses official aarch64 Alpine packages, including
+the Linux kernel (GPL-2.0-only), Dropbear (MIT-style), and OpenSSH (BSD-style).
+The release's Alpine provenance records official package versions and sources.
+https://alpinelinux.org/
+https://gitlab.alpinelinux.org/alpine/aports
+https://matt.ucc.asn.au/dropbear/dropbear.html
+https://www.openssh.com/
+
 This distribution contains Kotlin adaptations of the following upstream works.
 
 Maestro (mobile-dev-inc/Maestro)

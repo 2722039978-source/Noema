@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 
 internal class AppFlavorHost(app: NoemaApplication, scope: CoroutineScope) {
     fun installSkills(registry: AppSkillRuntime) = Unit
+    fun onAppHidden() = Unit
     fun stopProjection() = Unit
     fun bindVisibleTurn(page: VisibleConversationPage, turn: SessionScope.Persistent, profile: ModelProfile?) = Unit
     fun abandonVisiblePage(page: VisibleConversationPage) = Unit

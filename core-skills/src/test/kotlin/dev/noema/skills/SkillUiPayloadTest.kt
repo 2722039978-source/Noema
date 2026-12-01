@@ -49,7 +49,8 @@ class SkillUiPayloadTest {
 
     @Test fun everyNavigationLevelSurvivesTypedSerializationIncludingLocalCommands() {
         val routes = listOf(DeepLinkTarget.Home, DeepLinkTarget.Chat("chat"), DeepLinkTarget.Drawer,
-            DeepLinkTarget.CuaCenter, DeepLinkTarget.Library, DeepLinkTarget.Workspaces, DeepLinkTarget.MemoryBlocks, DeepLinkTarget.Connections,
+            DeepLinkTarget.CuaCenter, DeepLinkTarget.LinuxCenter, DeepLinkTarget.Library, DeepLinkTarget.Workspaces,
+            DeepLinkTarget.MemoryBlocks, DeepLinkTarget.Connections,
             DeepLinkTarget.ArtifactPreview("artifact"), DeepLinkTarget.WorkspaceFiles("ws"),
             DeepLinkTarget.WorkspaceFiles("ws", "turn"), DeepLinkTarget.ModelDetail("profile"), DeepLinkTarget.CuaOverlay("session"),
             DeepLinkTarget.Diff("op"), DeepLinkTarget.TurnAudit("turn"), DeepLinkTarget.TurnAudit("turn", "call"),

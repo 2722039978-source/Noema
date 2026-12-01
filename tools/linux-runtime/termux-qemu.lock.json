@@ -1,0 +1,652 @@
+{
+  "schemaVersion": 1,
+  "architecture": "aarch64",
+  "repository": "https://packages.termux.dev/apt/termux-main/",
+  "index": {
+    "url": "https://packages.termux.dev/apt/termux-main/dists/stable/InRelease",
+    "snapshotDate": "2026-12-01T14:08:47Z",
+    "inReleaseSha256": "1dae48f289ccfb72a92a4eb8238a84504bda652b9308f22948dced70855e325e",
+    "packagesSha256": "d54c4a8749b4d8588f572241a30eca7a7641e85c99dbfe454594b3ea47e47633",
+    "contentsSha256": "393a465eafdee3928540a43fea348eac26c1a5dd76ce3490fee795dd7f1f83be",
+    "signingKeyFingerprint": "CC72CF8BA7DBFA0182877D045A897D96E57CF20C",
+    "signingKeySource": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/termux-keyring/termux-autobuilds.gpg"
+  },
+  "qemuSource": {
+    "version": "11.1.3",
+    "url": "https://download.qemu.org/qemu-11.1.3.tar.xz",
+    "sha256": "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22",
+    "termuxPatches": "https://github.com/termux/termux-packages/tree/b8afed142603404e1704bf7552316e2af568b243/packages/qemu-system-x86-64-headless"
+  },
+  "packages": {
+    "alsa-lib": {
+      "version": "1.2.16.1",
+      "path": "pool/main/a/alsa-lib/alsa-lib_1.2.16.1_aarch64.deb",
+      "size": 453056,
+      "sha256": "34d850de4cf6a832b638a125ac2b029a46697e7a44c66f88fb388486c93314a5",
+      "files": {
+        "libasound.so": "lib/libasound.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/alsa-lib/build.sh"
+    },
+    "argp": {
+      "version": "1.5.0-1",
+      "path": "pool/main/a/argp/argp_1.5.0-1_aarch64.deb",
+      "size": 21176,
+      "sha256": "4096bfb8cba379efc3699e94e1cee400e72c274d734b5c1ed5f274ec42003405",
+      "files": {
+        "libargp.so": "lib/libargp.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/argp/build.sh"
+    },
+    "dbus": {
+      "version": "1.16.4",
+      "path": "pool/main/d/dbus/dbus_1.16.4_aarch64.deb",
+      "size": 428248,
+      "sha256": "fff79b58f1a4d5819140ccd5b5d72bc157351285ababf0361229293a4fd69b82",
+      "files": {
+        "libdbus-1.so": "lib/libdbus-1.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/dbus/build.sh"
+    },
+    "dtc": {
+      "version": "1.8.1",
+      "path": "pool/main/d/dtc/dtc_1.8.1_aarch64.deb",
+      "size": 85696,
+      "sha256": "a428adaccdb5af0c53698178f915ef65d23010cf9bd98d2a4447b79dba22e20d",
+      "files": {
+        "libfdt.so": "lib/libfdt.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/dtc/build.sh"
+    },
+    "glib": {
+      "version": "2.90.2",
+      "path": "pool/main/g/glib/glib_2.90.2_aarch64.deb",
+      "size": 2572600,
+      "sha256": "22237d7b0df4e65a81c0bb68767ebec4fbf5769dbb2849217ecfd8bf25ed11f4",
+      "files": {
+        "libgio-2.0.so.0": "lib/libgio-2.0.so.0",
+        "libglib-2.0.so.0": "lib/libglib-2.0.so.0",
+        "libgmodule-2.0.so.0": "lib/libgmodule-2.0.so.0",
+        "libgobject-2.0.so.0": "lib/libgobject-2.0.so.0"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/glib/build.sh"
+    },
+    "gst-plugins-base": {
+      "version": "1.28.9",
+      "path": "pool/main/g/gst-plugins-base/gst-plugins-base_1.28.9_aarch64.deb",
+      "size": 1996404,
+      "sha256": "65598eb8ddb0edb2e8acd4254d0f4552c33caf34d12efad6ab7b4dd74343693c",
+      "files": {
+        "libgstallocators-1.0.so": "lib/libgstallocators-1.0.so",
+        "libgstapp-1.0.so": "lib/libgstapp-1.0.so",
+        "libgstvideo-1.0.so": "lib/libgstvideo-1.0.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/gst-plugins-base/build.sh"
+    },
+    "gstreamer": {
+      "version": "1.28.9",
+      "path": "pool/main/g/gstreamer/gstreamer_1.28.9_aarch64.deb",
+      "size": 1345360,
+      "sha256": "56ff63ba8b217c3859e5feac9831661cd7e7c7b999ee1b00c6cc898f02434f0a",
+      "files": {
+        "libgstbase-1.0.so": "lib/libgstbase-1.0.so",
+        "libgstreamer-1.0.so": "lib/libgstreamer-1.0.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/gstreamer/build.sh"
+    },
+    "jack2": {
+      "version": "1.9.22-2",
+      "path": "pool/main/j/jack2/jack2_1.9.22-2_aarch64.deb",
+      "size": 374516,
+      "sha256": "7dbdb39e94cfe52567fb86524de3303b03eb1707c82a81a1155482ccc8e9d2e8",
+      "files": {
+        "libjack.so.0": "lib/libjack.so.0"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/jack2/build.sh"
+    },
+    "libandroid-execinfo": {
+      "version": "0.1-3",
+      "path": "pool/main/liba/libandroid-execinfo/libandroid-execinfo_0.1-3_aarch64.deb",
+      "size": 14964,
+      "sha256": "725dd2c6da7fc96e860fcc928e18aa9fb0e85e0bdcaf4f8ce0f0654ca6860fc2",
+      "files": {
+        "libandroid-execinfo.so": "lib/libandroid-execinfo.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libandroid-execinfo/build.sh"
+    },
+    "libandroid-shmem": {
+      "version": "0.7",
+      "path": "pool/main/liba/libandroid-shmem/libandroid-shmem_0.7_aarch64.deb",
+      "size": 7216,
+      "sha256": "0da3a24d558b93c92bcf8d611e0826a99ff96e396b148e6cdf33b47c47c57ff6",
+      "files": {
+        "libandroid-shmem.so": "lib/libandroid-shmem.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libandroid-shmem/build.sh"
+    },
+    "libandroid-support": {
+      "version": "29-1",
+      "path": "pool/main/liba/libandroid-support/libandroid-support_29-1_aarch64.deb",
+      "size": 10880,
+      "sha256": "f2f145d6135ad4843ac9670153be3e3944dc1e6f1736d46d2306c28f2b86f517",
+      "files": {
+        "libandroid-support.so": "lib/libandroid-support.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libandroid-support/build.sh"
+    },
+    "libandroid-sysv-semaphore": {
+      "version": "0.1-1",
+      "path": "pool/main/liba/libandroid-sysv-semaphore/libandroid-sysv-semaphore_0.1-1_aarch64.deb",
+      "size": 3568,
+      "sha256": "c3369a92814690d56278d0455ae6df7bf2ad7678ae9543e86d1e3aa433937c69",
+      "files": {
+        "libandroid-sysv-semaphore.so": "lib/libandroid-sysv-semaphore.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libandroid-sysv-semaphore/build.sh"
+    },
+    "libbz2": {
+      "version": "1.0.8-8",
+      "path": "pool/main/libb/libbz2/libbz2_1.0.8-8_aarch64.deb",
+      "size": 26116,
+      "sha256": "4335d7f060650b0aabef545d1334c2f9f280223d5962e13c24a00ec934b794ba",
+      "files": {
+        "libbz2.so.1.0": "lib/libbz2.so.1.0"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libbz2/build.sh"
+    },
+    "libc++": {
+      "version": "30",
+      "path": "pool/main/libc/libc++/libc++_30_aarch64.deb",
+      "size": 341604,
+      "sha256": "53d0b84a7ba7459024257cb94d5b136fe13ef858567f65a8064b35950799f2ca",
+      "files": {
+        "libc++_shared.so": "lib/libc++_shared.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libc++/build.sh"
+    },
+    "libcurl": {
+      "version": "8.23.0",
+      "path": "pool/main/libc/libcurl/libcurl_8.23.0_aarch64.deb",
+      "size": 1043340,
+      "sha256": "2011bb9709261bb3d5ecaa6672faa333be14cf48ad4af37031e3e365309557ac",
+      "files": {
+        "libcurl.so": "lib/libcurl.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libcurl/build.sh"
+    },
+    "libdb": {
+      "version": "18.1.40-6",
+      "path": "pool/main/libd/libdb/libdb_18.1.40-6_aarch64.deb",
+      "size": 496988,
+      "sha256": "60bfb4e8bed834d334806f39aae27ffc11ab819f2da2f9abb7a3b2d37970a532",
+      "files": {
+        "libdb-18.1.so": "lib/libdb-18.1.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libdb/build.sh"
+    },
+    "libdw": {
+      "version": "0.197",
+      "path": "pool/main/libd/libdw/libdw_0.197_aarch64.deb",
+      "size": 216444,
+      "sha256": "6c25c05cbba67671238434306ca5e55444d29c9b425600a710618a189d4f9ebb",
+      "files": {
+        "libdw.so.1": "lib/libdw.so.1"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libelf/build.sh",
+      "licensePackage": "libelf"
+    },
+    "libelf": {
+      "version": "0.197",
+      "path": "pool/main/libe/libelf/libelf_0.197_aarch64.deb",
+      "size": 124228,
+      "sha256": "c47ee2eee8450274f22218307b31471b76113b2825d3c69a5fdc47180cd68c13",
+      "files": {
+        "libelf.so.1": "lib/libelf.so.1"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libelf/build.sh"
+    },
+    "libffi": {
+      "version": "3.8.2",
+      "path": "pool/main/libf/libffi/libffi_3.8.2_aarch64.deb",
+      "size": 36100,
+      "sha256": "24e32ef321a2c8969cece066422d94928b1062f8fb4ed44b2e3d55bd85903863",
+      "files": {
+        "libffi.so": "lib/libffi.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libffi/build.sh"
+    },
+    "libflac": {
+      "version": "1.5.0-1",
+      "path": "pool/main/libf/libflac/libflac_1.5.0-1_aarch64.deb",
+      "size": 202828,
+      "sha256": "d1d6fcac6fd6d15c36f34464cb01d5e2140e321d8448dfc396cd7eb1536b1f6c",
+      "files": {
+        "libFLAC.so": "lib/libFLAC.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libflac/build.sh"
+    },
+    "libgmp": {
+      "version": "6.3.0-2",
+      "path": "pool/main/libg/libgmp/libgmp_6.3.0-2_aarch64.deb",
+      "size": 328368,
+      "sha256": "5a3c1325638946ca212ddcb89bffb2c4459b4c90757d6e69f820e176534037fa",
+      "files": {
+        "libgmp.so": "lib/libgmp.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libgmp/build.sh"
+    },
+    "libgnutls": {
+      "version": "3.8.14",
+      "path": "pool/main/libg/libgnutls/libgnutls_3.8.14_aarch64.deb",
+      "size": 780168,
+      "sha256": "bbbf782408c4e006fab1267e75ad1f1380ecffba1075c830362566b2a6dd77f5",
+      "files": {
+        "libgnutls.so": "lib/libgnutls.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libgnutls/build.sh"
+    },
+    "libiconv": {
+      "version": "1.19.1",
+      "path": "pool/main/libi/libiconv/libiconv_1.19.1_aarch64.deb",
+      "size": 562252,
+      "sha256": "a1c6323eff4f660e16ae6f5832356444b3269c19a4f61146355a49e7c4be5ed1",
+      "files": {
+        "libiconv.so": "lib/libiconv.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libiconv/build.sh"
+    },
+    "libidn2": {
+      "version": "2.3.8-1",
+      "path": "pool/main/libi/libidn2/libidn2_2.3.8-1_aarch64.deb",
+      "size": 105308,
+      "sha256": "a450a1ba25759ebf78738484a3efee316c51a1fe7bafb0b01a68e2c058a91020",
+      "files": {
+        "libidn2.so": "lib/libidn2.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libidn2/build.sh"
+    },
+    "libjpeg-turbo": {
+      "version": "3.2.1",
+      "path": "pool/main/libj/libjpeg-turbo/libjpeg-turbo_3.2.1_aarch64.deb",
+      "size": 455972,
+      "sha256": "3e46721f2fbb10d5f53a45b99e2549d18a34ca3751aa4b704b3404fcdea5f8e7",
+      "files": {
+        "libjpeg.so.8": "lib/libjpeg.so.8"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libjpeg-turbo/build.sh"
+    },
+    "liblz4": {
+      "version": "1.11.1",
+      "path": "pool/main/libl/liblz4/liblz4_1.11.1_aarch64.deb",
+      "size": 93908,
+      "sha256": "314d1a014f74f667122afd5e6b5d7541fbb60fab9e28086382568f8140b523ed",
+      "files": {
+        "liblz4.so": "lib/liblz4.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/liblz4/build.sh"
+    },
+    "liblzma": {
+      "version": "5.8.4",
+      "path": "pool/main/libl/liblzma/liblzma_5.8.4_aarch64.deb",
+      "size": 194796,
+      "sha256": "44e95e6e60dddb3705e60a344a4f009a1085a210797342b721eaff41b44033c0",
+      "files": {
+        "liblzma.so.5": "lib/liblzma.so.5"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/liblzma/build.sh"
+    },
+    "liblzo": {
+      "version": "2.10-5",
+      "path": "pool/main/libl/liblzo/liblzo_2.10-5_aarch64.deb",
+      "size": 69560,
+      "sha256": "b8a6d232d592dcd6529589c817927cca3254f3ab40a85fce873d997ace7d1ca2",
+      "files": {
+        "liblzo2.so": "lib/liblzo2.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/liblzo/build.sh"
+    },
+    "libmp3lame": {
+      "version": "4.0-1",
+      "path": "pool/main/libm/libmp3lame/libmp3lame_4.0-1_aarch64.deb",
+      "size": 98588,
+      "sha256": "59f70ad8885578063bcbea3b11e74fb69e2416ca036b47aa255c1fa4f074565e",
+      "files": {
+        "libmp3lame.so": "lib/libmp3lame.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libmp3lame/build.sh"
+    },
+    "libmpg123": {
+      "version": "1.33.7",
+      "path": "pool/main/libm/libmpg123/libmpg123_1.33.7_aarch64.deb",
+      "size": 175116,
+      "sha256": "883b104faae53820b2e758363300ccf99e28f627a263d766af61ae07b73b07b3",
+      "files": {
+        "libmpg123.so": "lib/libmpg123.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libmpg123/build.sh"
+    },
+    "libnettle": {
+      "version": "4.0+really3.10.2",
+      "path": "pool/main/libn/libnettle/libnettle_4.0+really3.10.2_aarch64.deb",
+      "size": 405656,
+      "sha256": "f2d2a84083e66beab642e88496eb16976ccdb12d1278466e687f01431db8a5fb",
+      "files": {
+        "libhogweed.so.6": "lib/libhogweed.so.6",
+        "libnettle.so.8": "lib/libnettle.so.8"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libnettle/build.sh"
+    },
+    "libnghttp2": {
+      "version": "1.71.0",
+      "path": "pool/main/libn/libnghttp2/libnghttp2_1.71.0_aarch64.deb",
+      "size": 96396,
+      "sha256": "ae33e7b21e0636be8686b9b13a20e31267f047f69cb26b4befd70c9a9bae221e",
+      "files": {
+        "libnghttp2.so": "lib/libnghttp2.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libnghttp2/build.sh"
+    },
+    "libnghttp3": {
+      "version": "1.19.0",
+      "path": "pool/main/libn/libnghttp3/libnghttp3_1.19.0_aarch64.deb",
+      "size": 69948,
+      "sha256": "8bb6fa31f9281cd48047ec9a571cadf153538f5b38f0203ad7a4e221344b14a6",
+      "files": {
+        "libnghttp3.so": "lib/libnghttp3.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libnghttp3/build.sh"
+    },
+    "libngtcp2": {
+      "version": "1.26.0",
+      "path": "pool/main/libn/libngtcp2/libngtcp2_1.26.0_aarch64.deb",
+      "size": 175116,
+      "sha256": "8225ecde58104ef5aa234fa54a1bea5051a8a9ef2937e5ba996b3e8dda68c8eb",
+      "files": {
+        "libngtcp2.so": "lib/libngtcp2.so",
+        "libngtcp2_crypto_ossl.so": "lib/libngtcp2_crypto_ossl.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libngtcp2/build.sh"
+    },
+    "libogg": {
+      "version": "1.3.6-1",
+      "path": "pool/main/libo/libogg/libogg_1.3.6-1_aarch64.deb",
+      "size": 188636,
+      "sha256": "4f1700a532f251ad3600f44f88cd764f1f6b0542d3343391117944b47a92802d",
+      "files": {
+        "libogg.so": "lib/libogg.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libogg/build.sh"
+    },
+    "libopus": {
+      "version": "1.6.1",
+      "path": "pool/main/libo/libopus/libopus_1.6.1_aarch64.deb",
+      "size": 191480,
+      "sha256": "005a9335ce0ec0f510bbe6e0229c901d6f920cc375fcda56461e96cef70f8ff0",
+      "files": {
+        "libopus.so": "lib/libopus.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libopus/build.sh"
+    },
+    "liborc": {
+      "version": "0.4.44",
+      "path": "pool/main/libo/liborc/liborc_0.4.44_aarch64.deb",
+      "size": 284712,
+      "sha256": "dee3318c3ad68cc437d6808c3f88ae89b381f4dc3b81f818f5066274924e02d3",
+      "files": {
+        "liborc-0.4.so": "lib/liborc-0.4.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/liborc/build.sh"
+    },
+    "libpixman": {
+      "version": "0.46.4-1",
+      "path": "pool/main/libp/libpixman/libpixman_0.46.4-1_aarch64.deb",
+      "size": 157712,
+      "sha256": "364b8c82ff68f8513930e5d413459fb7c52eccc7ba75a97a8c5a38760eee8d33",
+      "files": {
+        "libpixman-1.so": "lib/libpixman-1.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libpixman/build.sh"
+    },
+    "libpng": {
+      "version": "1.6.59",
+      "path": "pool/main/libp/libpng/libpng_1.6.59_aarch64.deb",
+      "size": 195892,
+      "sha256": "32d61f0b1a60cf7283aa3a80e288737493df2c6b84c8c749606b77c94a10f2b2",
+      "files": {
+        "libpng16.so": "lib/libpng16.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libpng/build.sh"
+    },
+    "libsamplerate": {
+      "version": "0.2.2-4",
+      "path": "pool/main/libs/libsamplerate/libsamplerate_0.2.2-4_aarch64.deb",
+      "size": 973440,
+      "sha256": "521d46cc49557c00b2d5c107da1f86f0cdda8a3a3b84bd9958bd7fc52bec2dae",
+      "files": {
+        "libsamplerate.so": "lib/libsamplerate.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libsamplerate/build.sh"
+    },
+    "libsasl": {
+      "version": "2.1.28-3",
+      "path": "pool/main/libs/libsasl/libsasl_2.1.28-3_aarch64.deb",
+      "size": 95380,
+      "sha256": "66fcdac6fdd708534dc3df00f917fe24a1a99bde868b5085d93861e44ea6dd6e",
+      "files": {
+        "libsasl2.so": "lib/libsasl2.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libsasl/build.sh"
+    },
+    "libslirp": {
+      "version": "4.9.7",
+      "path": "pool/main/libs/libslirp/libslirp_4.9.7_aarch64.deb",
+      "size": 56168,
+      "sha256": "2dd2c214bcec7f1125fcd4040606e72768c38010ba87ed9c0365193616ba7ada",
+      "files": {
+        "libslirp.so": "lib/libslirp.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libslirp/build.sh"
+    },
+    "libsndfile": {
+      "version": "1.2.2-3",
+      "path": "pool/main/libs/libsndfile/libsndfile_1.2.2-3_aarch64.deb",
+      "size": 223576,
+      "sha256": "1e1fb77b14ec26f3ff6ded069e9ec816ab7535ae5d074122c6727b0f59d8aff3",
+      "files": {
+        "libsndfile.so": "lib/libsndfile.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libsndfile/build.sh"
+    },
+    "libspice-server": {
+      "version": "0.16.0-1",
+      "path": "pool/main/libs/libspice-server/libspice-server_0.16.0-1_aarch64.deb",
+      "size": 271672,
+      "sha256": "98efa86c8d382ee742eda5eb1d73b12d831a6a518a16a62f9d5d33a44508cdda",
+      "files": {
+        "libspice-server.so": "lib/libspice-server.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libspice-server/build.sh"
+    },
+    "libssh": {
+      "version": "0.12.2",
+      "path": "pool/main/libs/libssh/libssh_0.12.2_aarch64.deb",
+      "size": 234304,
+      "sha256": "05cfb1d6f70e9b316f1eac7a5ec9139f884e644d6d91e668e9ca49716aad8ff0",
+      "files": {
+        "libssh.so": "lib/libssh.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libssh/build.sh"
+    },
+    "libssh2": {
+      "version": "1.11.1-2",
+      "path": "pool/main/libs/libssh2/libssh2_1.11.1-2_aarch64.deb",
+      "size": 219220,
+      "sha256": "1add4e0a926b848814e7e2f1817ea28b123c54cabd5bbc4e5cfd65291cbad84e",
+      "files": {
+        "libssh2.so": "lib/libssh2.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libssh2/build.sh"
+    },
+    "libtasn1": {
+      "version": "4.21.0",
+      "path": "pool/main/libt/libtasn1/libtasn1_4.21.0_aarch64.deb",
+      "size": 101344,
+      "sha256": "1d02de3a7e5ef4ff7d893597091176b8ddf135f1ddfacff951f76c18711a7342",
+      "files": {
+        "libtasn1.so": "lib/libtasn1.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libtasn1/build.sh"
+    },
+    "libunistring": {
+      "version": "1.5",
+      "path": "pool/main/libu/libunistring/libunistring_1.5_aarch64.deb",
+      "size": 574056,
+      "sha256": "8853ca1421d6472046a0683d53084b26db1caa50a3aa2bf6422a1276c7dba69b",
+      "files": {
+        "libunistring.so": "lib/libunistring.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libunistring/build.sh"
+    },
+    "libusb": {
+      "version": "1.0.30",
+      "path": "pool/main/libu/libusb/libusb_1.0.30_aarch64.deb",
+      "size": 59824,
+      "sha256": "b8db930e478bf30e91a709da9ad2560b600a30ab2c0afd05d611b5d962a21b31",
+      "files": {
+        "libusb-1.0.so": "lib/libusb-1.0.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libusb/build.sh"
+    },
+    "libusbredir": {
+      "version": "0.15.0",
+      "path": "pool/main/libu/libusbredir/libusbredir_0.15.0_aarch64.deb",
+      "size": 35852,
+      "sha256": "30577db7759dbc165b82ed089426da192e4eb278ea204e1216fe34e386b705c3",
+      "files": {
+        "libusbredirparser.so": "lib/libusbredirparser.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libusbredir/build.sh"
+    },
+    "libvorbis": {
+      "version": "1.3.7-4",
+      "path": "pool/main/libv/libvorbis/libvorbis_1.3.7-4_aarch64.deb",
+      "size": 261740,
+      "sha256": "6bfd70c4b570b85594bd06116b75a6f8109ec58cbc123e938b630a6eefdedf4e",
+      "files": {
+        "libvorbis.so": "lib/libvorbis.so",
+        "libvorbisenc.so": "lib/libvorbisenc.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/libvorbis/build.sh"
+    },
+    "ncurses": {
+      "version": "6.6.20260307+really6.5.20250830",
+      "path": "pool/main/n/ncurses/ncurses_6.6.20260307+really6.5.20250830_aarch64.deb",
+      "size": 557792,
+      "sha256": "f44bbfdc3d42ec0217bffa978309390e59cea5a48a9a83226d4a496c42ad0b99",
+      "files": {
+        "libncursesw.so.6": "lib/libncursesw.so.6"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/ncurses/build.sh"
+    },
+    "openssl": {
+      "version": "1:3.6.5",
+      "path": "pool/main/o/openssl/openssl_1:3.6.5_aarch64.deb",
+      "size": 2482764,
+      "sha256": "a2fb7856875e63ef6b90442752e05974813372c3ca86d2513a78ea43c67a0f8b",
+      "files": {
+        "libcrypto.so.3": "lib/libcrypto.so.3",
+        "libssl.so.3": "lib/libssl.so.3"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/openssl/build.sh"
+    },
+    "p11-kit": {
+      "version": "0.26.6",
+      "path": "pool/main/p/p11-kit/p11-kit_0.26.6_aarch64.deb",
+      "size": 483852,
+      "sha256": "e6a305edbfcf6a907bd1f09bedbcbbb06ca7784116300bd297a769c971595424",
+      "files": {
+        "libp11-kit.so": "lib/libp11-kit.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/p11-kit/build.sh"
+    },
+    "pcre2": {
+      "version": "10.49",
+      "path": "pool/main/p/pcre2/pcre2_10.49_aarch64.deb",
+      "size": 1001320,
+      "sha256": "c27995e5f52b8ecc9b8b3e662eb08e49f82a18bfd3f34343936acc7b23964724",
+      "files": {
+        "libpcre2-8.so": "lib/libpcre2-8.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/pcre2/build.sh"
+    },
+    "pulseaudio": {
+      "version": "17.0-5",
+      "path": "pool/main/p/pulseaudio/pulseaudio_17.0-5_aarch64.deb",
+      "size": 848676,
+      "sha256": "4e110e32007fee5aaf67cfa2f35ae67c11ed53f45da857d0def426e2ca66f8c8",
+      "files": {
+        "libpulse.so": "lib/libpulse.so",
+        "libpulsecommon-17.0.so": "lib/libpulsecommon-17.0.so"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/pulseaudio/build.sh"
+    },
+    "qemu-common": {
+      "version": "1:11.1.3",
+      "path": "pool/main/q/qemu-common/qemu-common_1:11.1.3_aarch64.deb",
+      "size": 21130936,
+      "sha256": "4ec342d50d07a591911ec30e35b0edf61d0bc111a42fd881e53448123f807356",
+      "files": {},
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/qemu-system-x86-64-headless/build.sh"
+    },
+    "qemu-system-aarch64-headless": {
+      "version": "1:11.1.3",
+      "path": "pool/main/q/qemu-system-aarch64-headless/qemu-system-aarch64-headless_1:11.1.3_aarch64.deb",
+      "size": 3748512,
+      "sha256": "64d63f37884ee8ae07bf91e144b8d06955027ad69b339a4ecdd888d391bd8cd3",
+      "files": {
+        "qemu-system-aarch64": "bin/qemu-system-aarch64"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/qemu-system-x86-64-headless/build.sh",
+      "licensePackage": "qemu-common"
+    },
+    "qemu-utils": {
+      "version": "1:11.1.3",
+      "path": "pool/main/q/qemu-utils/qemu-utils_1:11.1.3_aarch64.deb",
+      "size": 976444,
+      "sha256": "eee9d6dd32dbf67628afb79cb9a93f90f5e48a569eaba7a290f973716cd45e64",
+      "files": {
+        "qemu-img": "bin/qemu-img"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/qemu-system-x86-64-headless/build.sh",
+      "licensePackage": "qemu-common"
+    },
+    "termux-licenses": {
+      "version": "2.2",
+      "path": "pool/main/t/termux-licenses/termux-licenses_2.2_all.deb",
+      "size": 52276,
+      "sha256": "a3265cd1cf7d04754f2fb683eaf5b21918263792fd714457127900c1d6d9bcd9",
+      "files": {},
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/termux-licenses/build.sh"
+    },
+    "zlib": {
+      "version": "1.4",
+      "path": "pool/main/z/zlib/zlib_1.4_aarch64.deb",
+      "size": 63780,
+      "sha256": "e3027565ae50bcd8ba5113c988b589754ae192c9cc3e6afbe3e4ed7c06b2598e",
+      "files": {
+        "libz.so.1": "lib/libz.so.1"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/zlib/build.sh"
+    },
+    "zstd": {
+      "version": "1.6.0",
+      "path": "pool/main/z/zstd/zstd_1.6.0_aarch64.deb",
+      "size": 321312,
+      "sha256": "c487af7d68664585cc5187330acc7a7a054614cb742fcbb1d8a62e214bb3368a",
+      "files": {
+        "libzstd.so.1": "lib/libzstd.so.1"
+      },
+      "recipe": "https://github.com/termux/termux-packages/blob/b8afed142603404e1704bf7552316e2af568b243/packages/zstd/build.sh"
+    }
+  }
+}

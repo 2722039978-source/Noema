@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    bound|renew)
+        # The only DHCP server is QEMU's opt-in slirp link, on its own subnet.
+        [ "${ip-}" = 10.0.3.15 ] && [ "${subnet-}" = 255.255.255.0 ] || exit 1
+        [ "${router-}" = 10.0.3.2 ] || exit 1
+        ip -4 addr replace "$ip/24" dev "$interface"
+        ip -4 route replace default via 10.0.3.2 dev "$interface"
+        printf '%s\n' 'nameserver 10.0.3.3' > /etc/resolv.conf
+        ;;
+    deconfig|nak)
+        ip -4 addr flush dev "$interface"
+        ip -4 route flush dev "$interface"
+        : > /etc/resolv.conf
+        ;;
+esac

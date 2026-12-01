@@ -58,7 +58,7 @@ data class WorkspaceArtifactParents(
     val modelInputs: List<String>,
 ) {
     init {
-        require(workspaceId.isNotBlank() && files.size <= 64)
+        require(workspaceId.isNotBlank() && files.size <= 256)
         require(files.all { it.file.workspaceId == workspaceId })
         require(modelInputs.none(String::isBlank))
     }

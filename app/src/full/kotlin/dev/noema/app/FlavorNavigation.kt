@@ -12,6 +12,7 @@ import dev.noema.cua.CuaRuntime
 @Composable
 internal fun FlavorDrawerItems(onOpen: (DeepLinkTarget) -> Unit) {
     DrawerItem("读屏与操控", DeepLinkTarget.CuaCenter, onOpen)
+    DrawerItem("Linux 环境", DeepLinkTarget.LinuxCenter, onOpen)
 }
 
 internal fun NavGraphBuilder.registerFlavorDestinations(
@@ -21,11 +22,14 @@ internal fun NavGraphBuilder.registerFlavorDestinations(
     composable<DeepLinkTarget.CuaCenter> {
         CuaCenterRoute(app, onBack, onOpen, currentCuaOrigin())
     }
+    composable<DeepLinkTarget.LinuxCenter> { LinuxCenterRoute(app, onBack) }
 }
 
 internal fun NavHostController.openFlavorDestination(target: DeepLinkTarget) {
-    if (target == DeepLinkTarget.CuaCenter) {
-        navigate(DeepLinkTarget.CuaCenter) { launchSingleTop = true }
+    when (target) {
+        DeepLinkTarget.CuaCenter -> navigate(DeepLinkTarget.CuaCenter) { launchSingleTop = true }
+        DeepLinkTarget.LinuxCenter -> navigate(DeepLinkTarget.LinuxCenter) { launchSingleTop = true }
+        else -> Unit
     }
 }
 

@@ -1,0 +1,168 @@
+name: Build Noema Linux runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing tag to build and attach to its Release, for example v0.1.6
+        type: string
+        required: false
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: noema-linux-runtime-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify checked-out source
+        id: source
+        env:
+          DISPATCH_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          tag=${DISPATCH_TAG:-${GITHUB_REF#refs/tags/}}
+          if [[ -n "$DISPATCH_TAG" || "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$tag" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]
+            [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$commit" ]]
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-utils openssh-client
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Fetch and verify Android QEMU
+        run: python -B tools/linux-runtime/fetch-termux-qemu.py
+      - name: Build Alpine release asset
+        run: bash tools/linux-runtime/build-alpine-image.sh
+      - name: Boot guest with 9p and SSH-only default networking
+        run: python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace 9p --check-egress
+      - name: Boot guest with SFTP fallback
+        run: python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace sftp
+      - name: Run Noema unit suites
+        run: >-
+          ./gradlew :core-skills:test :core-agent:test :core-storage:testDebugUnitTest
+          :toolpack-cua:testDebugUnitTest :toolpack-linux:testDebugUnitTest
+      - name: Require Linux runtime in the Full APK and verify flavor isolation
+        run: |
+          ./gradlew -Pnoema.linux.requireBinaries=true :app:verifyFlavorIsolation :app:lintFullDebug :app:lintPlayDebug
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/full/debug/*.apk)
+          [[ ${#apks[@]} -eq 1 ]]
+          python -B tools/linux-runtime/fetch-termux-qemu.py --verify-apk "${apks[0]}"
+      - name: Stage verified release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: noema-alpine-aarch64
+          path: |
+            build/linux-runtime/noema-alpine-aarch64.tar.gz
+            build/linux-runtime/noema-alpine-aarch64.tar.gz.sha256
+            build/linux-runtime/noema-alpine-aarch64.provenance.json
+          if-no-files-found: error
+          compression-level: 0
+
+  attach:
+    needs: build
+    if: needs.build.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+      VERIFIED_COMMIT: ${{ needs.build.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.build.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: noema-alpine-aarch64
+          path: release-files
+      - name: Attach verified files to the matching Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          cd release-files
+          sha256sum --check noema-alpine-aarch64.tar.gz.sha256
+          if ! release=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,assets 2>&1); then
+            if grep -qi '^release not found$' <<< "$release"; then
+              echo "::notice::Release $TAG is absent. Verified files are staged in this run's artifact."
+              exit 0
+            fi
+            echo "$release" >&2
+            exit 1
+          fi
+          [[ "$(jq -er '.tagName' <<< "$release")" == "$TAG" ]]
+          files=(noema-alpine-aarch64.tar.gz noema-alpine-aarch64.tar.gz.sha256 noema-alpine-aarch64.provenance.json)
+          existing_count=0
+          mismatch=0
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
+            existing=$(jq -r --arg name "$file" '.assets[] | select(.name == $name) | (.digest // "unknown")' <<< "$release")
+            if [[ -n "$existing" ]]; then
+              existing_count=$((existing_count + 1))
+              if [[ "$existing" != "$digest" ]]; then mismatch=1; fi
+            fi
+          done
+          if (( mismatch )); then
+            if (( existing_count != ${#files[@]} )); then
+              echo "::error::Release $TAG has a partial triplet with a conflicting digest. No files were uploaded."
+              exit 1
+            fi
+            mkdir published
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir published \
+              --pattern "${files[0]}" --pattern "${files[1]}" --pattern "${files[2]}"
+            for file in "${files[@]}"; do
+              expected=$(jq -er --arg name "$file" '.assets[] | select(.name == $name) | .digest' <<< "$release")
+              [[ "sha256:$(sha256sum "published/$file" | cut -d ' ' -f 1)" == "$expected" ]]
+            done
+            python3 -B ../tools/linux-runtime/smoke-alpine.py published --verify-only
+            archive_size=$(stat -c '%s' "published/${files[0]}")
+            archive_digest=$(sha256sum "published/${files[0]}" | cut -d ' ' -f 1)
+            jq -e --slurpfile staged "${files[2]}" --arg digest "$archive_digest" --argjson size "$archive_size" \
+              '.schemaVersion == 1 and .inputs == $staged[0].inputs and .releaseAsset == {size: $size, sha256: $digest}' \
+              "published/${files[2]}" > /dev/null
+            echo "Validated complete existing Alpine archive and provenance for Release $TAG."
+            exit 0
+          fi
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
+            existing=$(jq -r --arg name "$file" '.assets[] | select(.name == $name) | .digest' <<< "$release")
+            if [[ "$existing" == "$digest" ]]; then continue; fi
+            # Upload without replacement. On a race, verify the winner's digest before continuing.
+            if ! gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$file"; then
+              uploaded=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq ".assets[] | select(.name == \"$file\") | .digest")
+              [[ "$uploaded" == "$digest" ]]
+            fi
+          done
