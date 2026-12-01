@@ -73,13 +73,14 @@ v1 允许可选字段新增。未知可选字段忽略，不认识的 major/kind
 
 以 workspace.diff 为例，命中后才披露编辑 Schema，工具生成 opId 与基线。聊天先收到 CodeDiffSummary(Draft)。用户从 L4-1 核对红绿行，从 L3-2 请求发布，审批绑定同一 opId 与两份哈希。交付通过后更新同一卡片的 revision，并从 L4-2 展示回读值。冲突则更新为 Conflict，不显示“已写回”。
 
-### 五个 Toolpack 的产物约束
+### 各工具包的产物约束
 
 | 包 | 工作结果如何兑现 |
 |---|---|
 | workspace | `workspace.list` 返回目录树、相对路径和大小。读取及检索返回有界模型投影与可打开的 DeliverableFile。`workspace.write` 在会话绑定的自管根内按版本和 SHA 提交 UTF-8 文件。草稿、写回和撤销使用 CodeDiffSummary 与审计。自管根的免逐次确认开关授权本轮向选定模型回传，执行和出站时复查绑定。 |
 | memory | 普通会话可发现 `memory.list`、`memory.upsert`、`memory.delete`。读取只返回启用区块，可分页。保存及删除使用本机审批和 Room 事务。DeliverableFile 回执记录核验状态，记忆正文存于区块表并按来源策略发送给当前模型。 |
 | office | PPTX/DOCX/XLSX 各自生成 DeliverableFile。确有封面图片或源图表时可附 ImageGallery/VectorChart。包需通过三格式可编辑性和最终位置双重回读约束。 |
+| linux（Full） | `linux.exec`、`linux.python` 和 `linux.packages` 从已选 Linux 后端取回经核验的日志与文件，生成 DeliverableFile。回收的图片可生成 ImageGallery，有条件的文件写回和草稿使用 CodeDiffSummary。 |
 | device | 用所选账户/可写 calendarId，分别检查 READ_CALENDAR、WRITE_CALENDAR。新建需审批，收到事件 URI 后按 ID 重查标题、起止、时区、全天/重复规则。全天事件按 UTC 日界与排他结束日核对。更新和删除在已识别的 AOSP 系统 CalendarProvider2 使用单个不可 yield 的批次，条件包含已确认的事件原值、日历账户与访问级别、共享字段、空参与者集合和提醒定义行，并核对每个受影响行数。批次条件失效要求重新查询并审批，未知结果留待人工对账。无法确认批次能力、共享事件和重复例外在系统日历手动操作。删除后查询缺席，其他成功变更按 ID 回读。剪贴板须应用有焦点且用户明确触发。系统分享用前台 Sharesheet。两类操作以 DeliverableFile 记时间、操作和可确认状态，默认省略剪贴板正文和收件人。系统面板被打开只记 HandedToUser。 [Android Calendar Provider](https://developer.android.com/identity/providers/calendar-provider) · [AOSP 批次事务实现](https://android.googlesource.com/platform/packages/providers/CalendarProvider/+/d96b2bcc2b675b6e8eae54af31b51325ec73ce0a/src/com/android/providers/calendar/SQLiteContentProvider.java) · [剪贴板隐私](https://developer.android.com/privacy-and-security/risks/secure-clipboard-handling) |
 | mcp | 工具进入可调用注册表前必须有本地可验证的输出适配器。图片、数表、真实文件、变更等分别映射到上述类型。可读文本仅在技能声明要交付文稿时生成真实文本产物。缺少映射的工具在 L2-4 显示 UnsupportedOutput，禁止调用。任意 JSON 不能兜底贴进聊天或冒充文件回执。 |
 | cua | 每个预览/执行步骤发 CuaStepPreview，成功、拦截及人工接管保留区别。无效快照或拒绝读取以 SkillResult.Failure 结束，不合成截屏。 |
@@ -101,6 +102,10 @@ HTTPS 走系统选择的路由。代理需要认证或 TLS 校验失败时，设
 tools/call 前验证该修订 inputSchema，同一调用返回的 structuredContent/content 按 outputSchema（若有）及本地适配器再次验证。限制分页、嵌套深度、单次响应及媒体大小。首版候选每次发现最多 256 个工具、每调用结果上限 4 MiB。超额报 LimitExceeded。断流仅可安全重取清单/只读结果。远端写调用发出后无回执标 EffectUnknown 并暂停。关闭客户端连接不能证明服务端动作已撤回。 [MCP 工具定义](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
 
 桥接按可验证的数据形状复用适配器，不要求给每台服务器单独写 Kotlin。标准图片内容经 MIME/尺寸验证后取得本地 assetId，符合数表 Schema 的数据可建 VectorChart，真实文件字节回读后取得 artifactId。服务器自称“已改本地文件”“已写系统日历”或“CUA 已批准”不能生成这些本地回执。此类卡片必须关联相应本地包产生的 opId、事件回读或full 本地 CUA 步骤记录。
+
+### Full 本地 stdio MCP
+
+本地 Server 由用户在「Linux 环境」中配置，探测后按 `mcp.local.<serverId>.<tool>` 注册。普通持久会话按当前后端、工具签名和调用参数重新求值。联网和外部 SSH 调用逐次确认。控制消息通过 UTF-8 JSON-RPC 交换，合法文本写入回读校验过的 DeliverableFile。 [Linux 执行与卡片回收](LINUX_VM_SPEC.md#本地-stdio-mcp)
 
 ## 5. 协议验收
 

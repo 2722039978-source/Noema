@@ -1,6 +1,6 @@
 # Noema · 跨应用读屏与操控安全
 
-**v0.1.5 · 单 APK，minSdk 26、targetSdk 36。** Full 的操作范围由用户从前台普通对话选定，绑定解锁设备上的一个目标应用和一个对话。Play 在构建时移除整个 CUA 工具包。
+**v0.1.6 · 单 APK，minSdk 26、targetSdk 36。** Full 的操作范围由用户从前台普通对话选定，绑定解锁设备上的一个目标应用和一个对话。Play 在构建时移除整个 CUA 工具包。
 
 节点采集器只交付脱敏值。执行器在 full 模块用系统刚刚观察到的目标校验每个提案。悬浮窗显示状态与可执行动作分别建模。 [节点快照](../toolpack-cua/src/main/kotlin/dev/noema/cua/UiNodeSnapshot.kt) · [动作与最终拦截](../toolpack-cua/src/main/kotlin/dev/noema/cua/CuaSafetyInterceptor.kt) · [悬浮窗状态](../toolpack-cua/src/main/kotlin/dev/noema/cua/FloatingOverlayState.kt)
 

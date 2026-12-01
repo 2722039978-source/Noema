@@ -36,3 +36,9 @@ python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace sf
 运行时把 QCOW2 overlay 作为 `/dev/vda`，把 4096 字节的只读 SSH 公钥种子作为 `/dev/vdb`。Dropbear 只监听主机回环转发对应的 `10.0.2.15:22`。每个 overlay 持有自己的主机密钥，PIN 使用客体串口发出的 SHA-256 指纹。9p 设备标签为 `workspace`。无 9p 设备时，SSH 客户端可通过 SFTP 读写客体自己的 `/workspace`。外网网卡由 QMP 单独控制，默认断链，接通后才请求 `10.0.3.0/24` 的 DHCP 租约。
 
 Windows 可直接用 `python -B tools/linux-runtime/build-alpine.py`。QEMU 如未编译 `fsdev`，可运行 `--workspace sftp --check-egress` 测试。GitHub workflow 在 Linux 宿主运行 9p 与 SFTP 两种检查，并核对 Full APK 内的本机代码。工作流将三份发行文件保存为 `noema-alpine-aarch64` artifact。指定的 Git 标签已有同名 Release 时，工作流校验标签提交和现有文件散列。已经齐全的文件还会校验归档 manifest 和构建来源。
+
+工作流在默认分支注册后，可通过现有 Git 标签手动运行同一套检查。
+
+```powershell
+gh workflow run build-linux-runtime.yml --repo 2722039978-source/Noema --ref v0.1.6 -f release_tag=v0.1.6
+```

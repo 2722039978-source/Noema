@@ -17,7 +17,7 @@ Sol 从五阶段状态、运行事件与持久化端口开始接线。上层面�
 
 产品源码、构建脚本分别使用 Kotlin、Kotlin DSL。UI 使用 Compose Material 3，异步使用 Coroutines/Flow。每个发行 flavor 独立生成一个 APK，`minSdk=26`、`compileSdk=36`、`targetSdk=36`。POI、OkHttp、AndroidX 等二进制库是依赖，项目不维护 Java 业务源码。禁止 Node.js、Electron、Tauri、Cordis、WebView 壳和网页会话反代。[HTML 原型](prototypes/noema-app-v2.html) 供视觉参考，保存在文档目录。
 
-下表逐个列出消费模块及其**所有允许的直接项目依赖**。第三方库不在表内。工具包由应用显式注册。v0.1.0 的 full 和 play 均启用 Office。CUA 仅随 full 组装，play 可只读显示已有的脱敏 CUA 卡片。
+下表逐个列出消费模块及其**所有允许的直接项目依赖**。工具包由应用显式注册。Full 和 Play 默认启用 Office，Full 另外组装 CUA、Linux 和本地 stdio MCP。Play 可只读显示已有的脱敏 CUA 卡片以及通过共享卡片协议保存的 Linux 产物。
 
 已装配的包可逐个启停。禁用时原子移除新调用入口，撤销未消费许可，中止可取消的工作，已分发效果按原 callId 对账。重新启用时按当前版本重新注册，旧审批不能复用。
 

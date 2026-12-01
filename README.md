@@ -18,7 +18,7 @@ Noema 是用 Kotlin 和 Compose 开发的原生 Android Agent。带上自己的 
 
 ## 为什么是 Noema | Why Noema
 
-1. **自带模型，Key 可以进硬件保险箱。** 提供 DeepSeek、OpenAI (GPT) 和自定义 HTTPS 兼容中转，默认分别推荐 `deepseek-flash` 和 `gpt-5.4-mini` 两个官方模型。编辑同一服务的模型或预算时，留空可保留已有 Key。模型和 MCP 请求默认使用系统代理，模型 Key 只用于目标服务的 HTTPS 认证。可验证硬件保护时，Android Keystore 用 TEE 或 StrongBox 中的密钥加密存储，也可选择仅存内存。 [模型清单与连接测试](docs/ARCHITECTURE.md#4-模型sse-与连续推理强度)
+1. **自带模型，Key 可以进硬件保险箱。** 提供 DeepSeek、OpenAI (GPT) 和自定义 HTTPS 兼容中转，默认分别推荐 `deepseek-flash` 和 `gpt-5.4-mini` 两个官方模型。编辑同一服务的模型或预算时，留空可保留已有 Key。模型和远程 MCP 的 HTTPS 请求默认使用系统代理，模型 Key 只用于目标服务的认证。可验证硬件保护时，Android Keystore 用 TEE 或 StrongBox 中的密钥加密存储，也可选择仅存内存。 [模型清单与连接测试](docs/ARCHITECTURE.md#4-模型sse-与连续推理强度)
 2. **一根手指调推理。** 改一句话，拨轻一点。要理清长文，往右拉。输入框旁的 `⚡` 是常用入口，蓝紫星尘轨道从 0 到 1000 连续调节，界面显示 0–100% 和 Light、Standard、High、Ultra 四档。弹层可切模型、查看实际映射到的参数，收起即停止星尘绘制。
 3. **Office 在手机上生成，覆盖原件前停下来让你确认。** 模型给出内容后，端侧引擎离线生成并回读核验 DOCX、PPTX、XLSX。草稿可用 WPS 或 Office 打开、编辑和另存，具体兼容性以设备回归为准。Office 能力使正式 APK 增加约 1.5 MiB。自管工作区按版本和 SHA-256 写回与撤销。Android 文件选择器授权的 SAF 文件默认留草稿或另存，覆盖须备份原件、两次独立确认并校验 SHA-256，写完回读。
 4. **临时对话关掉就从 Noema 清除。** 例如只想推敲一段文字又不希望它进入历史。独立的 `FLAG_SECURE` 窗口阻止系统截录屏，关闭自动填充及 Noema 内的系统剪贴板读写，轮次数据只驻内存。兼容端点默认需要按配置版本和摘要显式授权，模型服务仍按其政策处理收到的请求。
@@ -48,7 +48,7 @@ Noema 是用 Kotlin 和 Compose 开发的原生 Android Agent。带上自己的 
 2. **试 Office** ·「做一张 Office 采购表格，保存为可编辑的 XLSX。列为物品、数量、单价，两行填写便签、3、8 和文件夹、2、12。」在普通对话中使用支持工具调用的模型。将 XLSX 换成 DOCX 或 PPTX，也可体验另外两种格式。
 3. **试工作区** · 在工作区胶囊挂载「我的工作区」，发「做一个包含待办和已完成两列的 index.html，保存到当前工作区」。从工作区打开该文件的「本地预览」，再发一条消息继续修改。
 4. **试 Full 读屏** · 先从普通对话进入「读屏与操控」，选应用、开启悬浮窗并确认看得到红键。返回该对话后发「打开选中的应用，读一下当前列表，向上滑一页后把看到的项目整理出来」。要保存文件，可先绑定「我的工作区」，再在同一请求里指定文件名。
-5. **试 Full Linux** · 从抽屉进入「Linux 环境」。ARM64 手机可校验下载 Alpine 镜像并启动，也可固定外部 SSH 主机指纹后连接。回到普通对话发「用 Linux Python 将 3、5、8 画成柱状图，把 PNG 作为卡片交付」。 [Linux 环境说明](docs/LINUX_VM_SPEC.md)
+5. **试 Full Linux** · 从抽屉进入「Linux 环境」。ARM64 手机可下载或导入 Alpine 镜像，校验后启动内置 VM。Full APK 已包含 QEMU，Alpine 镜像约 285 MiB，单独下载。使用外部 Linux 时，先比对并固定 SSH 主机指纹。回到普通对话发「用 Linux Python 将 3、5、8 画成柱状图，把 PNG 作为卡片交付」。 [Linux 环境说明](docs/LINUX_VM_SPEC.md) · [Alpine 镜像](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/noema-alpine-aarch64.tar.gz)
 
 ## 架构与安全 | Architecture & Safety
 

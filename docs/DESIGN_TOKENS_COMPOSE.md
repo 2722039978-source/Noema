@@ -81,6 +81,7 @@ L3-3 读取[厂商映射](ARCHITECTURE.md)中的 effective 值，例如 Standard
 | L2-3 授权工作区 | Workspaces | 列目录、真实授权和写能力，选择根进 L3-2。撤权即时反映到按钮。 |
 | L2-4 模型与远程 MCP | Connections | 厂商预设、当前模型及凭据状态。列表可一键切换或进入详情。远程 MCP 保留独立的连接设置。 |
 | L2-5 记忆区块 | MemoryBlocks | 列出启用状态、字数和更新时间。可新建、编辑、启用、停用和删除。 |
+| L2-6 Linux 环境 | LinuxCenter | Full 从普通对话的抽屉打开。管理内置 Alpine、外部 SSH 和本地 stdio MCP，查看运行诊断。 |
 | L3-1 PPT/文档与产物预览 | ArtifactPreview(artifactId) | 根据真实类型显示幻灯片、文档段落、表格工作表、图表数据表或文本回执。HTML 可在断网预览中执行页面内联代码，文本源代码支持行号和复制。如有 opId 可进 L4-1，本轮可进 L4-2。 |
 | L3-2 目录树与草稿队列 | WorkspaceFiles(workspaceId,turnId?=null) | 展示 SAF 权限、待写回、冲突与另存能力。点变更进 L4-1。批次与撤销进 L4-2。 |
 | L3-3 模型与推理参数 | ModelDetail(profileId) | 预设显示默认模型和 Key 输入。测试连接或跳过测试均可保存并启用。地址、手写模型 ID、预算、存储方式、工具、图片能力和临时端点授权在高级设置。 |
