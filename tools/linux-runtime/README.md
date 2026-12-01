@@ -37,8 +37,8 @@ python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace sf
 
 Windows 可直接用 `python -B tools/linux-runtime/build-alpine.py`。QEMU 如未编译 `fsdev`，可运行 `--workspace sftp --check-egress` 测试。GitHub workflow 在 Linux 宿主运行 9p 与 SFTP 两种检查，并核对 Full APK 内的本机代码。工作流将三份发行文件保存为 `noema-alpine-aarch64` artifact。指定的 Git 标签已有同名 Release 时，工作流校验标签提交和现有文件散列。已经齐全的文件还会校验归档 manifest 和构建来源。
 
-工作流在默认分支注册后，可通过现有 Git 标签手动运行同一套检查。
+工作流在 Ubuntu runner 上安装并校验 Google Android 命令行工具，使用 SDK Platform 36、Build Tools 36.0.0 和 JDK 21。从默认分支发起检查，输入的发布标签决定检出的源码。 [Android 命令行工具](https://developer.android.com/studio#command-line-tools-only)
 
 ```powershell
-gh workflow run build-linux-runtime.yml --repo 2722039978-source/Noema --ref v0.1.6 -f release_tag=v0.1.6
+gh workflow run build-linux-runtime.yml --repo 2722039978-source/Noema --ref main -f release_tag=v0.1.6
 ```

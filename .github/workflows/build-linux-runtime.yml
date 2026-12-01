@@ -52,11 +52,30 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Install build tools
+      - name: Install Linux guest tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-utils openssh-client
-          sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+          sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-utils openssh-client unzip
+      - name: Install Android SDK
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/noema-android-sdk"
+          archive="$RUNNER_TEMP/noema-android-tools.zip"
+          curl --fail --location --retry 3 --output "$archive" \
+            https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip
+          printf '%s  %s\n' '4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583' "$archive" | sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP/noema-android-tools"
+          mkdir -p "$sdk/cmdline-tools"
+          mv "$RUNNER_TEMP/noema-android-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          (
+            set +o pipefail
+            yes | "$manager" --sdk_root="$sdk" --licenses >/dev/null
+          )
+          "$manager" --sdk_root="$sdk" --install 'platforms;android-36' 'build-tools;36.0.0'
+          test -f "$sdk/platforms/android-36/android.jar"
+          test -x "$sdk/build-tools/36.0.0/aapt2"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
       - name: Fetch and verify Android QEMU
         run: python -B tools/linux-runtime/fetch-termux-qemu.py
       - name: Build Alpine release asset
