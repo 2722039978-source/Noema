@@ -78,15 +78,9 @@ jobs:
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
       - name: Fetch and verify Android QEMU
         run: python -B tools/linux-runtime/fetch-termux-qemu.py
-      - name: Build Alpine release asset
-        run: bash tools/linux-runtime/build-alpine-image.sh
-      - name: Boot guest with 9p and SSH-only default networking
-        run: python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace 9p --check-egress
-      - name: Boot guest with SFTP fallback
-        run: python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace sftp
       - name: Run Noema unit suites
         run: >-
-          ./gradlew :core-skills:test :core-agent:test :core-storage:testDebugUnitTest
+          ./gradlew --info :core-skills:test :core-agent:test :core-storage:testDebugUnitTest
           :toolpack-cua:testDebugUnitTest :toolpack-linux:testDebugUnitTest
       - name: Require Linux runtime in the Full APK and verify flavor isolation
         run: |
@@ -95,6 +89,12 @@ jobs:
           apks=(app/build/outputs/apk/full/debug/*.apk)
           [[ ${#apks[@]} -eq 1 ]]
           python -B tools/linux-runtime/fetch-termux-qemu.py --verify-apk "${apks[0]}"
+      - name: Build Alpine release asset
+        run: bash tools/linux-runtime/build-alpine-image.sh
+      - name: Boot guest with 9p and SSH-only default networking
+        run: python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace 9p --check-egress
+      - name: Boot guest with SFTP fallback
+        run: python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace sftp
       - name: Stage verified release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
