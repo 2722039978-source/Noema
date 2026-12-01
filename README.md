@@ -9,7 +9,7 @@
   <img alt="Kotlin + Compose" src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-735BF5">
   <img alt="Apache-2.0" src="https://img.shields.io/badge/License-Apache%202.0-1346C9">
   <img alt="Android 8.0–16" src="https://img.shields.io/badge/Android-8.0%E2%80%9316-22814B">
-  <img alt="Full 6.49 MiB, Play 6.38 MiB" src="https://img.shields.io/badge/APK-Full%206.49%20MiB%20%7C%20Play%206.38%20MiB-735BF5">
+  <img alt="Full 29.35 MiB, Play 6.43 MiB" src="https://img.shields.io/badge/APK-Full%2029.35%20MiB%20%7C%20Play%206.43%20MiB-735BF5">
 </p>
 
 Noema 是用 Kotlin 和 Compose 开发的原生 Android Agent。带上自己的 API Key，用一根手指调推理强度，把结果做成手机上的可编辑 Office 文件。Full 版还可以运行 Linux 命令、Python 和本地 stdio MCP Server，并在选定的手机应用里读屏和操作。
@@ -31,7 +31,7 @@ Noema 是用 Kotlin 和 Compose 开发的原生 Android Agent。带上自己的 
 | [Play](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/Noema-0.1.6-play-release.apk) | BYOK、临时对话、工作区、记忆区块、Office、远程 MCP | 试对话和文件产出，查看已有脱敏回执 |
 | [Full](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/Noema-0.1.6-full-release.apk) | 同上 | 运行内置 Alpine 或外部 SSH，使用本地 stdio MCP，或在用户选定的应用读屏和执行脚本 |
 
-1. **下载并校验。** 两版共用包名 `dev.noema.app`。将 APK 哈希与发布摘要对照，安装与覆盖升级前查看本版签名状态。 [发布说明](docs/releases/v0.1.6.md) · [SHA256SUMS.txt](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/SHA256SUMS.txt)
+1. **下载并校验。** 两版共用包名 `dev.noema.app`，任选其一。v0.1.6 沿用 v0.1.0–v0.1.5 的正式证书，满足同包名覆盖升级的签名与版本条件。安装前将 APK 哈希与发布摘要对照。 [发布说明](docs/releases/v0.1.6.md) · [SHA256SUMS.txt](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/SHA256SUMS.txt)
 
    ```powershell
    Get-FileHash -Algorithm SHA256 -Path .\Noema-0.1.6-*-release.apk
