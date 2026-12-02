@@ -49,7 +49,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private data class LinuxCenterAction(
-    val title: String, val detail: String, val perform: suspend () -> String,
+    val title: String, val detail: String, val perform: () -> Unit,
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -62,9 +62,11 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
     val storageError by environment.storageError.collectAsStateWithLifecycle()
     val status by environment.vm.status.collectAsStateWithLifecycle()
     val mcpStatus by mcp.status.collectAsStateWithLifecycle()
+    val download by environment.imageDownload.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var operation by remember { mutableStateOf<Job?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    var pageBusy by remember { mutableStateOf(false) }
+    val busy = pageBusy || download.busy
     var notice by remember { mutableStateOf("") }
     var showingSsh by remember(settings.activeProfileId) { mutableStateOf(settings.ssh != null) }
     var approvedAction by remember { mutableStateOf<LinuxCenterAction?>(null) }
@@ -78,8 +80,8 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
     var snapshotName by remember { mutableStateOf("") }
 
     fun perform(task: suspend () -> String) {
-        if (busy || !loaded) return
-        busy = true
+        if (pageBusy || environment.imageDownload.value.busy || !loaded) return
+        pageBusy = true
         notice = ""
         operation = scope.launch {
             try {
@@ -89,12 +91,12 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
             } catch (failure: Exception) {
                 notice = failure.message?.encodeToByteArray()?.linuxSummary(400) ?: "操作未完成"
             } finally {
-                busy = false
+                pageBusy = false
             }
         }
     }
     fun confirm(title: String, detail: String, task: suspend () -> String) {
-        approvedAction = LinuxCenterAction(title, detail, task)
+        approvedAction = LinuxCenterAction(title, detail) { perform(task) }
     }
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) confirm("安装 Alpine 镜像", "核验选定归档的清单、SHA-256 与架构后启用该镜像。") {
@@ -131,16 +133,19 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
             }
             Text("当前执行环境 ${target.label}", style = NoemaTypography.BodySmall)
             if (storageError) Text("无法读取 Linux 环境配置。请在此页重新保存配置。", color = NoemaColors.Danger)
-            if (notice.isNotBlank()) Text(notice, style = NoemaTypography.BodySmall)
-            if (busy) TextButton(onClick = { operation?.cancel() }) { Text("取消当前操作") }
+            val feedback = if (download.busy) download.message else notice.ifBlank { download.message }
+            if (feedback.isNotBlank()) Text(feedback, style = NoemaTypography.BodySmall)
+            if (busy) TextButton(onClick = {
+                if (download.busy) environment.cancelImageDownload() else operation?.cancel()
+            }) { Text("取消当前操作") }
 
             if (!showingSsh) {
                 LinuxVmPanel(status, settings, loaded && !busy,
                     onDownload = {
-                        confirm("下载 Alpine 镜像", "从 GitHub 下载 Noema v0.1.6 镜像并按发布摘要校验。") {
-                            val image = environment.downloadImage()
-                            environment.update { it }
-                            "已校验 Alpine ${image.version} · ${image.id.take(12)}"
+                        approvedAction = LinuxCenterAction("下载 Alpine 镜像",
+                            "沿用 Noema $LinuxImageReleaseTag 已验签的 Alpine 镜像。从 GitHub 下载后核对发布摘要。") {
+                            notice = ""
+                            environment.startImageDownload()
                         }
                     },
                     onImport = { import.launch(arrayOf("*/*")) },
@@ -148,13 +153,13 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
                     onStop = { perform { environment.vm.stop(); "内置虚拟机已停止" } },
                     onReset = {
                         confirm("重置 Alpine 环境", "清除当前镜像的覆盖盘、已安装的软件包、文件和磁盘快照。") {
-                            environment.vm.reset()
+                            environment.visibleOperation { environment.vm.reset() }
                             environment.update { it }
                             "已重置 Alpine 覆盖盘"
                         }
                     },
                     onConfigure = { memory, cpus -> perform {
-                        environment.vm.configure(memory, cpus)
+                        environment.visibleOperation { environment.vm.configure(memory, cpus) }
                         environment.update { it }
                         "已保存虚拟机资源设置"
                     } },
@@ -173,7 +178,7 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
                     },
                     onLog = { log = environment.vm.serialLog().ifBlank { "当前没有串口记录" } },
                     onSnapshots = { perform {
-                        snapshots = environment.vm.snapshots()
+                        snapshots = environment.visibleOperation { environment.vm.snapshots() }
                         "已读取当前镜像的磁盘快照"
                     } },
                     onTest = { command ->
@@ -241,9 +246,9 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
                             state?.tools?.takeIf(List<String>::isNotEmpty)?.let { Text(it.joinToString("\n"), style = NoemaTypography.BodySmall) }
                             state?.error?.let { Text(it, color = NoemaColors.Danger) }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                                TextButton(enabled = !busy && environment.usable() && environment.permits(settings, server.network), onClick = {
+                                TextButton(enabled = !busy && environment.usable() && settings.permitsNetwork(server.network), onClick = {
                                     confirm("启动并探测 MCP Server",
-                                        linuxTargetSummary(environment, settings, server.network, null) + "\n\n" + server.command) {
+                                        linuxTargetSummary(target, server.network, null) + "\n\n" + server.command) {
                                         mcp.probe(server)
                                         "已更新 MCP 工具列表"
                                     }
@@ -266,7 +271,7 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
         TrustedAlertDialog(challenge = item, onInvalidated = { approvedAction = null }, title = { Text(item.title) },
             text = { Text(item.detail, Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) },
             confirmButton = { trusted ->
-                TextButton(onClick = { trusted.approve { approvedAction = null; perform(item.perform) } }) { Text("确认") }
+                TextButton(onClick = { trusted.approve { approvedAction = null; item.perform() } }) { Text("确认") }
             },
             dismissButton = { trusted -> TextButton(onClick = trusted::invalidate) { Text("取消") } })
     }
@@ -312,7 +317,7 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
                         TextButton(onClick = {
                             snapshots = null
                             confirm("恢复磁盘快照", "停止 VM 并恢复到快照 $item。") {
-                                environment.vm.restoreSnapshot(item)
+                                environment.visibleOperation { environment.vm.restoreSnapshot(item) }
                                 environment.update { it }
                                 "已恢复快照 $item"
                             }
@@ -325,7 +330,10 @@ internal fun LinuxCenterRoute(app: NoemaApplication, onBack: () -> Unit) {
             confirmButton = { TextButton(enabled = snapshotName.isNotBlank() && status.phase == LinuxVmPhase.READY, onClick = {
                 val name = snapshotName
                 snapshots = null
-                perform { environment.vm.snapshot(name); "已创建磁盘快照 $name" }
+                perform {
+                    environment.visibleOperation { environment.vm.snapshot(name) }
+                    "已创建磁盘快照 $name"
+                }
             }) { Text("创建") } },
             dismissButton = { TextButton(onClick = { snapshots = null }) { Text("关闭") } },
         )

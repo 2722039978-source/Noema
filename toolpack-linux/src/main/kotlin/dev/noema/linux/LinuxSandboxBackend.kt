@@ -77,9 +77,10 @@ enum class LinuxTransportFailure {
     UnsupportedFileType,
     LimitExceeded,
     SftpRejected,
+    NoIpv4Dns,
 }
 
 class LinuxTransportException(
     val failure: LinuxTransportFailure,
     val effectUnknown: Boolean = false,
-) : IOException(failure.name)
+) : IOException(if (failure == LinuxTransportFailure.NoIpv4Dns) "当前网络没有可用的 IPv4 DNS，内置 Linux 无法联网" else failure.name)

@@ -20,13 +20,15 @@ import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+internal const val LinuxImageReleaseTag = "v0.1.6"
+private const val LinuxReleaseRepository = "2722039978-source/Noema"
 internal const val LinuxImageUrl =
-    "https://github.com/2722039978-source/Noema/releases/download/v0.1.6/noema-alpine-aarch64.tar.gz"
-private const val LinuxReleaseApi = "https://api.github.com/repos/2722039978-source/Noema/releases/tags/v0.1.6"
+    "https://github.com/$LinuxReleaseRepository/releases/download/$LinuxImageReleaseTag/noema-alpine-aarch64.tar.gz"
+private const val LinuxReleaseApi = "https://api.github.com/repos/$LinuxReleaseRepository/releases/tags/$LinuxImageReleaseTag"
 private val imageHttp = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
     .connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).callTimeout(10, TimeUnit.MINUTES).build()
 
-internal suspend fun LinuxEnvironment.downloadImage(): LinuxInstalledImage = visibleOperation {
+internal suspend fun LinuxEnvironment.downloadImage(): LinuxInstalledImage {
     val release = imageRequest(LinuxReleaseApi.toHttpUrl(), setOf("api.github.com")) { response ->
         val text = runInterruptible(Dispatchers.IO) {
             response.body?.byteStream()?.readLinuxBytes(256 * 1024)?.decodeToString(throwOnInvalidSequence = true)
@@ -42,8 +44,8 @@ internal suspend fun LinuxEnvironment.downloadImage(): LinuxInstalledImage = vis
         ?: throw IOException("GitHub 版本未提供镜像 SHA-256")
     val size = (asset["size"] as? JsonPrimitive)?.longOrNull?.takeIf { it in 1..(2L * 1024 * 1024 * 1024) }
         ?: throw IOException("镜像文件大小无效")
-    imageRequest(LinuxImageUrl.toHttpUrl(), setOf("github.com", "release-assets.githubusercontent.com",
-        "objects.githubusercontent.com")) { response ->
+    return imageRequest(LinuxImageUrl.toHttpUrl(), setOf("github.com", "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com", "github-releases.githubusercontent.com")) { response ->
         val body = response.body ?: throw IOException("镜像下载体为空")
         if (body.contentLength() != -1L && body.contentLength() != size) throw IOException("镜像大小与版本记录不符")
         body.byteStream().use { vm.installImage(it, digest) }

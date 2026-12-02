@@ -2,6 +2,8 @@ package dev.noema.linux
 
 import kotlinx.serialization.Serializable
 
+const val LINUX_PYTHON_MAX_CODE_BYTES = 32 * 1024
+
 sealed interface LinuxJob {
     val timeoutSec: Int
     val network: Boolean
@@ -33,7 +35,7 @@ data class LinuxPythonArgs(
     override val exportPaths: List<String> = emptyList(),
 ) : LinuxJob {
     init {
-        require(code.isNotBlank() && '\u0000' !in code && code.encodeToByteArray().size <= 4096)
+        require(code.isNotBlank() && '\u0000' !in code && code.encodeToByteArray().size <= LINUX_PYTHON_MAX_CODE_BYTES)
         require(arguments.size <= 24 && arguments.all { '\u0000' !in it && it.length <= 256 })
         validateJob()
     }

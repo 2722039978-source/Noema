@@ -15,6 +15,13 @@ class LinuxToolsTest {
         assertFalse(command.contains(request.code))
     }
 
+    @Test fun pythonLimitCountsUtf8Bytes() {
+        val code = "界".repeat(10_922) + "xy"
+        assertEquals(32_768, code.encodeToByteArray().size)
+        assertEquals(code, LinuxPythonArgs(code).code)
+        assertThrows(IllegalArgumentException::class.java) { LinuxPythonArgs(code + "z") }
+    }
+
     @Test fun packageActionsBoundApprovalAndRejectFlagsAndSources() {
         val list = LinuxPackagesArgs("list")
         assertFalse(list.network)

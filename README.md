@@ -9,12 +9,12 @@
   <img alt="Kotlin + Compose" src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-735BF5">
   <img alt="Apache-2.0" src="https://img.shields.io/badge/License-Apache%202.0-1346C9">
   <img alt="Android 8.0–16" src="https://img.shields.io/badge/Android-8.0%E2%80%9316-22814B">
-  <img alt="Full 29.35 MiB, Play 6.43 MiB" src="https://img.shields.io/badge/APK-Full%2029.35%20MiB%20%7C%20Play%206.43%20MiB-735BF5">
+  <img alt="Full 29.36 MiB, Play 6.44 MiB" src="https://img.shields.io/badge/APK-Full%2029.36%20MiB%20%7C%20Play%206.44%20MiB-735BF5">
 </p>
 
 Noema 是用 Kotlin 和 Compose 开发的原生 Android Agent。带上自己的 API Key，用一根手指调推理强度，把结果做成手机上的可编辑 Office 文件。Full 版还可以运行 Linux 命令、Python 和本地 stdio MCP Server，并在选定的手机应用里读屏和操作。
 
-**[Noema v0.1.6 公测](https://github.com/2722039978-source/Noema/releases/tag/v0.1.6)** · [下载与校验说明](docs/releases/v0.1.6.md)
+**[Noema v0.1.7 公测](https://github.com/2722039978-source/Noema/releases/tag/v0.1.7)** · [下载与校验说明](docs/releases/v0.1.7.md)
 
 ## 为什么是 Noema | Why Noema
 
@@ -28,16 +28,16 @@ Noema 是用 Kotlin 和 Compose 开发的原生 Android Agent。带上自己的 
 
 | 下载哪个 | 两版都有 | 适合你在做什么 |
 | --- | --- | --- |
-| [Play](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/Noema-0.1.6-play-release.apk) | BYOK、临时对话、工作区、记忆区块、Office、远程 MCP | 试对话和文件产出，查看已有脱敏回执 |
-| [Full](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/Noema-0.1.6-full-release.apk) | 同上 | 运行内置 Alpine 或外部 SSH，使用本地 stdio MCP，或在用户选定的应用读屏和执行脚本 |
+| [Play](https://github.com/2722039978-source/Noema/releases/download/v0.1.7/Noema-0.1.7-play-release.apk) | BYOK、临时对话、工作区、记忆区块、Office、远程 MCP | 试对话和文件产出，查看已有脱敏回执 |
+| [Full](https://github.com/2722039978-source/Noema/releases/download/v0.1.7/Noema-0.1.7-full-release.apk) | 同上 | 运行内置 Alpine 或外部 SSH，使用本地 stdio MCP，或在用户选定的应用读屏和执行脚本 |
 
-1. **下载并校验。** 两版共用包名 `dev.noema.app`，任选其一。v0.1.6 沿用 v0.1.0–v0.1.5 的正式证书，满足同包名覆盖升级的签名与版本条件。安装前将 APK 哈希与发布摘要对照。 [发布说明](docs/releases/v0.1.6.md) · [SHA256SUMS.txt](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/SHA256SUMS.txt)
+1. **下载并校验。** 两版共用包名 `dev.noema.app`，任选其一。v0.1.7 沿用 v0.1.6 的正式证书，满足从该版覆盖升级的签名与版本条件。安装前将 APK 哈希与发布摘要对照。 [发布说明](docs/releases/v0.1.7.md) · [SHA256SUMS.txt](https://github.com/2722039978-source/Noema/releases/download/v0.1.7/SHA256SUMS.txt)
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 -Path .\Noema-0.1.6-*-release.apk
+   Get-FileHash -Algorithm SHA256 -Path .\Noema-0.1.7-*-release.apk
    ```
 
-   macOS 或 Linux 可用 `shasum -a 256 Noema-0.1.6-*-release.apk`。
+   macOS 或 Linux 可用 `shasum -a 256 Noema-0.1.7-*-release.apk`。
 
 2. **接上自己的模型。** 点「立即配置模型」，选服务商、粘贴 API Key，再点「测试连接并启用」。可以切换应用复制 Key，也可跳过测试。自定义中转填写 HTTPS 地址后，可拉取模型清单。安全存储方式和预算在高级选项中调整，已有模型可从列表编辑或删除。
 3. **开始聊天或附图。** 输入框提供拍照、相册和 `⚡`。支持图片的模型每轮可接收最多 4 张，每张转码后不超过 4 MiB。点思考胶囊看本轮的模型 ID、目的域和实测耗时，从抽屉进入模型、产物库和工作区，从结果卡进入审计回执。
@@ -48,7 +48,7 @@ Noema 是用 Kotlin 和 Compose 开发的原生 Android Agent。带上自己的 
 2. **试 Office** ·「做一张 Office 采购表格，保存为可编辑的 XLSX。列为物品、数量、单价，两行填写便签、3、8 和文件夹、2、12。」在普通对话中使用支持工具调用的模型。将 XLSX 换成 DOCX 或 PPTX，也可体验另外两种格式。
 3. **试工作区** · 在工作区胶囊挂载「我的工作区」，发「做一个包含待办和已完成两列的 index.html，保存到当前工作区」。从工作区打开该文件的「本地预览」，再发一条消息继续修改。
 4. **试 Full 读屏** · 先从普通对话进入「读屏与操控」，选应用、开启悬浮窗并确认看得到红键。返回该对话后发「打开选中的应用，读一下当前列表，向上滑一页后把看到的项目整理出来」。要保存文件，可先绑定「我的工作区」，再在同一请求里指定文件名。
-5. **试 Full Linux** · 从抽屉进入「Linux 环境」。ARM64 手机可下载或导入 Alpine 镜像，校验后启动内置 VM。Full APK 已包含 QEMU，Alpine 镜像约 285 MiB，单独下载。使用外部 Linux 时，先比对并固定 SSH 主机指纹。回到普通对话发「用 Linux Python 将 3、5、8 画成柱状图，把 PNG 作为卡片交付」。 [Linux 环境说明](docs/LINUX_VM_SPEC.md) · [Alpine 镜像](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/noema-alpine-aarch64.tar.gz)
+5. **试 Full Linux** · 从抽屉进入「Linux 环境」。ARM64 手机可下载或导入 Alpine 镜像，校验后启动内置 VM。Full APK 已包含 QEMU，镜像沿用 v0.1.6 发布的已验签 Alpine 归档，约 285 MiB，单独下载。使用外部 Linux 时，先比对并固定 SSH 主机指纹。回到普通对话发「用 Linux Python 将 3、5、8 画成柱状图，把 PNG 作为卡片交付」。 [Linux 环境说明](docs/LINUX_VM_SPEC.md) · [v0.1.6 Alpine 镜像](https://github.com/2722039978-source/Noema/releases/download/v0.1.6/noema-alpine-aarch64.tar.gz)
 
 ## 架构与安全 | Architecture & Safety
 
@@ -90,12 +90,12 @@ Agent 先给模型技能索引，命中后才加载规则和 Schema。模型及 
 .\gradlew.bat :app:assembleFullRelease
 ```
 
-正式发布版本默认开启 R8 和资源裁剪。Full 发包先执行 `python tools/linux-runtime/fetch-termux-qemu.py`，构建时传入 `'-Pnoema.linux.requireBinaries=true'` 校验引擎。本地签名从受保护的位置注入 `NOEMA_SIGNING_STORE_FILE`、`NOEMA_SIGNING_STORE_PASSWORD`、`NOEMA_SIGNING_KEY_ALIAS`、`NOEMA_SIGNING_KEY_PASSWORD`。缺少签名配置时，Release 构建产出未签名 APK。 [工程纪律](AGENTS.md) · [运行时构建](tools/linux-runtime/README.md) · [v0.1.6 验收记录](docs/releases/v0.1.6.md)
+正式发布版本默认开启 R8 和资源裁剪。Full 发包先执行 `python tools/linux-runtime/fetch-termux-qemu.py`，构建时传入 `'-Pnoema.linux.requireBinaries=true'` 校验引擎。本地签名从受保护的位置注入 `NOEMA_SIGNING_STORE_FILE`、`NOEMA_SIGNING_STORE_PASSWORD`、`NOEMA_SIGNING_KEY_ALIAS`、`NOEMA_SIGNING_KEY_PASSWORD`。缺少签名配置时，Release 构建产出未签名 APK。 [工程纪律](AGENTS.md) · [运行时构建](tools/linux-runtime/README.md) · [v0.1.7 验收记录](docs/releases/v0.1.7.md)
 
 ### 许可与致谢
 
 Noema 源码采用 Apache-2.0。APK 随附许可文本及上游归属。感谢霞鹜文楷及其上游 Klee、JetBrains Mono、Apache POI、AndroidX、Kotlin 和 OkHttp 等项目。Noema UI Text 是霞鹜文楷子集，与 JetBrains Mono 一同按 SIL OFL 1.1 分发。 [Apache-2.0](LICENSE) · [移植源码与许可](NOTICE) · [字体许可与来源](design-system/src/main/assets/licenses/fonts/NOTICE.txt) · [Office 依赖与摘要](toolpack-office/build.gradle.kts)
 
-## v0.1.6 公测 | Preview
+## v0.1.7 公测 | Preview
 
-Full 加入内置 QEMU Alpine 与外部 SSH，两个后端共享 Linux 技能、工作区回收和本地 stdio MCP。联网、装包和外部 SSH 走本机逐次确认。 [提交体验 Issue](https://github.com/2722039978-source/Noema/issues/new) · [发布验收与校验值](docs/releases/v0.1.6.md)
+Full 的 Linux、SSH 和本地 MCP 可在同一轮继续请求下一步审批。前台服务就绪后，Linux 执行和镜像下载可在切后台时继续。`linux.python` 支持 32 KiB 的 UTF-8 脚本。联网、装包和外部 SSH 走本机逐次确认。 [提交体验 Issue](https://github.com/2722039978-source/Noema/issues/new) · [发布验收与校验值](docs/releases/v0.1.7.md)

@@ -12,7 +12,6 @@ import java.security.KeyPairGenerator
 import java.security.ProviderException
 import java.security.Signature
 import java.util.Base64
-import javax.security.auth.Destroyable
 import java.security.PrivateKey as JcaPrivateKey
 
 internal class QemuGuestIdentity private constructor(
@@ -72,7 +71,7 @@ private fun ed25519Blob(bytes: ByteArray): ByteArray = ByteBuffer.allocate(8 + E
     .putInt(ED25519_NAME.size).put(ED25519_NAME).putInt(bytes.size).put(bytes).array()
 
 private fun JcaPrivateKey.release() {
-    if (this is Destroyable) runCatching { destroy() }
+    runCatching { destroy() }
 }
 
 private class Ed25519Credentials(private var key: JcaPrivateKey?, private val blob: ByteArray) : SshCredentials({ true }) {

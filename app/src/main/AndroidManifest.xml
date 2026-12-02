@@ -40,7 +40,7 @@
             android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-initiated model and workspace Agent tasks with progress and immediate stop controls" />
+                android:value="User-initiated Agent tasks and verified downloads with progress and immediate stop controls" />
         </service>
         <receiver
             android:name=".TaskNotificationReceiver"

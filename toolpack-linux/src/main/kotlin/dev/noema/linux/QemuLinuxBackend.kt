@@ -5,6 +5,8 @@ import android.net.ConnectivityManager
 import android.net.Uri
 import java.io.File
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.io.InputStream
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
@@ -158,21 +160,28 @@ class QemuLinuxBackend(context: Context, private val scope: CoroutineScope) : Li
     ): T = serialized { lease ->
         if (!isCurrent()) throw LinuxTransportException(LinuxTransportFailure.CredentialsRevoked)
         val running = startLocked(lease)
-        if (network) refreshGuestDns(running.work)
-        lease.check()
-        if (!isCurrent()) throw LinuxTransportException(LinuxTransportFailure.CredentialsRevoked)
-        running.network.withLease(network, { up ->
-            mutableStatus.value = mutableStatus.value.copy(networkEnabled = up)
-        }, { failure -> failClosed(running, failure) }) {
-            connect(running, lease, isCurrent) { guest ->
-                if (network && guest.exec(WAIT_FOR_GUEST_NETWORK, 15).exitCode != 0) {
-                    throw IOException("Linux guest NAT did not obtain its network configuration")
+        try {
+            if (network) refreshGuestDns(running.work)
+            lease.check()
+            if (!isCurrent()) throw LinuxTransportException(LinuxTransportFailure.CredentialsRevoked)
+            running.network.withLease(network, { up ->
+                mutableStatus.value = mutableStatus.value.copy(networkEnabled = up)
+            }, { failure -> failClosed(running, failure) }) {
+                connect(running, lease, isCurrent) { guest ->
+                    if (network && guest.exec(WAIT_FOR_GUEST_NETWORK, 15).exitCode != 0) {
+                        throw IOException("Linux guest NAT did not obtain its network configuration")
+                    }
+                    val share = running.share?.takeIf { guest.exec(CHECK_WORKSPACE_MOUNT, 5).exitCode == 0 }
+                    mutableStatus.value = mutableStatus.value.copy(sharedWorkspaceMounted = share != null)
+                    action(object : LinuxGuestExecutor by guest {
+                        override val sharedWorkspaceRoot = share
+                    })
                 }
-                val share = running.share?.takeIf { guest.exec(CHECK_WORKSPACE_MOUNT, 5).exitCode == 0 }
-                mutableStatus.value = mutableStatus.value.copy(sharedWorkspaceMounted = share != null)
-                action(object : LinuxGuestExecutor by guest {
-                    override val sharedWorkspaceRoot = share
-                })
+            }
+        } finally {
+            if (vm === running && (!lease.current() || !isCurrent())) {
+                // Finish shutdown under the same lock, before a different task can acquire the guest.
+                withContext(NonCancellable) { runCatching { stopLocked(graceful = true) } }
             }
         }
     }
@@ -198,6 +207,7 @@ class QemuLinuxBackend(context: Context, private val scope: CoroutineScope) : Li
         val image = requireImage()
         mutableStatus.value = mutableStatus.value.copy(phase = LinuxVmPhase.STARTING, detail = null)
         try {
+            retireOrphanedLinuxRuntime(root, lease::check)
             store.verify(image, lease::check)
             val disk = QemuVmDisk(image, engine)
             val overlay = disk.prepare(lease::check)
@@ -405,8 +415,7 @@ class QemuLinuxBackend(context: Context, private val scope: CoroutineScope) : Li
     private fun refreshGuestDns(work: File) {
         val connectivity = app.getSystemService(ConnectivityManager::class.java)
         val addresses = connectivity?.activeNetwork?.let { connectivity.getLinkProperties(it)?.dnsServers }.orEmpty()
-        val resolvers = addresses.mapNotNull { it.hostAddress }.distinct().take(8)
-            .joinToString(separator = "") { "nameserver $it\n" }
+        val resolvers = guestIpv4Resolvers(addresses)
         work.resolve("resolv.conf").writeAtomically(resolvers.toByteArray(Charsets.US_ASCII))
     }
 
@@ -454,4 +463,12 @@ class QemuLinuxBackend(context: Context, private val scope: CoroutineScope) : Li
             exit 1
         """.trimIndent()
     }
+}
+
+internal fun guestIpv4Resolvers(addresses: List<InetAddress>): String {
+    val resolvers = addresses.filterIsInstance<Inet4Address>()
+        .filterNot { it.isAnyLocalAddress || it.isMulticastAddress }
+        .mapNotNull { it.hostAddress }.distinct().take(8)
+    if (resolvers.isEmpty()) throw LinuxTransportException(LinuxTransportFailure.NoIpv4Dns)
+    return resolvers.joinToString(separator = "") { "nameserver $it\n" }
 }

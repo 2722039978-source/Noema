@@ -5,7 +5,7 @@ import dev.noema.linux.LinuxMcpCallResult
 import dev.noema.linux.LinuxMcpTool
 import dev.noema.linux.LinuxStdioMcpClient
 import dev.noema.linux.LinuxTransportException
-import dev.noema.linux.linuxQuote
+import dev.noema.linux.LinuxTransportFailure
 import dev.noema.mcp.McpCallResult
 import dev.noema.mcp.McpContent
 import dev.noema.skills.ArtifactWriter
@@ -118,18 +118,18 @@ internal class LocalMcpRuntime(
                 action = "LocalStdioMcpCall",
                 verifyTarget = { _, _, owner ->
                     if (owner !is SessionScope.Persistent || !current(profile, config)) null
-                    else linuxTargetSummary(environment, config, profile.network, null) +
+                    else linuxTargetSummary(target, profile.network, null) +
                         "\nMCP ${profile.title} · ${tool.name}\n启动命令 ${profile.command.visibleControls()}\n配置 ${config.revision}"
                 },
-                osAvailable = { environment.usable() && current(profile, config) },
-                scopeAvailable = { it is SessionScope.Persistent },
+                osAvailable = { current(profile, config) },
+                scopeAvailable = { it is SessionScope.Persistent && environment.usable(it) },
                 confirm = true,
                 sharesWithExternalDestination = { _, _ -> !target.builtIn || profile.network },
                 indexWhenAvailable = true,
                 showCompleteArguments = true,
                 approvalTarget = { it.substringBeforeLast("\n配置 ") },
                 disclosure = ModelDisclosure.ConfirmForRequest,
-                resultPermitsOtherDestinations = false,
+                resultPermitsOtherDestinations = true,
                 externalDispatch = { invocation, operation ->
                     if (!invocation.isCurrent() || !invocation.revalidate()) linuxDenied()
                     else withContext(Invocation(invocation)) { operation() }
@@ -146,21 +146,21 @@ internal class LocalMcpRuntime(
     }
 
     private suspend fun call(item: Registration, arguments: JsonObject, context: ToolExecutionContext<*>): SkillResult {
-        if (context.scope !is SessionScope.Persistent) return linuxDenied()
+        val owner = context.scope as? SessionScope.Persistent ?: return linuxDenied()
         val boundary = currentCoroutineContext()[Invocation]?.boundary ?: return linuxDenied()
         val (profile, config, tool) = item
         fun current() = boundary.context == context && boundary.isCurrent() && current(profile, config)
         if (!current() || !boundary.revalidate()) return linuxDenied()
         var launched = false
         return try {
-            val result = withServer(profile, config, ::current, onStarted = { launched = true }) { client ->
+            val result = withServer(profile, config, ::current, owner, onStarted = { launched = true }) { client ->
                 val currentTool = client.discover().tools.singleOrNull { it.name == tool.name }
                 if (currentTool != tool || !current() || !boundary.revalidate()) return@withServer null
                 client.call(tool.name, arguments)
             } ?: return if (launched) localMcpUnknown() else linuxDenied()
             if (!current()) return localMcpUnknown()
             when (result) {
-                is LinuxMcpCallResult.Complete -> adapt(result, context)
+                is LinuxMcpCallResult.Complete -> adaptLocalMcpResult(artifacts, cards, result, context)
                 is LinuxMcpCallResult.Failed -> {
                     if (result.effect == ToolEffectState.EffectUnknown) localMcpUnknown()
                     else SkillResult.Failure(SkillFailureCode.Unavailable, "本地 MCP 调用未完成", result.effect)
@@ -170,44 +170,19 @@ internal class LocalMcpRuntime(
             throw cancelled
         } catch (failure: Exception) {
             if (launched || (failure as? LinuxTransportException)?.effectUnknown == true) localMcpUnknown()
-            else SkillResult.Failure(SkillFailureCode.Unavailable, "本地 MCP 连接或清单校验失败", ToolEffectState.NotDispatched)
-        }
-    }
-
-    private suspend fun adapt(result: LinuxMcpCallResult.Complete, context: ToolExecutionContext<*>): SkillResult {
-        val contents = result.content.mapNotNull { value ->
-            val item = value as? JsonObject ?: return@mapNotNull null
-            when (item.string("type")) {
-                "text" -> item.string("text")?.let { McpContent.Text(it) }
-                "image" -> item.string("mimeType")?.let { mime ->
-                    item.string("data")?.let { McpContent.Image(mime, it) }
-                }
-                "resource" -> (item["resource"] as? JsonObject)?.let { resource ->
-                    McpContent.Resource(resource.string("mimeType"), resource.string("text"), resource.string("blob"))
-                }
-                else -> null
-            }
-        }
-        val text = contents.filterIsInstance<McpContent.Text>().map { it.text }
-        val adapted = if (result.structuredContent != null || contents.any { it !is McpContent.Text }) {
-            cards.adapt(McpCallResult.Complete(result.structuredContent, contents), context) as? SkillResult.Success
-        } else null
-        val textResult = localMcpTextCard(artifacts, context, text.ifEmpty {
-            if (adapted == null) listOfNotNull(result.structuredContent?.toString()) else emptyList()
-        })
-        return when {
-            textResult == null -> adapted ?: localMcpUnknown()
-            adapted == null -> textResult
-            else -> textResult.copy(cards = textResult.cards + adapted.cards)
+            else SkillResult.Failure(SkillFailureCode.Unavailable,
+                if ((failure as? LinuxTransportException)?.failure == LinuxTransportFailure.NoIpv4Dns) requireNotNull(failure.message)
+                else "本地 MCP 连接或清单校验失败", ToolEffectState.NotDispatched)
         }
     }
 
     private suspend fun <T> withServer(
         profile: LocalMcpProfile, config: LinuxSettings, isCurrent: () -> Boolean,
+        owner: SessionScope.Persistent? = null,
         onStarted: () -> Unit = {},
         action: suspend (LinuxStdioMcpClient) -> T,
-    ): T = environment.withGuest(config, profile.network, isCurrent) { guest ->
-        val channel = guest.openStdio("exec bash -c " + linuxQuote(profile.command))
+    ): T = environment.withGuest(config, profile.network, isCurrent, owner) { guest ->
+        val channel = guest.openStdio(linuxShellCommand(profile.command, builtIn = config.ssh == null))
         onStarted()
         LinuxStdioMcpClient(channel).use { client ->
             try {
@@ -230,9 +205,45 @@ internal class LocalMcpRuntime(
 
     private fun current(profile: LocalMcpProfile, config: LinuxSettings) =
         config == environment.settings.value && profile in config.servers &&
-            profile.backendId == environment.target(config).id && environment.permits(config, profile.network)
+            profile.backendId == environment.target(config).id && config.permitsNetwork(profile.network)
 
     private fun pack(profile: LocalMcpProfile) = "mcp.local.${profile.id}"
+}
+
+internal suspend fun adaptLocalMcpResult(
+    artifacts: ArtifactWriter, cards: McpResultCards, result: LinuxMcpCallResult.Complete, context: ToolExecutionContext<*>,
+): SkillResult {
+    val contents = result.content.mapNotNull { value ->
+        val item = value as? JsonObject ?: return@mapNotNull null
+        when (item.string("type")) {
+            "text" -> item.string("text")?.let { McpContent.Text(it) }
+            "image" -> item.string("mimeType")?.let { mime ->
+                item.string("data")?.let { McpContent.Image(mime, it) }
+            }
+            "resource" -> (item["resource"] as? JsonObject)?.let { resource ->
+                McpContent.Resource(resource.string("mimeType"), resource.string("text"), resource.string("blob"))
+            }
+            else -> null
+        }
+    }
+    val text = contents.filterIsInstance<McpContent.Text>().map { it.text }
+    val adapted = if (result.structuredContent != null || contents.any { it !is McpContent.Text }) {
+        cards.adapt(McpCallResult.Complete(result.structuredContent, contents), context) as? SkillResult.Success
+    } else null
+    val textResult = localMcpTextCard(artifacts, context, text.ifEmpty {
+        if (adapted == null) listOfNotNull(result.structuredContent?.toString()) else emptyList()
+    })
+    return when {
+        textResult == null -> adapted ?: localMcpUnknown()
+        adapted == null -> textResult
+        else -> textResult.copy(
+            cards = textResult.cards + adapted.cards,
+            modelResult = textResult.modelResult.copy(
+                facts = textResult.modelResult.facts + "\n" + adapted.modelResult.facts,
+                sourceRefs = textResult.modelResult.sourceRefs + adapted.modelResult.sourceRefs,
+            ),
+        )
+    }
 }
 
 internal suspend fun localMcpTextCard(

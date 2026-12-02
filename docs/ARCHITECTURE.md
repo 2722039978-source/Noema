@@ -1,6 +1,6 @@
 # Noema · 原生 Android 架构
 
-**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。可用功能及实测范围见 [v0.1.6 发布说明](releases/v0.1.6.md)。
+**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。当前应用版本为 `0.1.7`，`versionCode=8`。签名 Release APK 的实测体积为 Full 29.36 MiB、Play 6.44 MiB。 [v0.1.7 发布说明](releases/v0.1.7.md)
 
 | 施工问题 | 唯一规范来源 |
 |---|---|
@@ -138,7 +138,7 @@ SSE 按 UTF-8 增量解码，支持 LF/CRLF/CR、BOM、多行 data 拼接、注�
 
 普通模型编辑窗口使用 `FLAG_SECURE`，正在填写的 Key 保留在编辑器内存中，允许切到其他应用复制再回来粘贴。同源编辑留空 Key 时复用已保存的绑定。写入新 Key 或迁移 HTTPS origin 时，先写入独立凭据绑定，再在 Room 事务提交配置与激活选择。事务未提交时保留原配置及其凭据，提交后清理旧绑定。模型列表提供删除入口，并清理该模型的凭据。硬件保护不可用时按现有可信确认流程选择存储方式。
 
-**前台宿主（D3）。** 从可见 Activity 的用户动作启动。API 26+ 建通知渠道并及时 startForeground。28+ 声明基础 FOREGROUND_SERVICE，34+ 声明实际服务类型和对应权限。用户启动的通用长任务使用有真实用途说明的 specialUse 与 FOREGROUND_SERVICE_SPECIAL_USE，Manifest 用 PROPERTY_SPECIAL_USE_FGS_SUBTYPE 描述用户可见的 Agent 任务，按分发渠道声明/审核。仅 full 在用户发起抓帧时单独取得 MediaProjection 同意并启用 mediaProjection FGS，退出捕获立即释放。Agent 运行宿主声明 specialUse，抓帧服务单独声明 mediaProjection。应用启动时注册 Activity 生命周期回调，并用宿主窗口的实时生命周期状态兜底。宿主可见时继续执行。宿主不可见且前台服务不可用时保存安全检查点，等待返回前台继续。不循环拉活、不在开机广播中启动任务。结束即取消常驻通知。 [前台服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types) · [Android 15 行为变化](https://developer.android.com/about/versions/15/behavior-changes-15)
+**前台宿主（D3）。** 从可见 Activity 的用户动作启动。API 26+ 建通知渠道并及时 startForeground。28+ 声明基础 FOREGROUND_SERVICE，34+ 声明实际服务类型和对应权限。用户启动的通用长任务使用有真实用途说明的 specialUse 与 FOREGROUND_SERVICE_SPECIAL_USE，Manifest 用 PROPERTY_SPECIAL_USE_FGS_SUBTYPE 描述用户可见的 Agent 任务和下载，按分发渠道声明及审核。仅 Full 在用户发起抓帧时单独取得 MediaProjection 同意并启用 mediaProjection FGS，退出捕获立即释放。应用启动时注册 Activity 生命周期回调，并用宿主窗口的实时生命周期状态兜底。宿主可见时继续执行。宿主不可见且前台服务不可用时，Agent 轮保存安全检查点，等待返回前台继续。Full 中的 Linux 对话操作核对轮次租约，确认后的 Alpine 镜像下载核对独立租约，服务就绪后可在后台继续。后台失去资格时取消活动操作。不循环拉活、不在开机广播中启动任务。结束即取消常驻通知。 [前台服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types) · [Linux 环境行为](LINUX_VM_SPEC.md)
 
 通知按阶段与已验证项显示进度，未知工作量显示不定进度。停止动作使用显式 immutable PendingIntent。RemoteInput 仅限普通轮，使用单用途显式 mutable PendingIntent（API 31+）、不可导出接收器、轮次/epoch/一次性 nonce，解锁后接受限长文本作为新输入排队。绝不解释成批准、恢复或改权限。临时轮通知只含通用状态和停止。13+ 请求 POST_NOTIFICATIONS。拒绝时 FGS 仍有系统通知义务，但通知栏快捷回复/停止可能不可见，CUA 启动条件另见安全规格。小米/HyperOS 的后台回收、悬浮窗授权、通知可见性纳入实机验收。 [通知权限](https://developer.android.com/develop/ui/compose/notifications/notification-permission) · [通知与快捷回复](https://developer.android.com/develop/ui/compose/notifications/create-notification)
 

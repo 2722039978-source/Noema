@@ -32,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.take
@@ -40,6 +41,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -56,6 +59,32 @@ class TaskForegroundHostDeviceTest {
 
     @Test fun firstAndSubsequentPrivateTurnsStreamInTheVisibleActivity() =
         verifyVisibleRounds(TemporaryChatActivity::class.java, temporary = true)
+
+    @Test fun confirmedOperationKeepsItsServiceAcrossRecreationAndCanBeStopped() = runBlocking {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val host = app.taskForeground
+            val operation = Job()
+            val lease = withContext(Dispatchers.Main) {
+                checkNotNull(host.startConfirmedOperation(operation, TaskNoticeStage.Downloading))
+            }
+            try {
+                withTimeout(5_000) { host.runningLease.first { it === lease } }
+                scenario.recreate()
+                scenario.moveToState(Lifecycle.State.CREATED)
+                assertSame(lease, host.runningLease.value)
+                assertTrue(operation.isActive)
+
+                withContext(Dispatchers.Main) { host.stopFromNotification(lease.id) }
+                assertTrue(operation.isCancelled)
+                assertNull(host.runningLease.value)
+            } finally {
+                withContext(Dispatchers.Main) {
+                    operation.cancel()
+                    host.finishOperation(lease)
+                }
+            }
+        }
+    }
 
     @Test fun aLateHostUsesResumedAndStartedLifecyclesWhenForegroundServiceIsUnavailable() = runBlocking {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->

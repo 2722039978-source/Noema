@@ -18,7 +18,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import dev.noema.design.NoemaColors
 import dev.noema.design.NoemaSpacing
 import dev.noema.storage.CredentialStatus
@@ -52,7 +51,6 @@ internal fun LinuxSshCredentialEditor(app: NoemaApplication, profile: LinuxSshPr
             secret = null
         }
         DisposableEffect(Unit) { onDispose { clear() } }
-        LifecycleResumeEffect(binding) { onPauseOrDispose { clear() } }
         LaunchedEffect(Unit) { status = store.status(binding) }
 
         suspend fun handle(result: CredentialWrite) {
@@ -138,6 +136,7 @@ internal fun LinuxSshCredentialEditor(app: NoemaApplication, profile: LinuxSshPr
         if (dialog == CredentialDialog.Entry) {
             val importing = selectedKey != null
             TrustedAlertDialog(challenge = selectedKey ?: binding, onInvalidated = ::clear, dismissEnabled = !busy,
+                retainOnBackground = true,
                 title = { Text(if (importing) "保存 SSH 私钥" else "保存 SSH 密码") },
                 text = { trusted ->
                     Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {

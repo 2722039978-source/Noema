@@ -50,7 +50,7 @@ class MainActivity : ComponentActivity() {
         val app = application as NoemaApplication
         if (app.foregroundActivity === this) {
             app.foregroundActivity = null
-            app.flavorHost.onAppHidden()
+            if (!isChangingConfigurations) app.flavorHost.onAppHidden()
         }
         super.onStop()
     }

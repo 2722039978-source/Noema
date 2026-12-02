@@ -1,5 +1,6 @@
 package dev.noema.app
 
+import dev.noema.agent.DenyReason
 import dev.noema.agent.LlmProtocol
 import dev.noema.agent.LocalPermissionEngine
 import dev.noema.agent.ModelDisclosure
@@ -8,10 +9,14 @@ import dev.noema.agent.ModelProfile
 import dev.noema.agent.PermissionDecision
 import dev.noema.agent.ProviderCall
 import dev.noema.agent.ToolPreparation
+import dev.noema.linux.LinuxExecArgs
 import dev.noema.linux.LinuxFileInfo
 import dev.noema.linux.LinuxFileType
+import dev.noema.linux.LinuxMcpCallResult
 import dev.noema.linux.LinuxSftpWorkspace
+import dev.noema.linux.LinuxTarget
 import dev.noema.linux.SshCredentials
+import dev.noema.linux.linuxQuote
 import dev.noema.skills.ArtifactWriter
 import dev.noema.skills.DiffStatus
 import dev.noema.skills.ExecutionGrantRef
@@ -35,7 +40,10 @@ import dev.noema.skills.WorkspaceTreeEntry
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -90,6 +98,51 @@ class LinuxIntegrationTest {
         assertTrue(LocalPermissionEngine(session::permissionFacts).evaluate(prepared.request, null) is PermissionDecision.Ask)
     }
 
+    @Test fun offlineExecResultCanRequestPackageInstallInTheSameTurn() = runBlocking {
+        val turn = LinuxTurn()
+        val resultRefs = turn.execOffline(setOf("user"))
+        val install = turn.prepare("linux.packages", "install", json("""{"action":"install","packages":["jq"]}"""),
+            resultRefs) as ToolPreparation.Valid
+        val decision = turn.engine.evaluate(install.request, null)
+        assertTrue(decision.toString(), decision is PermissionDecision.Ask)
+        assertTrue(turn.disclosure.canRequestExternalDisclosure(resultRefs))
+    }
+
+    @Test fun offlineExecResultWithProtectedScreenParentsCannotReachTheNetworkInTheSameTurn() = runBlocking {
+        val turn = LinuxTurn()
+        val protected = setOf("cua:snapshot", "ocr:result")
+        protected.forEach { turn.disclosure.register(it, ModelDisclosure.ConfirmForRequest, permitsOtherDestinations = false) }
+        val resultRefs = turn.execOffline(setOf("user") + protected)
+        assertTrue(turn.disclosure.revalidateSources(resultRefs))
+        assertFalse(turn.disclosure.canRequestExternalDisclosure(resultRefs))
+
+        val online = turn.prepare("linux.exec", "online", json("""{"command":"jq --version","network":true}"""),
+            resultRefs) as ToolPreparation.Valid
+        val decision = turn.engine.evaluate(online.request, null) as PermissionDecision.Deny
+        assertEquals(DenyReason.Privacy, decision.reason)
+    }
+
+    @Test fun pythonUsesTheFullScriptAndReviewBudgets() = runBlocking {
+        val turn = LinuxTurn()
+        fun python(code: String) = buildJsonObject { put("code", code); put("network", true) }
+        val codeBytes = 32 * 1024
+        val reviewBytes = 36 * 1024
+        val escapes = reviewBytes - python("x".repeat(codeBytes)).toString().encodeToByteArray().size
+        val atLimit = python("x".repeat(codeBytes - escapes) + "\n".repeat(escapes))
+        assertEquals(reviewBytes, atLimit.toString().encodeToByteArray().size)
+        val prepared = turn.prepare("linux.python", "large-script", atLimit, setOf("user"))
+        assertTrue(prepared.toString(), prepared is ToolPreparation.Valid)
+        val ask = turn.engine.evaluate((prepared as ToolPreparation.Valid).request, null) as PermissionDecision.Ask
+        assertTrue(ask.challenge.humanSummary.endsWith(atLimit.toString()))
+
+        for ((call, args) in listOf(
+            "unreviewable" to python("x".repeat(codeBytes - escapes - 1) + "\n".repeat(escapes + 1)),
+            "oversized" to python("界".repeat(codeBytes / 3 + 1)),
+        )) {
+            assertTrue(turn.prepare("linux.python", call, args, setOf("user")) is ToolPreparation.Invalid)
+        }
+    }
+
     @Test fun temporarySessionsHaveNoLinuxIndexOrTextArtifactSink() = runBlocking {
         val temporary = SessionScope.Ephemeral(owner.turn)
         val session = registry(linuxActionPolicy(true, false, false, true)) { "one" }
@@ -114,6 +167,28 @@ class LinuxIntegrationTest {
         assertEquals(PreviewKind.Text, file.previewKind)
         assertEquals(expected.linuxSha256(), file.sha256)
         assertTrue(result.modelResult.facts.contains(value))
+    }
+
+    @Test fun localMcpTextAndChartKeepBothModelReceipts() = runBlocking {
+        val writer = ArtifactWriter { _, name, mime, kind, bytes ->
+            SkillUiPayload.DeliverableFile("text-asset", name, mime, bytes.size.toLong(), bytes.linuxSha256(),
+                LocationState.Draft, Verification.Verified, kind)
+        }
+        val adapter = McpResultCards(writer) { _, _, _, _ -> error("No images expected") }
+        val reply = LinuxMcpCallResult.Complete(
+            Json.parseToJsonElement("""[{"type":"text","text":"One observation"}]""").jsonArray,
+            json("""{
+                "chartType":"Line","title":"Trend","xAxis":{"kind":"Number","label":"Time","unit":"s"},
+                "yAxis":{"kind":"Number","label":"Value","unit":"count"},
+                "series":[{"label":"One","points":[{"x":1,"y":20}]}],"accessibleSummary":"One observation"
+            }"""),
+        )
+        val result = adaptLocalMcpResult(writer, adapter, reply, execution(owner)) as SkillResult.Success
+        assertEquals(listOf(PayloadKind.DeliverableFile, PayloadKind.VectorChart), result.cards.map { it.kind })
+        val chart = result.cards.last().payload as SkillUiPayload.VectorChart
+        assertEquals(listOf("linux-result:text-asset", "mcp-result:${chart.artifactId}"), result.modelResult.sourceRefs)
+        assertTrue(result.modelResult.facts.contains("One observation"))
+        assertTrue(result.modelResult.facts.contains("远程数表已通过本机数据校验"))
     }
 
     @Test fun bridgeKeepsConflictAndProducesManagedDiffWithPerFileBaseline() = runBlocking {
@@ -169,6 +244,14 @@ class LinuxIntegrationTest {
         assertTrue(decodeLinuxSshSecret(encoded) { true } is SshCredentials.PrivateKey)
     }
 
+    @Test fun externalSshSelectsAnAvailableShellAndQuotesTheSameScriptForBoth() {
+        val script = "printf '%s\\n' \"a'b\""
+        val quoted = linuxQuote(script)
+        assertEquals("exec bash -c $quoted", linuxShellCommand(script, builtIn = true))
+        assertEquals("if command -v bash >/dev/null 2>&1; then exec bash -c $quoted; else exec sh -c $quoted; fi",
+            linuxShellCommand(script, builtIn = false))
+    }
+
     @Test fun ninePJobDetachesOnlyItsExportedTree() {
         val ws = "w-" + "a".repeat(32)
         val run = "run-" + "b".repeat(16)
@@ -181,6 +264,58 @@ class LinuxIntegrationTest {
         assertFalse(directory.exists())
         assertEquals("unrelated", keep.readText())
         assertTrue(LinuxWorkspaceBridge().detach9p(exchange, MemorySftp("/workspace/$ws"), run))
+    }
+
+    @Test fun topLevelFilesCanBeMaterializedWithoutCreatingSameNamedDirectories() = runBlocking {
+        val remote = MemorySftp()
+        val bytes = "input".encodeToByteArray()
+        val item = LinuxWorkspaceInput(WorkspaceFileRef("ws", "input.txt"), bytes, bytes.linuxSha256())
+        val snapshot = LinuxWorkspaceSnapshot(emptyList(), mapOf("input.txt" to item, "nested/input.txt" to item))
+
+        LinuxWorkspaceBridge().materialize(remote, "", snapshot) { }
+
+        assertArrayEquals(bytes, remote.read("input.txt", 100))
+        assertArrayEquals(bytes, remote.read("nested/input.txt", 100))
+        assertEquals(setOf("", "nested"), remote.entries.filterValues { it == LinuxFileType.Directory }.keys)
+    }
+
+    private inner class LinuxTurn {
+        private val config = LinuxSettings(allowOfflineExecution = true)
+        val disclosure = disclosure(owner)
+        private val runtime = AppSkillRuntime().apply {
+            installLinux({ config }, { LinuxTarget("builtin", "内置 Linux", "127.0.0.1", true, true) }, { true }) { job, context ->
+                val exec = job as LinuxExecArgs
+                assertFalse(exec.network)
+                assertEquals("command -v jq", exec.command)
+                val file = SkillUiPayload.DeliverableFile("offline-log", "执行日志.txt", "text/plain", 0, "0".repeat(64),
+                    LocationState.Draft, Verification.Verified, PreviewKind.Text)
+                linuxSuccess(context, listOf(file), file.artifactId, "jq is missing", history = "离线执行完成")
+            }
+        }
+        private val session = runtime.session(owner, "Linux", disclosure, emptySet(), null) { 1 }
+        val engine = LocalPermissionEngine(session::permissionFacts)
+
+        init { assertNotNull(session.systemMessage()) }
+
+        suspend fun prepare(id: String, call: String, args: JsonObject, refs: Set<String>): ToolPreparation {
+            if (session.tools().none { it.key.skillId == id }) {
+                val select = session.tools().single { it.key.skillId == "noema.select_skills" }
+                assertTrue(session.resolve(ProviderCall("select-$id", select.wireName, json("""{"ids":["$id"]}"""),
+                    setOf("user")), select, owner, 1) is ToolPreparation.Selection)
+            }
+            val tool = session.tools().single { it.key.skillId == id }
+            return session.resolve(ProviderCall(call, tool.wireName, args, refs), tool, owner, 1)
+        }
+
+        suspend fun execOffline(refs: Set<String>): Set<String> {
+            val prepared = prepare("linux.exec", "offline", json("""{"command":"command -v jq"}"""), refs)
+                as ToolPreparation.Valid
+            val grant = (engine.evaluate(prepared.request, null) as PermissionDecision.Allow).grant
+            assertTrue(engine.consumeTool(prepared.request, grant))
+            val result = prepared.execute(grant) as SkillResult.Success
+            assertEquals("jq is missing", result.modelResult.facts)
+            return result.modelResult.sourceRefs.toSet()
+        }
     }
 
     private data class Case(val builtIn: Boolean, val net: Boolean, val install: Boolean, val optIn: Boolean, val ask: Boolean)
@@ -221,6 +356,7 @@ class LinuxIntegrationTest {
             .mapNotNull { stat(it) }
         override suspend fun read(path: String, maxBytes: Int) = data.getValue(path).also { require(it.size <= maxBytes) }
         override suspend fun put(path: String, bytes: ByteArray) {
+            check(entries[path] != LinuxFileType.Directory) { "Cannot write a file over directory $path" }
             entries[path] = LinuxFileType.File
             data[path] = bytes.copyOf()
         }

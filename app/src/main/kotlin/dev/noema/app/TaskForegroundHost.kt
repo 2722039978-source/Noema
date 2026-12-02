@@ -11,19 +11,28 @@ import dev.noema.agent.CancelReason
 import dev.noema.agent.ModelProfile
 import dev.noema.agent.RunCoordinator
 import dev.noema.skills.SessionScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+internal class TaskServiceLease(val owner: SessionScope?) {
+    val id = UUID.randomUUID().toString()
+    var admitted = false
+}
+
 /** All lifecycle and notification commands enter on the main thread. */
 internal class TaskForegroundHost(
     private val app: NoemaApplication,
     private val scope: CoroutineScope,
     private val ownsInteractiveTurn: (SessionScope.Persistent) -> Boolean = { false },
-    private val startService: (Activity, String) -> Boolean = UserTaskForegroundService.Companion::startFromVisible,
+    private val startService: (Activity, String) -> Boolean = { activity, lease ->
+        UserTaskForegroundService.startFromVisible(activity, lease)
+    },
 ) : Application.ActivityLifecycleCallbacks {
     private class Task(
         val owner: SessionScope,
@@ -35,12 +44,11 @@ internal class TaskForegroundHost(
         val id = UUID.randomUUID().toString()
         val temporary = owner is SessionScope.Ephemeral
         val reply = if (temporary) null else NotificationInput(run.epoch, UUID.randomUUID().toString())
-        var foregroundId: String? = null
-        var serviceRequested = false
-        var serviceAdmitted = false
-        var serviceRunning = false
+        var foreground: TaskServiceLease? = null
         var waitingNotice = false
     }
+
+    private data class UserOperation(val lease: TaskServiceLease, val job: Job)
 
     private data class QueuedInput(
         val conversationId: String, val model: ModelProfile, val runtime: ConversationRuntime, val text: String,
@@ -52,6 +60,9 @@ internal class TaskForegroundHost(
     private val queued = linkedMapOf<String, QueuedInput>()
     private val mutableNotice = MutableStateFlow<TaskForegroundNotice?>(null)
     val notice = mutableNotice.asStateFlow()
+    private val mutableRunningLease = MutableStateFlow<TaskServiceLease?>(null)
+    val runningLease = mutableRunningLease.asStateFlow()
+    private var operation: UserOperation? = null
     private val mutableOpenRequest = MutableStateFlow<String?>(null)
     val openRequests = mutableOpenRequest.asStateFlow()
 
@@ -92,46 +103,75 @@ internal class TaskForegroundHost(
         }
 
         clearWaiting(task)
-        if (task.foregroundId != null && mutableNotice.value?.leaseId == task.foregroundId) {
+        if (task.foreground != null && mutableNotice.value?.leaseId == task.foreground?.id) {
             mutableNotice.value = task.notice(stage)
         } else if (task.canStartService && mutableNotice.value == null && task.run.isActive) {
             val activity = visibleOwner(task.temporary)
             if (activity != null) {
                 task.canStartService = false
-                task.serviceRequested = true
-                val leaseId = UUID.randomUUID().toString()
-                task.foregroundId = leaseId
+                val lease = TaskServiceLease(task.owner)
+                task.foreground = lease
                 task.reply?.refresh(UUID.randomUUID().toString())
                 mutableNotice.value = task.notice(stage)
-                if (!startService(activity, leaseId)) serviceLost(leaseId)
+                if (!startService(activity, lease.id)) serviceLost(lease.id)
             }
         }
         pauseIfUnhosted(task)
     }
 
+    /** The caller has just received a local confirmation from the Activity's focused dialog. */
+    fun startConfirmedOperation(job: Job, stage: TaskNoticeStage): TaskServiceLease? {
+        if (notice.value != null || !job.isActive) return null
+        val activity = visibleOwner(false) ?: return null
+        val lease = TaskServiceLease(owner = null)
+        operation = UserOperation(lease, job)
+        mutableNotice.value = TaskForegroundNotice(lease.id, epoch = -1, temporary = false, stage = stage)
+        if (!UserTaskForegroundService.startFromVisible(activity, lease.id, requireActivityFocus = false)) {
+            finishOperation(lease)
+            return null
+        }
+        return lease
+    }
+
+    fun finishOperation(lease: TaskServiceLease) {
+        if (operation?.lease !== lease) return
+        operation = null
+        retireLease(lease)
+    }
+
     fun admitService(leaseId: String): Boolean {
-        val task = taskForLease(leaseId) ?: return false
-        if (notice.value?.leaseId != leaseId || !task.serviceRequested || task.serviceAdmitted || !task.run.isActive) return false
-        task.serviceAdmitted = true
+        val lease = liveLease(leaseId) ?: return false
+        if (lease.admitted) return false
+        lease.admitted = true
         return true
     }
 
     fun serviceReady(leaseId: String): Boolean {
-        val task = taskForLease(leaseId) ?: return false
-        if (notice.value?.leaseId != leaseId || !task.serviceAdmitted || !task.run.isActive) return false
-        task.serviceRunning = true
+        val lease = liveLease(leaseId) ?: return false
+        if (!lease.admitted) return false
+        mutableRunningLease.value = lease
         return true
     }
 
     fun serviceLost(leaseId: String) {
+        operation?.takeIf { it.lease.id == leaseId }?.let { current ->
+            finishOperation(current.lease)
+            if (!hasVisibleOwner(false)) current.job.cancel(CancellationException("Foreground service lost"))
+            return
+        }
         val task = taskForLease(leaseId) ?: return
-        if (!task.serviceRequested && !task.serviceRunning) return
         retireForeground(task)
         pauseIfUnhosted(task)
     }
 
     fun stopFromNotification(leaseId: String) {
-        val task = taskForLease(leaseId)?.takeIf { notice.value?.leaseId == leaseId } ?: return
+        if (notice.value?.leaseId != leaseId) return
+        operation?.takeIf { it.lease.id == leaseId }?.let { current ->
+            current.job.cancel(CancellationException("User stopped the operation"))
+            finishOperation(current.lease)
+            return
+        }
+        val task = taskForLease(leaseId) ?: return
         task.run.stop(CancelReason.User)
         retireForeground(task)
     }
@@ -139,7 +179,7 @@ internal class TaskForegroundHost(
     fun openFromNotification(leaseId: String) {
         val task = tasks.values.firstOrNull {
             !it.temporary && ((it.id == leaseId && it.waitingNotice) ||
-                (it.foregroundId == leaseId && notice.value?.leaseId == leaseId))
+                (it.foreground?.id == leaseId && notice.value?.leaseId == leaseId))
         } ?: return
         mutableOpenRequest.value = task.owner.turn.conversationId
     }
@@ -158,7 +198,7 @@ internal class TaskForegroundHost(
 
     fun enqueueNotificationReply(leaseId: String, epoch: Long, nonce: String, text: String): Boolean {
         val task = taskForLease(leaseId)?.takeIf { notice.value?.leaseId == leaseId && !it.temporary &&
-            it.serviceRunning && it.run.isActive && it.run.epoch == epoch && !it.waitingNotice
+            it.hasService() && it.run.isActive && it.run.epoch == epoch && !it.waitingNotice
         } ?: return false
         if (app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false ||
             task.run.status.value.state.noticeStage() == null || task.reply?.accept(epoch, nonce, text) != true
@@ -186,11 +226,14 @@ internal class TaskForegroundHost(
     }
 
     private fun retireForeground(task: Task) {
-        if (notice.value?.leaseId == task.foregroundId) mutableNotice.value = null
-        task.foregroundId = null
-        task.serviceRequested = false
-        task.serviceAdmitted = false
-        task.serviceRunning = false
+        val lease = task.foreground ?: return
+        task.foreground = null
+        retireLease(lease)
+    }
+
+    private fun retireLease(lease: TaskServiceLease) {
+        mutableRunningLease.compareAndSet(lease, null)
+        if (notice.value?.leaseId == lease.id) mutableNotice.value = null
     }
 
     private fun deliverReadyInputs() {
@@ -208,10 +251,18 @@ internal class TaskForegroundHost(
     }
 
     private fun Task.notice(stage: TaskNoticeStage) = TaskForegroundNotice(
-        checkNotNull(foregroundId), run.epoch, temporary, stage, replyNonce = reply?.nonce,
+        checkNotNull(foreground).id, run.epoch, temporary, stage, replyNonce = reply?.nonce,
     )
 
-    private fun taskForLease(id: String) = tasks.values.firstOrNull { it.foregroundId == id }
+    private fun Task.hasService() = foreground?.let { runningLease.value === it } == true
+
+    private fun liveLease(id: String): TaskServiceLease? {
+        if (notice.value?.leaseId != id) return null
+        return operation?.takeIf { it.lease.id == id && it.job.isActive }?.lease
+            ?: taskForLease(id)?.takeIf { it.run.isActive }?.foreground
+    }
+
+    private fun taskForLease(id: String) = tasks.values.firstOrNull { it.foreground?.id == id }
     private fun visibleOwner(temporary: Boolean): Activity? =
         findOwner(temporary, resumed, Lifecycle.State.RESUMED)
 
@@ -226,7 +277,7 @@ internal class TaskForegroundHost(
     }
 
     private fun pauseIfUnhosted(task: Task) {
-        if (task.serviceRunning || hasVisibleOwner(task.temporary) || task.run.status.value.state.noticeStage() == null) return
+        if (task.hasService() || hasVisibleOwner(task.temporary) || task.run.status.value.state.noticeStage() == null) return
         if ((task.owner as? SessionScope.Persistent)?.let(ownsInteractiveTurn) == true) return
         task.run.pauseForBackground()
     }

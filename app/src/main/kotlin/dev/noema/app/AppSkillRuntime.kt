@@ -64,6 +64,7 @@ internal data class AppToolPolicy(
     val showCompleteArguments: Boolean = false,
     val indexWhenAvailable: Boolean = false,
     val approvalTarget: (String) -> String = { it },
+    val completeArgumentsMaxBytes: Int = 8 * 1024,
 )
 
 internal data class ExternalToolInvocation(
@@ -224,7 +225,7 @@ internal class AppSkillSession(
         if (policy.externalDispatch != null && !policy.showCompleteArguments && call.arguments.toString().length > 4_096) {
             return invalid("远程参数超过可完整审阅的长度")
         }
-        if (policy.showCompleteArguments && call.arguments.toString().encodeToByteArray().size > 8_192) {
+        if (policy.showCompleteArguments && call.arguments.toString().encodeToByteArray().size > policy.completeArgumentsMaxBytes) {
             return invalid("参数超过可完整审阅的长度")
         }
         val workspaceId = if (tool.key.skillId.isWorkspaceSkill()) call.arguments.string("workspaceId")?.takeIf(roots::contains)

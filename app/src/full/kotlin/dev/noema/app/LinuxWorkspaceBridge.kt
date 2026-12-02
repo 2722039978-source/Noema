@@ -91,7 +91,7 @@ internal class LinuxWorkspaceBridge {
             authorize()
             val target = under(directory, path)
             if (!local) {
-                remote.mkdirs(target.substringBeforeLast('/'))
+                target.substringBeforeLast('/', "").takeIf(String::isNotEmpty)?.let { remote.mkdirs(it) }
                 remote.put(target, item.bytes)
             }
             if (remote.read(target, item.bytes.size.coerceAtLeast(1)).linuxSha256() != item.sha256) {

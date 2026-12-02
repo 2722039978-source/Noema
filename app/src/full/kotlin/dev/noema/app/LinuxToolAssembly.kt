@@ -3,12 +3,15 @@ package dev.noema.app
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import dev.noema.agent.ModelDisclosure
+import dev.noema.linux.LINUX_PYTHON_MAX_CODE_BYTES
 import dev.noema.linux.LinuxExecArgs
 import dev.noema.linux.LinuxExecResult
 import dev.noema.linux.LinuxJob
 import dev.noema.linux.LinuxPackagesArgs
 import dev.noema.linux.LinuxPythonArgs
+import dev.noema.linux.LinuxTarget
 import dev.noema.linux.LinuxTransportException
+import dev.noema.linux.LinuxTransportFailure
 import dev.noema.linux.linuxQuote
 import dev.noema.skills.CardEnvelope
 import dev.noema.skills.GalleryImage
@@ -59,37 +62,45 @@ private class LinuxInvocation(val boundary: ExternalToolInvocation, val config: 
 }
 
 internal fun AppSkillRuntime.installLinux(environment: LinuxEnvironment, artifacts: PersistentArtifactRepository) {
-    val runner = LinuxToolRunner(environment, artifacts)
+    installLinux({ environment.settings.value }, environment::target, environment::usable,
+        LinuxToolRunner(environment, artifacts)::run)
+}
+
+internal fun AppSkillRuntime.installLinux(
+    settings: () -> LinuxSettings,
+    target: (LinuxSettings) -> LinuxTarget,
+    usable: (SessionScope.Persistent) -> Boolean,
+    run: suspend (LinuxJob, ToolExecutionContext<*>) -> SkillResult,
+) {
     fun policy(packages: Boolean): AppToolPolicy {
         fun network(args: JsonObject) = if (packages) args.string("action") == "install"
             else (args["network"] as? JsonPrimitive)?.booleanOrNull == true
         fun workspace(args: JsonObject, roots: Set<String>) =
             roots.singleOrNull()?.takeUnless { packages || (args["syncWorkspace"] as? JsonPrimitive)?.booleanOrNull == false }
         fun decision(args: JsonObject): LinuxActionPolicy {
-            val current = environment.settings.value
+            val current = settings()
             return linuxActionPolicy(current.ssh == null, network(args), packages && network(args),
                 current.allowOfflineExecution)
         }
         return AppToolPolicy(
             action = "LinuxExecute",
             verifyTarget = { args, roots, owner ->
-                val config = environment.settings.value
+                val config = settings()
                 val needsNetwork = network(args)
-                if (owner !is SessionScope.Persistent || !environment.permits(config, needsNetwork)) null
-                else linuxTargetSummary(environment, config, needsNetwork, workspace(args, roots)) + "\n配置 ${config.revision}"
+                if (owner !is SessionScope.Persistent || !config.permitsNetwork(needsNetwork)) null
+                else linuxTargetSummary(target(config), needsNetwork, workspace(args, roots)) + "\n配置 ${config.revision}"
             },
-            osAvailable = environment::usable,
-            scopeAvailable = { it is SessionScope.Persistent },
+            scopeAvailable = { it is SessionScope.Persistent && usable(it) },
             workspaceInput = ::workspace,
             sharesWithExternalDestination = { args, _ -> decision(args).external },
             allowsWithoutConfirmation = { args, _ -> decision(args).withoutConfirmation },
             disclosure = ModelDisclosure.ConfirmForRequest,
-            resultPermitsOtherDestinations = false,
+            resultPermitsOtherDestinations = true,
             showCompleteArguments = true,
             indexWhenAvailable = true,
             approvalTarget = { it.substringBeforeLast("\n配置 ") },
             externalDispatch = { invocation, operation ->
-                val config = environment.settings.value
+                val config = settings()
                 if (!invocation.isCurrent() || !invocation.revalidate()) linuxDenied()
                 else withContext(LinuxInvocation(invocation, config)) { operation() }
             },
@@ -102,23 +113,20 @@ internal fun AppSkillRuntime.installLinux(environment: LinuxEnvironment, artifac
             setOf("Linux", "终端", "bash", "git", "curl", "jq", "sqlite3", "gcc"), SkillEffect.Unknown, kinds, execSchema,
             "命令在当前 Linux 环境的工作目录执行。默认离线，联网需 network=true 和本机确认。" +
                 "默认同步已选工作区，相对路径导出用 exportPaths。读取实际退出码与输出，只有本机核验的文件和回写进入结果卡片。",
-            jobPolicy) { LinuxSkill(it, LinuxExecArgs.serializer(), runner) },
+            jobPolicy) { LinuxSkill(it, LinuxExecArgs.serializer(), run) },
         packSkill("linux", "linux.python", "运行 Linux Python", "执行 Python 脚本、处理数据并导出图表",
             setOf("Linux", "Python", "数据处理", "绘图", "CSV"), SkillEffect.Unknown, kinds, pythonSchema,
             "提交完整 Python 代码及可选 arguments 数组。代码通过临时文件执行。将输出写到相对路径后在 exportPaths 指定。",
-            jobPolicy) { LinuxSkill(it, LinuxPythonArgs.serializer(), runner) },
+            jobPolicy.copy(completeArgumentsMaxBytes = 36 * 1024)) { LinuxSkill(it, LinuxPythonArgs.serializer(), run) },
         packSkill("linux", "linux.packages", "管理 Linux 软件包", "列出或安装 Linux 系统包和 Python 包",
             setOf("Linux", "apk", "apt", "pip", "安装", "依赖"), SkillEffect.Unknown, setOf(PayloadKind.DeliverableFile),
             packageSchema, "manager=auto 检测 apk 或 apt。Python 包使用 manager=pip。" +
                 "install 只接收明确的软件包名，开启联网并逐次确认。list 使用本机软件包数据库。",
-            policy(packages = true)) { LinuxSkill(it, LinuxPackagesArgs.serializer(), runner) },
+            policy(packages = true)) { LinuxSkill(it, LinuxPackagesArgs.serializer(), run) },
     ))
 }
 
-internal fun linuxTargetSummary(
-    environment: LinuxEnvironment, config: LinuxSettings, network: Boolean, workspaceId: String?,
-): String = buildString {
-    val target = environment.target(config)
+internal fun linuxTargetSummary(target: LinuxTarget, network: Boolean, workspaceId: String?): String = buildString {
     append(target.label).append(" · ").append(target.endpoint)
     appendLine()
     append(when {
@@ -132,9 +140,10 @@ internal fun linuxTargetSummary(
 }
 
 private class LinuxSkill<A : LinuxJob>(
-    override val key: SkillKey, override val arguments: KSerializer<A>, private val runner: LinuxToolRunner,
+    override val key: SkillKey, override val arguments: KSerializer<A>,
+    private val run: suspend (LinuxJob, ToolExecutionContext<*>) -> SkillResult,
 ) : SkillTool<A> {
-    override suspend fun execute(arguments: A, context: ToolExecutionContext<*>): SkillResult = runner.run(arguments, context)
+    override suspend fun execute(arguments: A, context: ToolExecutionContext<*>): SkillResult = run(arguments, context)
 }
 
 private class LinuxToolRunner(
@@ -165,13 +174,13 @@ private class LinuxToolRunner(
             val directory = if (workspaceId == null) "" else "run-${linuxConfigurationId()}"
             val pythonFile = (job as? LinuxPythonArgs)?.let { LinuxWorkspaceBridge.PythonPrefix + linuxConfigurationId() + ".py" }
             var cleaned = true
-            val (process, changes) = environment.withGuest(invocation.config, job.network, boundary.isCurrent) { guest ->
+            val (process, changes) = environment.withGuest(invocation.config, job.network, boundary.isCurrent, owner) { guest ->
                 guest.withSftp(guestWorkspaceId) { remote ->
                     val workdir = LinuxWorkspaceBridge.under(remote.rootPath, directory).trimEnd('/')
                     try {
                         bridge.materialize(remote, directory, baseline, guest.sharedWorkspaceRoot, ::authorize)
                         val script = when (job) {
-                            is LinuxExecArgs -> "exec bash -c " + linuxQuote(job.command)
+                            is LinuxExecArgs -> linuxShellCommand(job.command, builtIn = invocation.config.ssh == null)
                             is LinuxPackagesArgs -> job.command()
                             is LinuxPythonArgs -> {
                                 val file = requireNotNull(pythonFile)
@@ -236,7 +245,11 @@ private class LinuxToolRunner(
                 } catch (_: Exception) { null }
             }
             SkillResult.Failure(if (unknown) SkillFailureCode.EffectUnknown else SkillFailureCode.Unavailable,
-                if (unknown) "Linux 效果或结果回收未得到完整回执，请检查环境和工作区" else "Linux 暂不可执行，请检查环境状态",
+                when {
+                    unknown -> "Linux 效果或结果回收未得到完整回执，请检查环境和工作区"
+                    (failure as? LinuxTransportException)?.failure == LinuxTransportFailure.NoIpv4Dns -> requireNotNull(failure.message)
+                    else -> "Linux 暂不可执行，请检查环境状态"
+                },
                 if (unknown) ToolEffectState.EffectUnknown else ToolEffectState.NotDispatched,
                 recoveryAction = dev.noema.skills.DeepLinkTarget.LinuxCenter, receiptRef = log?.artifactId)
         }
@@ -246,6 +259,12 @@ private class LinuxToolRunner(
 internal fun linuxDenied() = SkillResult.Failure(
     SkillFailureCode.Denied, "Linux 调用或工作区授权已失效", ToolEffectState.NotDispatched, modelSafe = true,
 )
+
+internal fun linuxShellCommand(command: String, builtIn: Boolean): String {
+    val script = linuxQuote(command)
+    return if (builtIn) "exec bash -c $script"
+    else "if command -v bash >/dev/null 2>&1; then exec bash -c $script; else exec sh -c $script; fi"
+}
 
 internal fun linuxSuccess(
     context: ToolExecutionContext<*>, payloads: List<SkillUiPayload>, receipt: String, facts: String,
@@ -343,7 +362,7 @@ private val execSchema = schema("""{"type":"object","properties":{
     "command":{"type":"string","minLength":1,"maxLength":4096},$commonFields
 },"required":["command"],"additionalProperties":false}""")
 private val pythonSchema = schema("""{"type":"object","properties":{
-    "code":{"type":"string","minLength":1,"maxLength":4096},
+    "code":{"type":"string","minLength":1,"maxLength":$LINUX_PYTHON_MAX_CODE_BYTES},
     "arguments":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":256}},$commonFields
 },"required":["code"],"additionalProperties":false}""")
 private val packageSchema = schema("""{"type":"object","properties":{

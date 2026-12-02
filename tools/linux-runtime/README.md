@@ -35,7 +35,7 @@ python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace sf
 
 运行时把 QCOW2 overlay 作为 `/dev/vda`，把 4096 字节的只读 SSH 公钥种子作为 `/dev/vdb`。Dropbear 只监听主机回环转发对应的 `10.0.2.15:22`。每个 overlay 持有自己的主机密钥，PIN 使用客体串口发出的 SHA-256 指纹。9p 设备标签为 `workspace`。无 9p 设备时，SSH 客户端可通过 SFTP 读写客体自己的 `/workspace`。外网网卡由 QMP 单独控制，默认断链，接通后才请求 `10.0.3.0/24` 的 DHCP 租约。
 
-Windows 可直接用 `python -B tools/linux-runtime/build-alpine.py`。QEMU 如未编译 `fsdev`，可运行 `--workspace sftp --check-egress` 测试。GitHub workflow 在 Linux 宿主运行 9p 与 SFTP 两种检查，并核对 Full APK 内的本机代码。工作流将三份发行文件保存为 `noema-alpine-aarch64` artifact。指定的 Git 标签已有同名 Release 时，工作流校验标签提交和现有文件散列。已经齐全的文件还会校验归档 manifest 和构建来源。
+Windows 可直接用 `python -B tools/linux-runtime/build-alpine.py`。QEMU 如未编译 `fsdev`，可运行 `--workspace sftp --check-egress` 测试。GitHub workflow 核对 Full APK 内的本机代码。目标 Git 标签与应用配置的镜像发布标签相同时，工作流在 Linux 宿主运行 9p 与 SFTP 检查，并将三份发行文件保存为 `noema-alpine-aarch64` artifact。同名 Release 已存在时，工作流校验标签提交和现有文件散列。文件齐全时还会校验归档 manifest 和构建来源。沿用旧镜像的应用标签仅运行 APK 门禁。手动在分支上启动且不指定标签时，可构建和验证 Alpine artifact。
 
 工作流在 Ubuntu runner 上安装并校验 Google Android 命令行工具，使用 SDK Platform 36、Build Tools 36.0.0 和 JDK 21。手动指定 `release_tag` 时，Alpine 使用该标签的源码，APK 门禁使用启动工作流的 Git 提交。`v*` 标签推送触发时，两项检查均使用该标签的提交。 [Android 命令行工具](https://developer.android.com/studio#command-line-tools-only)
 

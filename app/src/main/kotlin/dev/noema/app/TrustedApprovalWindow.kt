@@ -64,6 +64,7 @@ internal fun TrustedAlertDialog(
     confirmButton: @Composable (TrustedConfirmation) -> Unit,
     dismissButton: @Composable (TrustedConfirmation) -> Unit,
     dismissEnabled: Boolean = true,
+    retainOnBackground: Boolean = false,
 ) = key(challenge) {
     val host = LocalContext.current.activity()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -83,7 +84,9 @@ internal fun TrustedAlertDialog(
                 } else {
                     confirmation.isTrusted = { trustedWindow(host, lifecycle, window) }
                     val detach = installTrustedWindow(host, lifecycle, window, delegate,
-                        onUntrusted = confirmation::invalidate, onFocusLost = confirmation::invalidate)
+                        onUntrusted = confirmation::invalidate,
+                        onFocusLost = { if (!retainOnBackground) confirmation.invalidate() },
+                        invalidateOnBackground = !retainOnBackground)
                     onDispose {
                         detach()
                         confirmation.isTrusted = null
@@ -153,6 +156,7 @@ private fun installTrustedWindow(
     delegate: Window.Callback,
     onUntrusted: () -> Unit,
     onFocusLost: () -> Unit = {},
+    invalidateOnBackground: Boolean = true,
 ): () -> Unit {
     val decor = window.decorView
     val callback = object : Window.Callback by delegate {
@@ -176,7 +180,9 @@ private fun installTrustedWindow(
     }
     window.callback = callback
     val observer = LifecycleEventObserver { _, event ->
-        if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_DESTROY) {
+        if (event == Lifecycle.Event.ON_DESTROY ||
+            (invalidateOnBackground && (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP))
+        ) {
             onUntrusted()
         }
     }
@@ -185,10 +191,12 @@ private fun installTrustedWindow(
     val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) { onUntrusted() }
     }
-    ContextCompat.registerReceiver(host, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
+    if (invalidateOnBackground) {
+        ContextCompat.registerReceiver(host, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
     return {
         if (window.callback === callback) window.callback = delegate
         lifecycles.forEach { it.removeObserver(observer) }
-        host.unregisterReceiver(screenOff)
+        if (invalidateOnBackground) host.unregisterReceiver(screenOff)
     }
 }

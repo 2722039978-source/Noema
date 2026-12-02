@@ -1,6 +1,6 @@
 package dev.noema.app
 
-internal enum class TaskNoticeStage { Preparing, Reasoning, Tooling, Executing }
+internal enum class TaskNoticeStage { Preparing, Reasoning, Tooling, Executing, Downloading }
 
 /** A service-facing projection. IDs are volatile leases, and the payload has no run content. */
 internal data class TaskForegroundNotice(
@@ -28,6 +28,7 @@ internal fun taskNoticeContent(notice: TaskForegroundNotice): TaskNoticeContent 
         TaskNoticeStage.Reasoning -> "等待模型结果"
         TaskNoticeStage.Tooling -> "核对工具与权限"
         TaskNoticeStage.Executing -> "执行与回读核验"
+        TaskNoticeStage.Downloading -> "正在下载并校验文件"
     }
     val verified = notice.verifiedCount.coerceAtLeast(0)
     val total = notice.totalCount?.takeIf { it > 0 && it >= verified } ?: 0

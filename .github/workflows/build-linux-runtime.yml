@@ -89,26 +89,43 @@ jobs:
           set -euo pipefail
           commit=$(git rev-parse HEAD)
           tag=${DISPATCH_TAG:-${GITHUB_REF#refs/tags/}}
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
           if [[ -n "$DISPATCH_TAG" || "$GITHUB_REF" == refs/tags/* ]]; then
             [[ "$tag" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]
             [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$commit" ]]
+            image_config=app/src/full/kotlin/dev/noema/app/LinuxImageDownload.kt
+            image_tag=$(sed -nE \
+              -e 's|^internal const val LinuxImageReleaseTag = "(v[0-9][A-Za-z0-9._-]*)"$|\1|p' \
+              -e 's|^[[:space:]]*"https://github\.com/[^/]+/[^/]+/releases/download/(v[0-9][A-Za-z0-9._-]*)/noema-alpine-aarch64\.tar\.gz"$|\1|p' \
+              "$image_config")
+            [[ "$image_tag" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]
+            if [[ "$tag" != "$image_tag" ]]; then
+              echo "::notice::$tag reuses the verified Alpine release asset from $image_tag."
+              exit 0
+            fi
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
           fi
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "build_guest=true" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.source.outputs.build_guest == 'true'
         with:
           python-version: '3.14'
       - name: Install Linux guest tools
+        if: steps.source.outputs.build_guest == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-utils openssh-client
       - name: Build Alpine release asset
+        if: steps.source.outputs.build_guest == 'true'
         run: bash tools/linux-runtime/build-alpine-image.sh
       - name: Boot guest with 9p and SSH-only default networking
+        if: steps.source.outputs.build_guest == 'true'
         run: python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace 9p --check-egress
       - name: Boot guest with SFTP fallback
+        if: steps.source.outputs.build_guest == 'true'
         run: python -B tools/linux-runtime/smoke-alpine.py build/linux-runtime --workspace sftp
       - name: Stage verified release files
+        if: steps.source.outputs.build_guest == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: noema-alpine-aarch64

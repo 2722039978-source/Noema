@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.util.Base64
 import dev.noema.mcp.McpCallResult
 import dev.noema.mcp.McpContent
+import dev.noema.skills.ArtifactWriter
 import dev.noema.skills.CardEnvelope
 import dev.noema.skills.GalleryImage
 import dev.noema.skills.ModelResult
@@ -15,6 +16,7 @@ import dev.noema.skills.SkillResult
 import dev.noema.skills.SkillUiPayload
 import dev.noema.skills.ToolEffectState
 import dev.noema.skills.ToolExecutionContext
+import dev.noema.storage.ArtifactEntity
 import dev.noema.storage.PersistentArtifactRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,7 +29,12 @@ import java.nio.ByteBuffer
 import java.util.UUID
 
 /** Incoming remote records become cards only through a local parser and artifact writer. */
-internal class McpResultCards(private val artifacts: PersistentArtifactRepository) {
+internal class McpResultCards(
+    private val artifacts: ArtifactWriter,
+    private val writeGallery: suspend (SessionScope.Persistent, String, String, List<Pair<String, ByteArray>>) -> List<ArtifactEntity>,
+) {
+    constructor(artifacts: PersistentArtifactRepository) : this(artifacts, artifacts::writeGallery)
+
     suspend fun adapt(result: McpCallResult.Complete, context: ToolExecutionContext<*>): SkillResult {
         val scope = context.scope as? SessionScope.Persistent ?: return unsupportedMcpOutput()
         val document = result.structuredContent
@@ -42,7 +49,7 @@ internal class McpResultCards(private val artifacts: PersistentArtifactRepositor
                 pictures.map { picture -> sanitizeImage(picture) ?: return@withContext null }
             } ?: return unsupportedMcpOutput()
             val galleryId = newMcpId()
-            val items = artifacts.writeGallery(scope, context.callId, galleryId, sanitized.mapIndexed { index, image ->
+            val items = writeGallery(scope, context.callId, galleryId, sanitized.mapIndexed { index, image ->
                 "MCP 图片 ${index + 1}.png" to image.bytes
             }).zip(sanitized).mapIndexed { index, (record, image) ->
                 GalleryImage(record.artifactId, record.artifactId, image.width, image.height, "远程图片 ${index + 1}")

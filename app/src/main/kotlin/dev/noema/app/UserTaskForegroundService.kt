@@ -122,9 +122,10 @@ class UserTaskForegroundService : Service() {
     }
 
     companion object {
-        internal fun startFromVisible(activity: Activity, leaseId: String): Boolean {
+        internal fun startFromVisible(activity: Activity, leaseId: String, requireActivityFocus: Boolean = true): Boolean {
             if (!TaskNoticeIntents.validToken(leaseId) || Looper.myLooper() != Looper.getMainLooper() ||
-                activity.isFinishing || activity.isDestroyed || !activity.hasWindowFocus() || !taskInputUnlocked(activity)
+                activity.isFinishing || activity.isDestroyed || (requireActivityFocus && !activity.hasWindowFocus()) ||
+                !taskInputUnlocked(activity)
             ) return false
             val lifecycle = (activity as? LifecycleOwner)?.lifecycle ?: return false
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
