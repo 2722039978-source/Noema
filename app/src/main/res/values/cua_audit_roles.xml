@@ -1,0 +1,11 @@
+<resources>
+    <string name="audit_role_container">Region</string>
+    <string name="audit_role_scrollarea">Scroll area</string>
+    <string name="audit_role_text">Text</string>
+    <string name="audit_role_image">Image</string>
+    <string name="audit_role_action">Button</string>
+    <string name="audit_role_choice">Choice</string>
+    <string name="audit_role_progress">Progress</string>
+    <string name="audit_role_input">Input</string>
+    <string name="audit_role_redacted">Redacted</string>
+</resources>

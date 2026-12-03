@@ -57,6 +57,45 @@ class LinuxIntegrationTest {
     private val owner = SessionScope.Persistent(TurnRef("chat", "turn", "run"))
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun externalCleanupRequiresTheOwnedRunAndVerifiedRemoval() = runBlocking {
+        val bridge = LinuxWorkspaceBridge(fullTestStrings())
+        val id = "w-" + "a".repeat(32)
+        val run = "run-" + "b".repeat(16)
+        val remote = MemorySftp("/home/user/.noema-workspace/$id")
+        remote.mkdirs(run)
+        var commands = 0
+        suspend fun retire(code: Int, remove: Boolean) = bridge.cleanExternal(remote, id, run) { command ->
+            commands++
+            assertTrue(command.contains(linuxQuote(remote.rootPath)))
+            if (remove) remote.remove(run)
+            code
+        }
+        assertTrue(runCatching { retire(1, false) }.exceptionOrNull() is java.io.IOException)
+        assertTrue(runCatching { retire(0, false) }.exceptionOrNull() is java.io.IOException)
+        retire(0, true)
+        retire(0, false)
+        assertEquals(3, commands)
+        for (other in listOf("../work", "run-../", "", "$run/extra")) {
+            assertTrue(runCatching { bridge.cleanExternal(remote, id, other) { error("Unexpected dispatch") } }
+                .exceptionOrNull() is IllegalArgumentException)
+        }
+        assertTrue(runCatching { bridge.cleanExternal(MemorySftp("/home/user"), id, run) { error("Unexpected dispatch") } }
+            .exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test fun approvalSummariesNameTheHostWorkspaceAndNetworkExposureInBothLanguages() {
+        val ssh = LinuxTarget("test", "Build host", "ssh://example.org:22", false, false)
+        val vm = LinuxTarget("builtin", "Linux", "127.0.0.1", true, true)
+        for ((folder, terms) in listOf("values" to listOf("SSH host", "VM networking", "stays offline"),
+            "values-zh-rCN" to listOf("SSH 主机", "虚拟机 NAT", "保持离线"))) {
+            val strings = fullTestStrings(folder)
+            val remote = linuxTargetSummary(strings, ssh, false, "work-123")
+            assertTrue(remote.contains("ssh://example.org:22") && remote.contains("work-123") && remote.contains(terms[0]))
+            assertTrue(linuxTargetSummary(strings, vm, true, null).contains(terms[1]))
+            assertTrue(linuxTargetSummary(strings, vm, false, null).contains(terms[2]))
+        }
+    }
+
     @Test fun networkPackagesAndExternalSshRequireApprovalEvenWithOfflineOptionEnabled() = runBlocking {
         for ((builtIn, net, install, optIn, ask) in listOf(
             Case(true, false, false, true, false), Case(true, false, false, false, true),
@@ -150,7 +189,7 @@ class LinuxIntegrationTest {
         assertNull(session.systemMessage())
         assertTrue(session.tools().isEmpty())
         val writer = ArtifactWriter { _, _, _, _, _ -> error("Temporary session reached disk writer") }
-        assertNull(localMcpTextCard(writer, execution(temporary), listOf("private")))
+        assertNull(localMcpTextCard(fullTestStrings(), writer, execution(temporary), "private".encodeToByteArray()))
     }
 
     @Test fun localMcpTextBecomesAReadBackVerifiedFile() = runBlocking {
@@ -162,11 +201,31 @@ class LinuxIntegrationTest {
             SkillUiPayload.DeliverableFile("asset", name, mime, bytes.size.toLong(), bytes.linuxSha256(),
                 LocationState.Draft, Verification.Verified, kind)
         }
-        val result = requireNotNull(localMcpTextCard(writer, execution(owner), listOf(value)))
+        val result = requireNotNull(localMcpTextCard(fullTestStrings(), writer, execution(owner), expected))
         val file = result.cards.single().payload as SkillUiPayload.DeliverableFile
         assertEquals(PreviewKind.Text, file.previewKind)
         assertEquals(expected.linuxSha256(), file.sha256)
         assertTrue(result.modelResult.facts.contains(value))
+    }
+
+    @Test fun invalidStructuredOrMixedOutputNeverWritesEvenTheValidPrefix() = runBlocking {
+        var writes = 0
+        val writer = ArtifactWriter { _, _, _, _, _ -> writes++; error("Invalid batch wrote bytes") }
+        val adapter = McpResultCards(writer, toolTestStrings()) { _, _, _, _ -> error("Invalid batch wrote images") }
+        val text = Json.parseToJsonElement("""[{"type":"text","text":"valid"}]""").jsonArray
+        val invalid = json("""{"name":"wrong","mimeType":"application/pdf","data":""}""")
+        val result = adaptLocalMcpResult(fullTestStrings(), writer, adapter, LinuxMcpCallResult.Complete(text, invalid), execution(owner))
+        assertTrue(result is SkillResult.Failure)
+        val invalidChart = json("""{"chartType":"Line","series":[],"artifactId":"remote"}""")
+        assertTrue(adaptLocalMcpResult(fullTestStrings(), writer, adapter, LinuxMcpCallResult.Complete(text, invalidChart),
+            execution(owner)) is SkillResult.Failure)
+        val content = listOf(dev.noema.mcp.McpContent.Text("valid"),
+            dev.noema.mcp.McpContent.Resource("application/x-unsupported", "invalid", null))
+        assertTrue(adapter.adapt(dev.noema.mcp.McpCallResult.Complete(null, content), execution(owner)) is SkillResult.Failure)
+        val invalidText = Json.parseToJsonElement("""[{"type":"text","text":"\ud800"}]""").jsonArray
+        val mixed = LinuxMcpCallResult.Complete(invalidText, json("""{"valid":true}"""))
+        assertTrue(adaptLocalMcpResult(fullTestStrings(), writer, adapter, mixed, execution(owner)) is SkillResult.Failure)
+        assertEquals(0, writes)
     }
 
     @Test fun localMcpTextAndChartKeepBothModelReceipts() = runBlocking {
@@ -174,7 +233,7 @@ class LinuxIntegrationTest {
             SkillUiPayload.DeliverableFile("text-asset", name, mime, bytes.size.toLong(), bytes.linuxSha256(),
                 LocationState.Draft, Verification.Verified, kind)
         }
-        val adapter = McpResultCards(writer) { _, _, _, _ -> error("No images expected") }
+        val adapter = McpResultCards(writer, toolTestStrings()) { _, _, _, _ -> error("No images expected") }
         val reply = LinuxMcpCallResult.Complete(
             Json.parseToJsonElement("""[{"type":"text","text":"One observation"}]""").jsonArray,
             json("""{
@@ -183,7 +242,7 @@ class LinuxIntegrationTest {
                 "series":[{"label":"One","points":[{"x":1,"y":20}]}],"accessibleSummary":"One observation"
             }"""),
         )
-        val result = adaptLocalMcpResult(writer, adapter, reply, execution(owner)) as SkillResult.Success
+        val result = adaptLocalMcpResult(fullTestStrings(), writer, adapter, reply, execution(owner)) as SkillResult.Success
         assertEquals(listOf(PayloadKind.DeliverableFile, PayloadKind.VectorChart), result.cards.map { it.kind })
         val chart = result.cards.last().payload as SkillUiPayload.VectorChart
         assertEquals(listOf("linux-result:text-asset", "mcp-result:${chart.artifactId}"), result.modelResult.sourceRefs)
@@ -212,7 +271,7 @@ class LinuxIntegrationTest {
             }
         }
         val remote = MemorySftp()
-        val bridge = LinuxWorkspaceBridge()
+        val bridge = LinuxWorkspaceBridge(fullTestStrings())
         val before = bridge.capture(managed, "ws")
         bridge.materialize(remote, "job", before) { }
         assertArrayEquals(baselineBytes, remote.read("job/doc.txt", 100))
@@ -230,6 +289,12 @@ class LinuxIntegrationTest {
         assertEquals(updated.linuxSha256(), diff.proposedHash)
         assertEquals("later.txt", result.files.single().path)
         assertTrue(result.notes.any { "link.txt" in it })
+        for ((locale, label) in listOf("values" to "Skipped a link or special file", "values-zh-rCN" to "已跳过链接或特殊文件")) {
+            val links = MemorySftp().apply { mkdirs("job"); entries["job/link.txt"] = LinuxFileType.SymbolicLink }
+            val localized = LinuxWorkspaceBridge(fullTestStrings(locale)).collect(links, "job", LinuxWorkspaceSnapshot.Empty,
+                managed, "ws", true, "locale", emptyList(), true) { }
+            assertTrue(localized.notes.any { label in it && "link.txt" in it })
+        }
     }
 
     @Test fun sshEnvelopePreservesPrivateKeyNewlinesAndPassphraseBytes() {
@@ -259,11 +324,11 @@ class LinuxIntegrationTest {
         val directory = File(exchange, "$ws/$run").apply { assertTrue(mkdirs()) }
         val input = File(directory, "snapshot.txt").apply { writeText("private workspace") }
         val keep = File(exchange, "$ws/keep.txt").apply { writeText("unrelated") }
-        assertTrue(LinuxWorkspaceBridge().detach9p(exchange, MemorySftp("/workspace/$ws"), run))
+        assertTrue(LinuxWorkspaceBridge(fullTestStrings()).detach9p(exchange, MemorySftp("/workspace/$ws"), run))
         assertFalse(input.exists())
         assertFalse(directory.exists())
         assertEquals("unrelated", keep.readText())
-        assertTrue(LinuxWorkspaceBridge().detach9p(exchange, MemorySftp("/workspace/$ws"), run))
+        assertTrue(LinuxWorkspaceBridge(fullTestStrings()).detach9p(exchange, MemorySftp("/workspace/$ws"), run))
     }
 
     @Test fun topLevelFilesCanBeMaterializedWithoutCreatingSameNamedDirectories() = runBlocking {
@@ -272,18 +337,48 @@ class LinuxIntegrationTest {
         val item = LinuxWorkspaceInput(WorkspaceFileRef("ws", "input.txt"), bytes, bytes.linuxSha256())
         val snapshot = LinuxWorkspaceSnapshot(emptyList(), mapOf("input.txt" to item, "nested/input.txt" to item))
 
-        LinuxWorkspaceBridge().materialize(remote, "", snapshot) { }
+        LinuxWorkspaceBridge(fullTestStrings()).materialize(remote, "", snapshot) { }
 
         assertArrayEquals(bytes, remote.read("input.txt", 100))
         assertArrayEquals(bytes, remote.read("nested/input.txt", 100))
         assertEquals(setOf("", "nested"), remote.entries.filterValues { it == LinuxFileType.Directory }.keys)
     }
 
+    @Test fun resumeAcceptsOnlyTheRequestedRangeAndRestartsOnFullResponse() {
+        assertEquals(512L, imageResponseOffset(206, "bytes 512-1023/1024", 512, 1024))
+        assertEquals(0L, imageResponseOffset(200, null, 512, 1024))
+        for (range in listOf(null, "bytes 0-511/1024", "bytes 512-1023/2048", "bytes 512-1025/1024")) {
+            org.junit.Assert.assertThrows(java.io.IOException::class.java) { imageResponseOffset(206, range, 512, 1024) }
+        }
+        assertFalse(validLinuxImageTag("../latest"))
+        assertTrue(validLinuxImageTag("alpine-3.23.3"))
+    }
+
+    @Test fun incrementalMirrorVerifiesSameLengthContentAndSkipsUnchangedUploadsBeyond256() = runBlocking {
+        val remote = MemorySftp()
+        val bridge = LinuxWorkspaceBridge(fullTestStrings())
+        val files = (1..300).associate { n ->
+            val bytes = "$n".encodeToByteArray()
+            "$n.txt" to LinuxWorkspaceInput(WorkspaceFileRef("ws", "$n"), bytes, bytes.linuxSha256())
+        }
+        val snapshot = LinuxWorkspaceSnapshot(emptyList(), files)
+        bridge.synchronize(remote, "selected", snapshot) { }
+        assertEquals(300, remote.writes)
+        bridge.synchronize(remote, "selected", snapshot) { }
+        assertEquals(300, remote.writes)
+        remote.put("selected/123.txt", "xyz".encodeToByteArray())
+        remote.put("selected/old.txt", byteArrayOf(1))
+        bridge.synchronize(remote, "selected", snapshot) { }
+        assertEquals(303, remote.writes)
+        assertEquals(null, remote.stat("selected/old.txt"))
+        assertArrayEquals("123".encodeToByteArray(), remote.read("selected/123.txt", 4))
+    }
+
     private inner class LinuxTurn {
         private val config = LinuxSettings(allowOfflineExecution = true)
         val disclosure = disclosure(owner)
         private val runtime = AppSkillRuntime().apply {
-            installLinux({ config }, { LinuxTarget("builtin", "内置 Linux", "127.0.0.1", true, true) }, { true }) { job, context ->
+            installLinux({ config }, { LinuxTarget("builtin", "内置 Linux", "127.0.0.1", true, true) }, { true }, fullTestStrings()) { job, context ->
                 val exec = job as LinuxExecArgs
                 assertFalse(exec.network)
                 assertEquals("command -v jq", exec.command)
@@ -351,12 +446,14 @@ class LinuxIntegrationTest {
     private class MemorySftp(override val rootPath: String = "/workspace") : LinuxSftpWorkspace {
         val entries = linkedMapOf<String, LinuxFileType>()
         private val data = mutableMapOf<String, ByteArray>()
+        var writes = 0
         override suspend fun stat(path: String) = entries[path]?.let { LinuxFileInfo(path, it, data[path]?.size?.toLong() ?: 0, 0) }
         override suspend fun list(path: String, maxEntries: Int) = entries.keys.filter { it.substringBeforeLast('/', "") == path }
             .mapNotNull { stat(it) }
         override suspend fun read(path: String, maxBytes: Int) = data.getValue(path).also { require(it.size <= maxBytes) }
         override suspend fun put(path: String, bytes: ByteArray) {
             check(entries[path] != LinuxFileType.Directory) { "Cannot write a file over directory $path" }
+            writes++
             entries[path] = LinuxFileType.File
             data[path] = bytes.copyOf()
         }

@@ -1,5 +1,7 @@
 package dev.noema.app
 
+import androidx.compose.ui.res.stringResource
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -38,10 +40,12 @@ internal fun ConnectionOverview(
     modelSettings: @Composable () -> Unit,
     mcpSettings: @Composable () -> Unit,
 ) {
-    SettingsPage("模型与远程 MCP", onBack) {
+    SettingsPage(stringResource(R.string.ui_models_and_remote_mcp), onBack) {
         modelSettings()
         HorizontalDivider(color = NoemaColors.Hairline)
         mcpSettings()
+        HorizontalDivider(color = NoemaColors.Hairline)
+        WebSearchSettings(app)
         HorizontalDivider(color = NoemaColors.Hairline)
         DeviceSettingsContent(app.calendar)
         HorizontalDivider(color = NoemaColors.Hairline)
@@ -56,6 +60,7 @@ internal fun SettingsPage(
     footer: (@Composable ColumnScope.() -> Unit)? = null,
     body: @Composable ColumnScope.() -> Unit,
 ) {
+    val labelContext = androidx.compose.ui.platform.LocalContext.current
     Column(
         Modifier.fillMaxSize().background(NoemaColors.Canvas).windowInsetsPadding(WindowInsets.safeDrawing),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -64,7 +69,7 @@ internal fun SettingsPage(
             Modifier.widthIn(max = NoemaSpacing.ReadingWidth).fillMaxWidth().heightIn(min = 56.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = "返回" }) {
+            IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = labelContext.getString(R.string.detail_back) }) {
                 IconGlyph(NoemaIcon.ArrowBack)
             }
             Text(title, Modifier.semantics { heading() }, style = NoemaTypography.Title, color = NoemaColors.Ink)

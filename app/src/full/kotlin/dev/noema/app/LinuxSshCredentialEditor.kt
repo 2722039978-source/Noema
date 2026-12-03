@@ -30,6 +30,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun LinuxSshCredentialEditor(app: NoemaApplication, profile: LinuxSshProfile, onChange: () -> Unit) =
     key(profile.binding, profile.user) {
+    val ui = androidx.compose.ui.platform.LocalResources.current
         val store = app.credentials
         val binding = profile.binding
         val scope = rememberCoroutineScope()
@@ -66,8 +67,8 @@ internal fun LinuxSshCredentialEditor(app: NoemaApplication, profile: LinuxSshPr
                 }
                 is CredentialWrite.Failed -> {
                     clear()
-                    error = if (result.reason == dev.noema.storage.CredentialWriteFailure.InvalidKey) "SSH 凭据为空或过长"
-                        else result.reason.label()
+                    error = if (result.reason == dev.noema.storage.CredentialWriteFailure.InvalidKey) ui.getString(R.string.full_ssh_credential_is_empty_or_too_long)
+                        else result.reason.label(app.inAppLocale())
                     status = store.status(binding)
                 }
             }
@@ -94,7 +95,7 @@ internal fun LinuxSshCredentialEditor(app: NoemaApplication, profile: LinuxSshPr
                 try {
                     val bytes = if (uri == null) encodeLinuxSshSecret(false, typed) else withContext(Dispatchers.IO) {
                         val raw = app.contentResolver.openInputStream(uri)?.use { it.readLinuxBytes(10 * 1024) }
-                            ?: error("无法读取私钥")
+                            ?: error(ui.getString(R.string.full_could_not_read_private_key))
                         try { encodeLinuxSshSecret(true, raw, typed) } finally { raw.fill(0) }
                     }
                     if (dialog != CredentialDialog.Entry) {
@@ -107,7 +108,7 @@ internal fun LinuxSshCredentialEditor(app: NoemaApplication, profile: LinuxSshPr
                     throw cancelled
                 } catch (_: Exception) {
                     clear()
-                    error = "无法读取或保存 SSH 凭据"
+                    error = ui.getString(R.string.full_could_not_read_or_save_ssh_credential)
                 } finally {
                     typed.fill(0)
                     busy = false
@@ -128,8 +129,8 @@ internal fun LinuxSshCredentialEditor(app: NoemaApplication, profile: LinuxSshPr
                 clear()
                 error = null
                 dialog = CredentialDialog.Entry
-            }) { Text("录入密码") }
-            TextButton(enabled = !busy, onClick = { picker.launch(arrayOf("*/*")) }) { Text("导入私钥") }
+            }) { Text(ui.getString(R.string.full_enter_password)) }
+            TextButton(enabled = !busy, onClick = { picker.launch(arrayOf("*/*")) }) { Text(ui.getString(R.string.full_import_private_key)) }
         }
         error?.let { Text(it, color = NoemaColors.Danger) }
 
@@ -137,25 +138,25 @@ internal fun LinuxSshCredentialEditor(app: NoemaApplication, profile: LinuxSshPr
             val importing = selectedKey != null
             TrustedAlertDialog(challenge = selectedKey ?: binding, onInvalidated = ::clear, dismissEnabled = !busy,
                 retainOnBackground = true,
-                title = { Text(if (importing) "保存 SSH 私钥" else "保存 SSH 密码") },
+                title = { Text(if (importing) ui.getString(R.string.full_save_ssh_private_key) else ui.getString(R.string.full_save_ssh_password)) },
                 text = { trusted ->
                     Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                         Text(binding.origin)
-                        SecureCredentialField(field, !busy, if (importing) "私钥口令（可留空）" else "SSH 密码")
+                        SecureCredentialField(field, !busy, if (importing) ui.getString(R.string.full_private_key_passphrase_optional) else ui.getString(R.string.full_ssh_password))
                         TextButton(enabled = !busy && (importing || field.text.isNotEmpty()),
-                            onClick = { trusted.approve { submit(memory = true) } }) { Text("仅在内存使用") }
+                            onClick = { trusted.approve { submit(memory = true) } }) { Text(ui.getString(R.string.full_keep_in_memory_only)) }
                     }
                 },
                 confirmButton = { trusted ->
                     TextButton(enabled = !busy && (importing || field.text.isNotEmpty()),
-                        onClick = { trusted.approve { submit(memory = false) } }) { Text("保存") }
+                        onClick = { trusted.approve { submit(memory = false) } }) { Text(ui.getString(R.string.full_save)) }
                 },
-                dismissButton = { trusted -> TextButton(enabled = !busy, onClick = trusted::invalidate) { Text("取消") } })
+                dismissButton = { trusted -> TextButton(enabled = !busy, onClick = trusted::invalidate) { Text(ui.getString(R.string.full_cancel)) } })
         }
         CredentialFallbackDialogs(dialog, store, busy, onCancel = ::clear, onChooseDebug = { approval ->
             if (approval == null) {
                 clear()
-                error = "确认已过期，请重新录入凭据"
+                error = ui.getString(R.string.full_confirmation_expired_enter_the_credential_again)
             } else dialog = CredentialDialog.Debug(approval)
-        }, onWrite = ::write, secretLabel = "SSH 凭据")
+        }, onWrite = ::write, secretLabel = ui.getString(R.string.full_ssh_credentials))
     }

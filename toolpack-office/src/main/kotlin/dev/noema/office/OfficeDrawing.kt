@@ -10,6 +10,18 @@ internal data class SlideBox(val x: Int, val y: Int, val width: Int, val height:
 internal class SlideXml(private val output: StringBuilder) {
     private var nextId = 2
 
+    fun picture(png: OfficePng, alt: String, area: SlideBox) = with(output) {
+        val scale = minOf(area.width.toDouble() / png.width, area.height.toDouble() / png.height)
+        val width = (png.width * scale).toInt().coerceAtLeast(1)
+        val height = (png.height * scale).toInt().coerceAtLeast(1)
+        val box = SlideBox(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height)
+        append("""<p:pic><p:nvPicPr><p:cNvPr id="${nextId++}" name="Noema picture" descr="${xmlText(alt)}"/>""")
+        append("""<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rIdImage"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>""")
+        append(transform("a:xfrm", box))
+        append("""<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>""")
+    }
+
     fun fill(name: String, box: SlideBox, color: String, geometry: String = "rect", radius: Int? = null) =
         shape("decor-$name", box, geometry, color, body = "", radius = radius)
 

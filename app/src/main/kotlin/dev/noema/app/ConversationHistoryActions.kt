@@ -1,5 +1,9 @@
 package dev.noema.app
 
+import androidx.compose.ui.platform.LocalContext
+
+import androidx.compose.ui.res.stringResource
+
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.AlertDialog
@@ -29,7 +33,10 @@ internal fun ConversationHistoryActions(
     item: ConversationHistoryItem,
     onRename: suspend (String, String) -> Boolean,
     onDelete: suspend (String) -> Boolean,
+    quickText: QuickTextActions? = null,
 ) {
+    val labelContext = LocalContext.current
+    var quick by remember { mutableStateOf<QuickTextKind?>(null) }
     var expanded by remember { mutableStateOf(false) }
     var action by remember { mutableStateOf<HistoryAction?>(null) }
     var title by remember(item.title) { mutableStateOf(item.title) }
@@ -45,26 +52,31 @@ internal fun ConversationHistoryActions(
     }
 
     Box {
-        IconButton(onClick = { expanded = true }, modifier = Modifier.semantics { contentDescription = "${item.title}的更多操作" }) {
+        IconButton(onClick = { expanded = true }, modifier = Modifier.semantics { contentDescription = labelContext.getString(R.string.detail_more_actions_for, item.title) }) {
             IconGlyph(NoemaIcon.More)
         }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem({ Text("重命名") }, onClick = { begin(HistoryAction.Rename) }, leadingIcon = { IconGlyph(NoemaIcon.Pencil) })
-            DropdownMenuItem({ Text("删除", color = StatusTone.Danger.foreground) }, onClick = { begin(HistoryAction.Delete) },
+            DropdownMenuItem({ Text(stringResource(R.string.ui_rename)) }, onClick = { begin(HistoryAction.Rename) }, leadingIcon = { IconGlyph(NoemaIcon.Pencil) })
+            if (quickText != null) for (kind in QuickTextKind.entries) DropdownMenuItem(
+                { Text(if (kind == QuickTextKind.Title) labelContext.getString(R.string.label_generate_title) else labelContext.getString(R.string.label_chat_summary)) },
+                onClick = { expanded = false; quick = kind },
+            )
+            DropdownMenuItem({ Text(stringResource(R.string.ui_delete), color = StatusTone.Danger.foreground) }, onClick = { begin(HistoryAction.Delete) },
                 leadingIcon = { IconGlyph(NoemaIcon.Trash, color = StatusTone.Danger.foreground) })
         }
     }
+    quick?.let { kind -> quickText?.let { QuickTextDialog(item, kind, it) { quick = null } } }
     action?.let { choice ->
         val deleting = choice == HistoryAction.Delete
         AlertDialog(
             onDismissRequest = { if (!working) action = null },
-            title = { Text(if (deleting) "删除对话？" else "重命名对话") },
+            title = { Text(if (deleting) labelContext.getString(R.string.label_delete_chat) else labelContext.getString(R.string.label_rename_chat)) },
             text = {
                 Column {
-                    if (deleting) Text("删除「${item.title}」及其消息和运行记录。正在执行的任务会先停止。本轮工作区修改的撤销记录也会清除。")
+                    if (deleting) Text(labelContext.getString(R.string.detail_delete_its_messages_runs_and_workspace_undo_reco, item.title))
                     else OutlinedTextField(title, { title = it.take(160).trimEnd { char -> char.isHighSurrogate() } },
-                        label = { Text("对话标题") }, singleLine = true, enabled = !working)
-                    if (error) Text("无法更新此对话，请重新打开历史记录。", color = StatusTone.Danger.foreground)
+                        label = { Text(stringResource(R.string.ui_chat_title)) }, singleLine = true, enabled = !working)
+                    if (error) Text(stringResource(R.string.ui_unable_to_update_the_chat_reopen_its), color = StatusTone.Danger.foreground)
                 }
             },
             confirmButton = {
@@ -82,9 +94,9 @@ internal fun ConversationHistoryActions(
                             working = false
                         }
                     }
-                }) { Text(if (deleting) "确认删除" else "保存") }
+                }) { Text(if (deleting) labelContext.getString(R.string.label_confirm_deletion) else labelContext.getString(R.string.label_save)) }
             },
-            dismissButton = { TextButton(onClick = { action = null }, enabled = !working) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { action = null }, enabled = !working) { Text(stringResource(R.string.ui_cancel)) } },
         )
     }
 }

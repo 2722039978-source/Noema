@@ -1,5 +1,8 @@
 package dev.noema.app
 
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.ui.res.stringResource
+
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -70,6 +73,7 @@ internal fun CuaCenterRoute(
     onOpen: (DeepLinkTarget) -> Unit,
     origin: VisibleConversationPage?,
 ) {
+    val ui = androidx.compose.ui.platform.LocalResources.current
     val host = app.flavorHost
     val state by CuaRuntime.state.collectAsStateWithLifecycle()
     val records by CuaRuntime.audit.collectAsStateWithLifecycle()
@@ -81,9 +85,12 @@ internal fun CuaCenterRoute(
     var targets by remember { mutableStateOf<List<CuaEligibleTarget>>(emptyList()) }
     var refreshingTargets by remember { mutableStateOf(true) }
     var targetRefresh by remember { mutableIntStateOf(0) }
-    var selected by remember { mutableStateOf(state.targetPackage) }
+    var choices by remember { mutableStateOf(state.allowedPackages) }
+    val selected = choices.firstOrNull()
+    var profileHandoffs by remember { mutableStateOf(emptyList<dev.noema.cua.ProfileHandoff>()) }
     var showTargets by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
+    var recentsPrompt by remember(state.sessionId) { mutableStateOf(false) }
     var consentId by remember { mutableStateOf<String?>(null) }
     var image by remember { mutableStateOf<ImageBitmap?>(null) }
 
@@ -117,6 +124,7 @@ internal fun CuaCenterRoute(
         if (lifecycleState != Lifecycle.State.RESUMED) return@LaunchedEffect
         refreshingTargets = true
         try {
+            profileHandoffs = withContext(Dispatchers.IO) { CuaRuntime.profileHandoffs(app) }
             targets = withContext(Dispatchers.IO) {
                 runCatching { CuaRuntime.launchableTargets(app) }.getOrDefault(emptyList())
             }
@@ -146,47 +154,47 @@ internal fun CuaCenterRoute(
         val activity = app.foregroundActivity ?: return
         if (activity.lifecycle.currentState != Lifecycle.State.RESUMED) return
         try { activity.startActivity(intent) } catch (_: ActivityNotFoundException) {
-            status = "系统未提供此设置入口"
+            status = ui.getString(R.string.full_this_setting_is_unavailable_on_this_device)
         } catch (_: SecurityException) {
-            status = "当前系统拒绝打开此入口"
+            status = ui.getString(R.string.full_the_system_could_not_open_this_setting)
         }
     }
 
-    SettingsPage("读屏与操控", leave) {
+    SettingsPage(ui.getString(R.string.full_screen_access_and_control), leave) {
         NoemaSettingsGroup {
             NoemaSettingsRow(
-                "只在你选择的应用内操控",
-                "授权可用于当前普通对话的后续提交。脱敏界面和经核验的截图会发给本轮选定的模型。敏感操作由你在目标应用完成。",
+                ui.getString(R.string.full_control_the_apps_you_select),
+                ui.getString(R.string.full_this_grant_applies_to_later_messages_in_this_conversation),
                 NoemaIcon.Shield,
             )
-            Text("模型目的地 ${profile?.endpoint?.let(::httpsOrigin) ?: "尚未选择"}",
+            Text(ui.getString(R.string.full_model_destination, profile?.endpoint?.let(::httpsOrigin) ?: ui.getString(R.string.full_unselected)),
                 Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Medium),
                 style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
         }
 
-        CuaPermission("1. 无障碍", "在无障碍设置中启用 Noema 读屏服务。",
-            NoemaIcon.Search, readiness.accessibilityConnected, "打开无障碍设置") {
+        CuaPermission(ui.getString(R.string.full_1_accessibility), ui.getString(R.string.full_enable_the_noema_screen_service_in_accessibility_settings),
+            NoemaIcon.Search, readiness.accessibilityConnected, ui.getString(R.string.full_open_accessibility_settings)) {
             openSystem(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
-        CuaPermission("2. 悬浮窗", "在目标应用上保留可见的停止按钮。",
-            NoemaIcon.Model, readiness.overlayAllowed, "打开悬浮窗设置") {
+        CuaPermission(ui.getString(R.string.full_2_overlay), ui.getString(R.string.full_keep_a_visible_stop_button_over_the_target_app),
+            NoemaIcon.Model, readiness.overlayAllowed, ui.getString(R.string.full_open_overlay_settings)) {
             openSystem(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:${app.packageName}".toUri()))
         }
         CuaPermission(
-            "3. 通知急停",
-            if (readiness.volumeKeyObserved) "可从通知停止，已收到音量减键急停事件。"
-            else "可从通知停止，音量减键急停尚未在此设备验证。",
-            NoemaIcon.Bell, readiness.notificationsAvailable, "开启通知",
+            ui.getString(R.string.full_3_emergency_stop),
+            if (readiness.volumeKeyObserved) ui.getString(R.string.full_stop_from_the_notification_volume_down_emergency_stop_has)
+            else ui.getString(R.string.full_stop_from_the_notification_volume_down_emergency_stop_has_1cf8f),
+            NoemaIcon.Bell, readiness.notificationsAvailable, ui.getString(R.string.full_enable_notifications),
         ) {
             if (Build.VERSION.SDK_INT >= 33 && app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             ) notification.launch(Manifest.permission.POST_NOTIFICATIONS)
             else openSystem(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, app.packageName))
         }
-        NoemaSettingsGroup("4. 授权当前对话") {
+        NoemaSettingsGroup(ui.getString(R.string.full_4_authorize_this_conversation)) {
             NoemaSettingsRow(
-                target?.label ?: "选择本次观察的应用",
-                target?.packageName ?: "从当前对话提交消息后启用操控。",
+                target?.label ?: ui.getString(R.string.full_select_up_to_five_apps),
+                choices.joinToString(" · ").ifBlank { ui.getString(R.string.full_send_a_message_in_this_conversation_to_start) },
                 NoemaIcon.Folder,
                 onClick = if (running) null else {
                     {
@@ -202,7 +210,7 @@ internal fun CuaCenterRoute(
             ) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                     NoemaAction(
-                        label = "授权并显示停止键",
+                        label = ui.getString(R.string.full_authorize_and_show_stop_button),
                         variant = NoemaActionVariant.Primary,
                         enabled = lifecycleState == Lifecycle.State.RESUMED && origin != null && target != null && profile != null && supportsTools &&
                             !running && readiness.accessibilityConnected && readiness.overlayAllowed &&
@@ -212,28 +220,31 @@ internal fun CuaCenterRoute(
                             val chosen = target ?: return@NoemaAction
                             val source = origin ?: return@NoemaAction
                             val destination = profile ?: return@NoemaAction
-                            status = if (host.arm(chosen.packageName, source, destination)) "在悬浮窗确认后，返回对话提交任务"
-                            else "无法开启，请核对系统授权与所选应用的分身状态"
+                            status = if (host.arm(chosen.packageName, source, destination, choices)) ui.getString(R.string.full_confirm_the_overlay_then_return_to_the_conversation_to)
+                            else ui.getString(R.string.full_check_system_permissions_and_whether_the_selected_app_has)
                         },
                     )
-                    if (running) NoemaAction("停止", { CuaRuntime.stopNow(StopReason.User) }, NoemaActionVariant.Danger)
+                    if (running) NoemaAction(ui.getString(R.string.full_stop), { CuaRuntime.stopNow(StopReason.User) }, NoemaActionVariant.Danger)
                 }
-                Text(cuaPhaseLabel(state.phase), style = NoemaTypography.BodySmall)
+                if (state.recentsHandoff && state.phase == CuaPhase.HandedOff) {
+                    NoemaAction(stringResource(R.string.cua_recent_apps), { recentsPrompt = true })
+                }
+                Text(cuaPhaseLabel(ui, state.phase), style = NoemaTypography.BodySmall)
                 if (state.targetPackage != null && selected != state.targetPackage && running) {
-                    Text("当前会话绑定 ${state.targetPackage}", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+                    Text(ui.getString(R.string.full_session_package, state.targetPackage.orEmpty()), style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
                 }
                 if (origin == null && !running) {
-                    Text("请从普通对话的任务抽屉进入后启动。", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+                    Text(ui.getString(R.string.full_start_from_the_task_drawer_of_a_persistent_conversation), style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
                 }
                 if (profile != null && !supportsTools && !running) {
-                    Text("当前模型需要启用工具调用。", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+                    Text(ui.getString(R.string.full_enable_tool_calling_for_this_model), style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
                 }
                 status?.let { Text(it, style = NoemaTypography.Micro, color = NoemaColors.InkMuted) }
             }
         }
         if (state.phase == CuaPhase.Observing) state.targetPackage?.let { active ->
             OutlinedButton(onClick = { app.packageManager.getLaunchIntentForPackage(active)?.let(::openSystem) }) {
-                Text("手动打开目标应用")
+                Text(ui.getString(R.string.full_open_target_app_manually))
             }
         }
 
@@ -245,8 +256,8 @@ internal fun CuaCenterRoute(
 
         if (canShowProjection) {
             HorizontalDivider(color = NoemaColors.Hairline)
-            Text("投屏关键帧", style = NoemaTypography.Title)
-            Text(projectionLabel(projection), style = NoemaTypography.BodySmall)
+            Text(ui.getString(R.string.full_screen_capture), style = NoemaTypography.Title)
+            Text(projectionLabel(ui, projection), style = NoemaTypography.BodySmall)
             OutlinedButton(
                 enabled = lifecycleState == Lifecycle.State.RESUMED && foreground != null &&
                     state.phase == CuaPhase.Observing && currentRecord != null &&
@@ -255,34 +266,55 @@ internal fun CuaCenterRoute(
                     if (owner.lifecycle.currentState != Lifecycle.State.RESUMED) return@OutlinedButton
                     val activity = app.foregroundActivity ?: return@OutlinedButton
                     val prepared = host.projectionConsent(activity)
-                    if (prepared == null) status = "当前窗口无法发起单帧同意"
+                    if (prepared == null) status = ui.getString(R.string.full_cannot_request_a_single_frame_from_this_window)
                     else {
                         consentId = prepared.requestId
                         try {
                             consent.launch(prepared.intent)
                         } catch (_: RuntimeException) {
                             endCapture()
-                            status = "系统未能打开投屏同意界面"
+                            status = ui.getString(R.string.full_the_system_could_not_open_the_screen_capture_consent)
                         }
                     }
                 },
-            ) { Text("申请一次抓帧") }
+            ) { Text(ui.getString(R.string.full_request_one_frame)) }
             if (projection is CuaProjectionState.AwaitingConsent || projection is CuaProjectionState.Capturing) {
-                TextButton(onClick = ::endCapture) { Text("退出抓帧") }
+                TextButton(onClick = ::endCapture) { Text(ui.getString(R.string.full_end_capture)) }
             }
-            image?.let { Image(it, contentDescription = "经本机像素校验的脱敏关键帧", Modifier.fillMaxWidth().heightIn(max = 480.dp)) }
+            image?.let { Image(it, contentDescription = ui.getString(R.string.full_redacted_frame_with_locally_verified_pixels), Modifier.fillMaxWidth().heightIn(max = 480.dp)) }
         }
         currentRecord?.let { record ->
-            OutlinedButton(onClick = { endCapture(); onOpen(DeepLinkTarget.NodeAudit(record.snapshotId)) }) { Text("查看节点树与安全护栏") }
+            OutlinedButton(onClick = { endCapture(); onOpen(DeepLinkTarget.NodeAudit(record.snapshotId)) }) { Text(ui.getString(R.string.full_view_controls_and_safety_decisions)) }
         }
     }
 
+    if (recentsPrompt && state.recentsHandoff) {
+        val session = state.sessionId
+        TrustedAlertDialog(session.orEmpty(), onInvalidated = { recentsPrompt = false },
+            title = { Text(stringResource(R.string.cua_recent_apps)) },
+            text = { Text(stringResource(R.string.cua_recents_handoff)) },
+            confirmButton = { proof -> NoemaAction(stringResource(R.string.cua_recent_apps), {
+                proof.approve {
+                    recentsPrompt = false
+                    endCapture()
+                    val activity = app.foregroundActivity
+                    if (session != null && activity != null) CuaRuntime.openRecentsFromCenter(activity, session)
+                }
+            }) }, dismissButton = { proof -> NoemaAction(stringResource(R.string.full_cancel), proof::invalidate) })
+    }
+
     if (showTargets) CuaTargetPicker(
-        targets, refreshingTargets,
+        targets, refreshingTargets, choices, profileHandoffs,
+        onOpenProfile = { target ->
+            endCapture()
+            showTargets = false
+            if (!CuaRuntime.openProfileHandoff(app, target)) android.widget.Toast.makeText(app, ui.getString(R.string.full_profile_unavailable),
+                android.widget.Toast.LENGTH_SHORT).show()
+        },
         onDismiss = { showTargets = false },
         onSelect = { packageName ->
-            selected = packageName
-            showTargets = false
+            choices = if (packageName in choices) choices - packageName
+                else if (choices.size < 5) choices + packageName else choices
         },
         onOpenPermissions = {
             openSystem(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${app.packageName}".toUri()))
@@ -296,6 +328,7 @@ internal fun CuaCenterRoute(
 
 @Composable
 private fun CuaSavedScripts(app: NoemaApplication, host: AppFlavorHost, lifecycle: Lifecycle.State, canReplay: Boolean) {
+    val ui = androidx.compose.ui.platform.LocalResources.current
     val offered by host.offeredScript.collectAsStateWithLifecycle()
     val replay by host.replay.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -314,65 +347,101 @@ private fun CuaSavedScripts(app: NoemaApplication, host: AppFlavorHost, lifecycl
             withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.asImageBitmap() }
         } else null
     }
-    NoemaSettingsGroup("快捷脚本") {
+    NoemaSettingsGroup(ui.getString(R.string.full_saved_macros)) {
         val modifier = Modifier.padding(horizontal = NoemaSpacing.Content, vertical = NoemaSpacing.Small)
         offered?.let { draft ->
-            NoemaSettingsRow("最近通过核验的脚本",
-                "${draft.script.steps.size} 步 · ${draft.targetPackage}。保存后，步骤与输入文字会留在此设备上。",
+            var name by remember(draft) { mutableStateOf(draft.targetPackage) }
+            val parameters = remember(draft) { androidx.compose.runtime.mutableStateMapOf<Int, String>() }
+            var description by remember(draft) { mutableStateOf("") }
+            OutlinedTextField(name, { if (it.length <= 80) name = it }, modifier.fillMaxWidth(),
+                singleLine = true, label = { Text(stringResource(R.string.cua_macro_name)) })
+            OutlinedTextField(description, { if (it.length <= 400) description = it }, modifier.fillMaxWidth(),
+                singleLine = true, label = { Text(stringResource(R.string.cua_macro_description)) })
+            draft.script.steps.forEachIndexed { index, step ->
+                if (step is dev.noema.cua.InputTextCommand) {
+                    OutlinedTextField(parameters[index].orEmpty(), { value ->
+                        if (value.length <= 32) {
+                            if (value.isEmpty()) parameters.remove(index) else parameters[index] = value
+                        }
+                    }, modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text(stringResource(R.string.cua_input_parameter, index + 1)) })
+                }
+            }
+            NoemaSettingsRow(ui.getString(R.string.full_last_verified_script),
+                ui.getString(R.string.full_save_macro_scope, draft.script.steps.size, draft.targetPackage),
                 NoemaIcon.Folder)
-            NoemaAction("保存至快捷脚本", {
+            NoemaAction(ui.getString(R.string.full_save_macro), {
                 saving = true
                 scope.launch {
                     try {
-                        message = if (host.saveScript(draft)) "已保存到此设备" else "无法保存脚本"
+                        message = if (host.saveScript(draft, name, description, parameters.toMap())) ui.getString(R.string.full_saved_on_this_device) else ui.getString(R.string.full_could_not_save_script)
                         revision++
                     } finally {
                         saving = false
                     }
                 }
-            }, enabled = !saving && lifecycle == Lifecycle.State.RESUMED, modifier = modifier)
+            }, enabled = name.isNotBlank() && !saving && lifecycle == Lifecycle.State.RESUMED, modifier = modifier)
         }
-        if (saved.isEmpty()) Text("已保存的脚本可在本机直接回放。", modifier, style = NoemaTypography.BodySmall)
+        if (saved.isEmpty()) Text(ui.getString(R.string.full_saved_macros_can_be_replayed_on_this_device), modifier, style = NoemaTypography.BodySmall)
         for (item in saved) {
+            val arguments = remember(item.id) { androidx.compose.runtime.mutableStateMapOf<String, String>() }
+            for (key in item.draft.script.parameterNames) {
+                OutlinedTextField(arguments[key].orEmpty(), { if (it.length <= 1_000) arguments[key] = it },
+                    modifier.fillMaxWidth(), singleLine = true, label = { Text(key) })
+            }
             val timestamp = remember(item.savedAt) {
                 val date = Date(item.savedAt)
                 "${DateFormat.getDateFormat(app).format(date)} ${DateFormat.getTimeFormat(app).format(date)}"
             }
-            NoemaSettingsRow(item.draft.targetPackage, "${item.draft.script.steps.size} 步 · $timestamp", NoemaIcon.Folder)
+            NoemaSettingsRow(item.name, listOf(item.description, item.draft.targetPackage, ui.getString(R.string.full_step_count_time, item.draft.script.steps.size, timestamp)).filter { it.isNotBlank() }.joinToString(" · "), NoemaIcon.Folder)
             FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                NoemaAction("本地回放", {
-                    message = if (host.startReplay(item.id)) null else "当前无法启动回放"
+                NoemaAction(ui.getString(R.string.full_replay), {
+                    message = if (host.startReplay(item.id, arguments.toMap()).also { if (it) arguments.clear() }) null else ui.getString(R.string.full_replay_is_currently_unavailable)
                 }, enabled = lifecycle == Lifecycle.State.RESUMED && canReplay && !replay.running)
-                TextButton(onClick = { remove = item }, enabled = !replay.running) { Text("删除") }
+                TextButton(onClick = { remove = item }, enabled = !replay.running) { Text(ui.getString(R.string.full_delete)) }
             }
         }
         message?.let { Text(it, modifier, style = NoemaTypography.BodySmall) }
-        replay.message?.let { Text(it, modifier, style = NoemaTypography.BodySmall) }
+        replay.label?.let { Text(ui.getString(it), modifier, style = NoemaTypography.BodySmall) }
+        replay.result?.let { result ->
+            val outcome = when (result.stop) {
+                null -> R.string.runtime_complete
+                dev.noema.cua.CuaScriptStop.Stopped -> R.string.runtime_stopped
+                dev.noema.cua.CuaScriptStop.Blocked -> R.string.runtime_blocked
+                dev.noema.cua.CuaScriptStop.TargetNotVisible -> R.string.runtime_target_background
+                dev.noema.cua.CuaScriptStop.TargetMissing -> R.string.runtime_target_missing
+                dev.noema.cua.CuaScriptStop.TimedOut -> R.string.runtime_timed_out
+                dev.noema.cua.CuaScriptStop.HandedToUser -> R.string.runtime_handed_off
+                dev.noema.cua.CuaScriptStop.EffectUnknown -> R.string.runtime_unknown_effect
+            }
+            Text(ui.getString(R.string.runtime_replay_progress, result.steps.size, result.totalSteps, ui.getString(outcome)),
+                modifier, style = NoemaTypography.BodySmall)
+        }
         replay.result?.let { result ->
             TextButton(onClick = { showReceipt = !showReceipt }, modifier = modifier) {
-                Text(if (showReceipt) "收起回执" else "查看回执")
+                Text(if (showReceipt) ui.getString(R.string.full_hide_receipt) else ui.getString(R.string.full_view_receipt))
             }
             if (showReceipt) {
-                Text(result.summary(), modifier, style = NoemaTypography.BodySmall)
-                preview?.let { Image(it, "本地回放终态", modifier.fillMaxWidth().heightIn(max = 440.dp)) }
+                Text(result.summary(host.strings, display = true), modifier, style = NoemaTypography.BodySmall)
+                preview?.let { Image(it, ui.getString(R.string.full_final_replay_screen), modifier.fillMaxWidth().heightIn(max = 440.dp)) }
             }
         }
     }
     remove?.let { item ->
         AlertDialog(
             onDismissRequest = { remove = null },
-            title = { Text("删除快捷脚本") },
+            title = { Text(ui.getString(R.string.full_delete_macro)) },
             text = { Text(item.draft.targetPackage) },
             confirmButton = {
                 TextButton(onClick = {
                     remove = null
                     scope.launch {
-                        if (!host.removeScript(item.id)) message = "无法删除脚本"
+                        if (!host.removeScript(item.id)) message = ui.getString(R.string.full_could_not_delete_macro)
                         revision++
                     }
-                }) { Text("删除") }
+                }) { Text(ui.getString(R.string.full_delete)) }
             },
-            dismissButton = { TextButton(onClick = { remove = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { remove = null }) { Text(ui.getString(R.string.full_cancel)) } },
         )
     }
 }
@@ -386,37 +455,38 @@ private fun CuaPermission(
     action: String,
     open: () -> Unit,
 ) {
+    val ui = androidx.compose.ui.platform.LocalResources.current
     NoemaSettingsGroup(label) {
         NoemaSettingsRow(instructions, icon = icon) {
-            StatusPill(if (available) "已就绪" else "需设置", if (available) StatusTone.Ready else StatusTone.Pending)
+            StatusPill(if (available) ui.getString(R.string.full_ready) else ui.getString(R.string.full_setup_required), if (available) StatusTone.Ready else StatusTone.Pending)
         }
         if (!available) NoemaAction(action, open,
             modifier = Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Small))
     }
 }
 
-private fun cuaPhaseLabel(phase: CuaPhase) = when (phase) {
-    CuaPhase.Idle -> "未开启会话"
-    CuaPhase.Arming -> "等待确认悬浮窗可见"
-    CuaPhase.Observing -> "已授权观察所选应用"
-    CuaPhase.Executing -> "核对当前窗口并执行"
-    CuaPhase.HandedOff -> "请在目标应用手动完成"
-    CuaPhase.Completed -> "任务已完成"
-    CuaPhase.Paused -> "会话已暂停"
-    CuaPhase.Stopped -> "会话已停止"
+private fun cuaPhaseLabel(ui: android.content.res.Resources, phase: CuaPhase) = when (phase) {
+    CuaPhase.Idle -> ui.getString(R.string.full_no_active_session)
+    CuaPhase.Arming -> ui.getString(R.string.full_confirm_that_the_overlay_is_visible)
+    CuaPhase.Observing -> ui.getString(R.string.full_authorized_to_observe_selected_app)
+    CuaPhase.Executing -> ui.getString(R.string.full_verifying_the_current_window)
+    CuaPhase.HandedOff -> ui.getString(R.string.full_complete_this_step_in_the_target_app)
+    CuaPhase.Completed -> ui.getString(R.string.full_task_complete)
+    CuaPhase.Paused -> ui.getString(R.string.full_session_paused)
+    CuaPhase.Stopped -> ui.getString(R.string.full_session_stopped)
 }
 
-private fun projectionLabel(state: CuaProjectionState) = when (state) {
-    CuaProjectionState.Idle -> "尚未请求系统投屏"
-    is CuaProjectionState.AwaitingConsent -> "等待系统同意"
-    is CuaProjectionState.Capturing -> "等待当前目标窗口的可信单帧"
-    is CuaProjectionState.Ready -> "单帧已核验，投屏已释放"
+private fun projectionLabel(ui: android.content.res.Resources, state: CuaProjectionState) = when (state) {
+    CuaProjectionState.Idle -> ui.getString(R.string.full_screen_capture_has_not_been_requested)
+    is CuaProjectionState.AwaitingConsent -> ui.getString(R.string.full_waiting_for_system_consent)
+    is CuaProjectionState.Capturing -> ui.getString(R.string.full_waiting_for_a_verified_frame_from_the_target_window)
+    is CuaProjectionState.Ready -> ui.getString(R.string.full_frame_verified_and_capture_released)
     is CuaProjectionState.Unavailable -> when (state.reason) {
-        CuaProjectionFailure.Declined -> "未授权投屏，仍可使用脱敏节点"
-        CuaProjectionFailure.NotificationUnavailable -> "通知急停不可用"
-        CuaProjectionFailure.Revoked -> "系统已结束投屏"
-        CuaProjectionFailure.UnsupportedTemplate -> "此应用没有可用的投屏模板"
+        CuaProjectionFailure.Declined -> ui.getString(R.string.full_screen_capture_declined_redacted_controls_remain_available)
+        CuaProjectionFailure.NotificationUnavailable -> ui.getString(R.string.full_notification_stop_is_unavailable)
+        CuaProjectionFailure.Revoked -> ui.getString(R.string.full_the_system_ended_screen_capture)
+        CuaProjectionFailure.UnsupportedTemplate -> ui.getString(R.string.full_no_capture_template_is_available_for_this_app)
         CuaProjectionFailure.StaleScope, CuaProjectionFailure.NoWindow, CuaProjectionFailure.UnsafeFrame,
-        CuaProjectionFailure.Unavailable, CuaProjectionFailure.Timeout -> "没有通过同帧校验，只显示脱敏节点"
+        CuaProjectionFailure.Unavailable, CuaProjectionFailure.Timeout -> ui.getString(R.string.full_frame_verification_failed_only_redacted_controls_are_available)
     }
 }

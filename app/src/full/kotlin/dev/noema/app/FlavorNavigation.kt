@@ -1,5 +1,6 @@
 package dev.noema.app
 
+import androidx.compose.ui.res.stringResource
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -11,8 +12,8 @@ import dev.noema.cua.CuaRuntime
 
 @Composable
 internal fun FlavorDrawerItems(onOpen: (DeepLinkTarget) -> Unit) {
-    DrawerItem("读屏与操控", DeepLinkTarget.CuaCenter, onOpen)
-    DrawerItem("Linux 环境", DeepLinkTarget.LinuxCenter, onOpen)
+    DrawerItem(stringResource(R.string.full_screen_access_and_control), DeepLinkTarget.CuaCenter, onOpen)
+    DrawerItem(stringResource(R.string.full_linux_environment), DeepLinkTarget.LinuxCenter, onOpen)
 }
 
 internal fun NavGraphBuilder.registerFlavorDestinations(

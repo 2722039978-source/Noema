@@ -39,18 +39,20 @@ internal object SessionJournalCodec {
         json.decodeFromString(StateWire.serializer(), value).decode(scope)
 
     fun model(value: ModelProfile): String = json.encodeToString(ModelWire.serializer(), ModelWire(
-        value.profileId, value.revision, value.modelId, value.endpoint.toASCIIString(), value.protocol.name,
+        value.profileId, value.revision, value.modelId, value.endpoint.toASCIIString(), value.protocol.name, value.allowLocalLoopback,
     ))
 
     fun model(value: String): ModelProfile = json.decodeFromString(ModelWire.serializer(), value).let {
-        ModelProfile(it.id, it.revision, it.model, URI.create(it.endpoint), LlmProtocol.valueOf(it.protocol))
+        ModelProfile(it.id, it.revision, it.model, URI.create(it.endpoint), LlmProtocol.valueOf(it.protocol), it.loopback)
     }
 
     fun event(value: AgentEvent): Encoded = when (value) {
         is AgentEvent.StateChanged -> Encoded("StateChanged", state(value.state), value.state.callId())
         is AgentEvent.AssistantText -> wire("AssistantText", EventWire(text = value.delta))
+        is AgentEvent.UserSteering -> wire("UserSteering", EventWire(text = value.text, answerOffset = value.answerOffset))
         is AgentEvent.PublicSummary -> wire("PublicSummary", EventWire(text = value.summary))
-        is AgentEvent.ToolTiming -> wire("ToolTiming", EventWire(elapsedMs = value.elapsedMs, text = value.summary), value.callId)
+        is AgentEvent.Usage -> wire("Usage", EventWire(attempt = value.attempt, tokens = value.tokens))
+        is AgentEvent.ToolTiming -> wire("ToolTiming", EventWire(elapsedMs = value.elapsedMs, text = value.summary, untrustedResult = value.untrustedResult), value.callId)
         is AgentEvent.CardUpsert -> Encoded("CardUpsert", json.encodeToString(CardEnvelope.serializer(), value.card),
             value.card.callId, value.card.cardId)
         is AgentEvent.ApprovalResolved -> wire("ApprovalResolved", EventWire(text = value.approvalId, approved = value.accepted))
@@ -151,9 +153,13 @@ internal object SessionJournalCodec {
 
     @Serializable
     private data class EventWire(
+        val attempt: Int? = null,
+        val answerOffset: Int? = null,
+        val tokens: dev.noema.agent.ModelUsage? = null,
         val text: String? = null,
         val approved: Boolean? = null,
         val elapsedMs: Long? = null,
+        val untrustedResult: Boolean? = null,
         val receipt: String? = null,
         val reason: String? = null,
         val effect: String? = null,
@@ -166,8 +172,10 @@ internal object SessionJournalCodec {
             require(version == 1)
             return when (row.kind) {
                 "AssistantText" -> AgentEvent.AssistantText(requireNotNull(text))
+                "UserSteering" -> AgentEvent.UserSteering(requireNotNull(text), requireNotNull(answerOffset).also { require(it >= 0) })
                 "PublicSummary" -> AgentEvent.PublicSummary(requireNotNull(text))
-                "ToolTiming" -> AgentEvent.ToolTiming(requireNotNull(row.callId), requireNotNull(elapsedMs).also { require(it >= 0) }, text)
+                "Usage" -> AgentEvent.Usage(requireNotNull(attempt), requireNotNull(tokens))
+                "ToolTiming" -> AgentEvent.ToolTiming(requireNotNull(row.callId), requireNotNull(elapsedMs).also { require(it >= 0) }, text, untrustedResult)
                 "ApprovalResolved" -> AgentEvent.ApprovalResolved(requireNotNull(text), requireNotNull(approved))
                 "EffectRecorded" -> AgentEvent.EffectRecorded(requireNotNull(row.callId), requireNotNull(receipt))
                 "ToolFailed" -> AgentEvent.ToolFailed(requireNotNull(row.callId), SkillResult.Failure(
@@ -229,5 +237,5 @@ internal object SessionJournalCodec {
     }
 
     @Serializable
-    private data class ModelWire(val id: String, val revision: String, val model: String, val endpoint: String, val protocol: String)
+    private data class ModelWire(val id: String, val revision: String, val model: String, val endpoint: String, val protocol: String, val loopback: Boolean = false)
 }

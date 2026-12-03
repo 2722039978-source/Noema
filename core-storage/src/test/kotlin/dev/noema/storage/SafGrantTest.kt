@@ -28,6 +28,14 @@ class SafGrantTest {
         assertNotEquals(replaced, epochs.observe("workspace", stamp.copy(treeUri = "content://documents/tree/other")))
     }
 
+    @Test fun createCapabilityTracksBothTheLiveGrantAndProviderDirectoryFlags() {
+        val write = android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val create = android.provider.DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE
+        assertEquals("SafCreate", safDirectoryCapability(write) { create })
+        assertEquals("SafWritable", safDirectoryCapability(write) { 0 })
+        assertEquals("ReadOnly", safDirectoryCapability(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) { error("revoked") })
+    }
+
     @Test fun trustedNewDocumentProviderRequiresTheAospPackageAndAuthorityAndSystemFlag() {
         assertTrue(verifiedExternalStorageCreate("com.android.externalstorage.documents", "com.android.externalstorage", true))
         assertFalse(verifiedExternalStorageCreate("com.android.externalstorage.documents", "com.android.externalstorage.documents", true))

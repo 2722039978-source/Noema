@@ -1,5 +1,10 @@
 package dev.noema.app
 
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.ui.platform.LocalContext
+
+import androidx.compose.ui.res.stringResource
+
 import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -29,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -93,6 +99,8 @@ internal fun ConversationTranscriptView(
     onConversationImage: ConversationImageLoader? = null,
     onRetryTurn: ((String) -> Unit)? = null,
     onCheckModelConfig: ((String?) -> Unit)? = null,
+    editInput: ((String) -> Unit)? = null,
+    branch: ((String) -> Unit)? = null,
 ) = key(temporary, conversationId) {
     val scroll = if (temporary) remember { LazyListState() } else rememberLazyListState()
     val following = if (temporary) remember { mutableStateOf(true) } else rememberSaveable { mutableStateOf(true) }
@@ -160,6 +168,9 @@ internal fun ConversationTranscriptView(
         if (onImage == null) null else { galleryId, image, placement ->
             ArtifactThumbnail(galleryId, image, placement, onImage)
         }
+    val context = LocalContext.current
+    val reader = remember(context, temporary) { if (temporary) null else MessageReader(context) }
+    androidx.lifecycle.compose.LifecycleStartEffect(reader) { onStopOrDispose { reader?.stop() } }
     val copy = if (temporary) null else transcriptClipboard()
     val openModelConfig: ((String?) -> Unit)? = onCheckModelConfig ?: if (!temporary) {
         { id -> onOpen(if (id == null) DeepLinkTarget.Connections else DeepLinkTarget.ModelDetail(id)) }
@@ -176,7 +187,13 @@ internal fun ConversationTranscriptView(
                 val checkConfig: (() -> Unit)? = openModelConfig?.let { callback -> { callback(turn.modelProfile?.profileId) } }
                 val failure = (turn.state as? AgentTurnState.Failed)?.takeIf { it.isModelFailure }
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium)) {
-                    UserBubble(turn, onConversationImage)
+                    SelectableMessage(temporary) { UserBubble(turn, onConversationImage) }
+                    if (editInput != null && !turn.busy && turn.input.isNotBlank()) {
+                        Row(Modifier.align(Alignment.End)) {
+                            ConversationIconButton(NoemaIcon.Pencil, stringResource(R.string.sys_edit_send)) { editInput(turn.input) }
+                            if (!temporary && branch != null) ConversationIconButton(NoemaIcon.Diff, stringResource(R.string.sys_branch)) { branch(turn.turnId) }
+                        }
+                    }
                     ThinkingCapsule(turn)
                     if (failure != null) ModelFailureCard(failure, checkConfig)
                     if (latest && turn.state is AgentTurnState.Paused) {
@@ -198,15 +215,29 @@ internal fun ConversationTranscriptView(
                             border = BorderStroke(NoemaSpacing.Hairline, NoemaColors.Hairline),
                         ) {
                             Column(Modifier.padding(NoemaSpacing.Content)) {
-                                Text("此版本无法预览", style = NoemaTypography.BodySmall, color = NoemaColors.Ink)
-                                NoemaAction("查看本轮审计", { onOpen(audit) })
+                                Text(stringResource(R.string.ui_preview_unavailable_for_this_version), style = NoemaTypography.BodySmall, color = NoemaColors.Ink)
+                                NoemaAction(stringResource(R.string.ui_view_turn_audit), { onOpen(audit) })
                             }
                         }
                     }
-                    if (turn.assistantText.isNotEmpty()) ConversationMarkdownView(turn.assistantText, copy)
+                    val answer = if (turn.busy) turn.streamingAnswer?.collectAsState()?.value
+                        ?.takeIf { it.length >= turn.assistantText.length } ?: turn.assistantText else turn.assistantText
+                    var offset = 0
+                    for (correction in turn.steering) {
+                        val end = correction.answerOffset.coerceIn(offset, answer.length)
+                        val segment = answer.substring(offset, end)
+                        if (segment.isNotEmpty()) SelectableMessage(temporary) {
+                            ConversationMarkdownView(segment, copy, turn.turnId.takeUnless { temporary })
+                        }
+                        SelectableMessage(temporary) { UserBubble(turn.copy(input = correction.text, attachments = emptyList()), null) }
+                        offset = end
+                    }
+                    if (answer.length > offset) SelectableMessage(temporary) {
+                        ConversationMarkdownView(answer.substring(offset), copy, turn.turnId.takeUnless { temporary })
+                    }
                     val retry = onRetryTurn?.takeIf { latest && !turn.busy && turn.canRetry }
                     if (!turn.busy && (turn.assistantText.isNotEmpty() || retry != null)) {
-                        ResponseActions(turn, copy, retry)
+                        ResponseActions(turn, copy, retry, reader)
                     }
                 }
             }
@@ -226,7 +257,7 @@ internal fun ConversationTranscriptView(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconGlyph(NoemaIcon.ChevronDown, Modifier.size(16.dp))
-                    Text("回到底部", style = NoemaTypography.Micro, color = NoemaColors.Ink)
+                    Text(stringResource(R.string.ui_back_to_latest), style = NoemaTypography.Micro, color = NoemaColors.Ink)
                 }
             }
         }
@@ -234,11 +265,20 @@ internal fun ConversationTranscriptView(
 }
 
 @Composable
+private fun SelectableMessage(temporary: Boolean, content: @Composable () -> Unit) {
+    if (temporary) content() else androidx.compose.foundation.text.selection.SelectionContainer(content = content)
+}
+
+@Composable
 private fun transcriptClipboard(): (String) -> Unit {
+    val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     return { value ->
-        scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Noema", value))) }
+        scope.launch {
+            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Noema", value)))
+            if (android.os.Build.VERSION.SDK_INT < 33) android.widget.Toast.makeText(context, R.string.sys_copied, android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 }
 
@@ -255,7 +295,7 @@ private fun UserBubble(turn: ConversationTurn, onImage: ConversationImageLoader?
             if (turn.attachments.isNotEmpty()) {
                 val owner = turn.registeredTurn
                 if (onImage != null && owner != null) ConversationAttachmentStrip(turn.attachments, owner, onImage)
-                else Text("图片附件 · ${turn.attachments.size} 张", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+                else Text(stringResource(R.string.attachment_count, turn.attachments.size), style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
             }
             if (turn.input.isNotEmpty()) Text(turn.input, style = NoemaTypography.Body, color = NoemaColors.Ink)
         }
@@ -270,25 +310,26 @@ private fun PausedTurn(
     onResumeTurn: ((String) -> Unit)?,
     onCheckModelConfig: (() -> Unit)?,
 ) {
+    val labelContext = LocalContext.current
     val reason = (turn.state as AgentTurnState.Paused).reason
     val config = onCheckModelConfig?.takeIf {
         reason == PauseReason.MissingCredential || reason == PauseReason.ModelRequestEncoding || reason == PauseReason.Budget
     }
     Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-            if (config != null) NoemaAction("检查模型配置", config, NoemaActionVariant.Primary)
+            if (config != null) NoemaAction(stringResource(R.string.ui_check_model_settings), config, NoemaActionVariant.Primary)
             if (onResumeTurn != null && reason != PauseReason.ModelContinuationUnavailable) {
-                NoemaAction("继续任务", { onResumeTurn(turn.turnId) },
+                NoemaAction(stringResource(R.string.ui_continue_task), { onResumeTurn(turn.turnId) },
                     if (config == null) NoemaActionVariant.Primary else NoemaActionVariant.Outlined)
             }
             if (!temporary && (reason == PauseReason.EffectUnknown || reason == PauseReason.ModelContinuationUnavailable ||
-                    turn.resumeMessage != null)) {
-                NoemaAction("查看本轮审计", { onOpen(DeepLinkTarget.TurnAudit(turn.turnId)) })
+                    turn.resumeMessage != null || turn.resumeLabel != null)) {
+                NoemaAction(stringResource(R.string.ui_view_turn_audit), { onOpen(DeepLinkTarget.TurnAudit(turn.turnId)) })
             }
         }
-        val guidance = turn.resumeMessage ?: when (reason) {
-            PauseReason.ModelRequestEncoding -> "请检查模型配置和本轮输入。"
-            PauseReason.ModelContinuationUnavailable -> "请核对本轮状态，再发送新消息。"
+        val guidance = turn.resumeLabel?.let { stringResource(it) } ?: turn.resumeMessage?.let(labelContext::localizedRunDiagnostic) ?: when (reason) {
+            PauseReason.ModelRequestEncoding -> labelContext.getString(R.string.label_check_the_model_configuration_and_this_turn)
+            PauseReason.ModelContinuationUnavailable -> labelContext.getString(R.string.label_check_this_turn_s_status_before_sending)
             else -> null
         }
         guidance?.let { Text(it, color = NoemaColors.InkMuted, style = NoemaTypography.BodySmall) }
@@ -299,12 +340,27 @@ private fun PausedTurn(
 private fun ModelFailureCard(state: AgentTurnState.Failed, onCheckModelConfig: (() -> Unit)?) {
     val oldPrefix = "模型流未成功完成 · "
     val legacyReason = StreamFailure.entries.firstOrNull { state.safeMessage == oldPrefix + it.name }
-    val message = legacyReason?.let { LlmStreamEvent.Failed(it).userMessage() }
-        ?: state.safeMessage.ifBlank { LlmStreamEvent.Failed(StreamFailure.Provider).userMessage() }
+    val reason = legacyReason ?: StreamFailure.entries.firstOrNull { state.safeMessage == LlmStreamEvent.Failed(it).userMessage() }
+    val message = when (reason) {
+        StreamFailure.Authentication -> stringResource(R.string.model_error_authentication)
+        StreamFailure.ProxyAuthentication -> stringResource(R.string.model_error_proxyauthentication)
+        StreamFailure.Tls -> stringResource(R.string.model_error_tls)
+        StreamFailure.Network -> stringResource(R.string.model_error_network)
+        StreamFailure.RateLimited -> stringResource(R.string.model_error_ratelimited)
+        StreamFailure.Malformed -> stringResource(R.string.model_error_malformed)
+        StreamFailure.Truncated -> stringResource(R.string.model_error_truncated)
+        StreamFailure.Filtered -> stringResource(R.string.model_error_filtered)
+        StreamFailure.Provider -> stringResource(R.string.model_error_provider)
+        else -> {
+            val context = LocalContext.current
+            dev.noema.agent.localizedModelHttpFailure(state.safeMessage, context.modelSetupLabels())
+                ?: context.localizedRunDiagnostic(state.safeMessage).ifBlank { stringResource(R.string.model_error_provider) }
+        }
+    }
     Surface(Modifier.fillMaxWidth(), color = StatusTone.Danger.background, shape = NoemaShapes.Card) {
         Column(Modifier.padding(NoemaSpacing.Content), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
             Text(message, style = NoemaTypography.BodySmall, color = StatusTone.Danger.foreground)
-            if (onCheckModelConfig != null) NoemaAction("检查模型配置", onCheckModelConfig, NoemaActionVariant.Primary)
+            if (onCheckModelConfig != null) NoemaAction(stringResource(R.string.ui_check_model_settings), onCheckModelConfig, NoemaActionVariant.Primary)
         }
     }
 }
@@ -313,8 +369,9 @@ private val AgentTurnState.Failed.isModelFailure: Boolean
     get() = reason == RunFailure.Provider || reason == RunFailure.Protocol
 
 @Composable
-private fun ResponseActions(turn: ConversationTurn, copy: ((String) -> Unit)?, retry: ((String) -> Unit)?) {
-    if (turn.modelId == null && copy == null && retry == null) return
+private fun ResponseActions(turn: ConversationTurn, copy: ((String) -> Unit)?, retry: ((String) -> Unit)?, reader: MessageReader?) {
+    val labelContext = LocalContext.current
+
     Column(Modifier.fillMaxWidth()) {
         HorizontalDivider(color = NoemaColors.Hairline)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -324,27 +381,33 @@ private fun ResponseActions(turn: ConversationTurn, copy: ((String) -> Unit)?, r
             } else {
                 Spacer(Modifier.weight(1f))
             }
-            if (copy != null && turn.assistantText.isNotEmpty()) {
-                ConversationIconButton(NoemaIcon.Clipboard, "复制回复") { copy(turn.assistantText) }
+            if (reader != null && turn.assistantText.isNotEmpty()) {
+                val speaking = reader.speaking == turn.turnId
+                ConversationIconButton(if (speaking) NoemaIcon.Stop else NoemaIcon.Speaker,
+                    stringResource(if (speaking) R.string.sys_stop_speech else R.string.sys_speak)) { reader.toggle(turn.turnId, turn.assistantText) }
             }
-            if (retry != null) ConversationIconButton(NoemaIcon.Retry, "重试回复") { retry(turn.turnId) }
+            if (copy != null && turn.assistantText.isNotEmpty()) {
+                ConversationIconButton(NoemaIcon.Clipboard, labelContext.getString(R.string.label_copy_reply)) { copy(turn.assistantText) }
+            }
+            if (retry != null) ConversationIconButton(NoemaIcon.Retry, labelContext.getString(R.string.label_retry_response)) { retry(turn.turnId) }
         }
     }
 }
 
 @Composable
 private fun ThinkingCapsule(turn: ConversationTurn) {
+    val labelContext = LocalContext.current
     var expanded by remember { mutableStateOf(false) }
-    val status = turnStatus(turn.state)
+    val status = turnStatus(turn.state, labelContext)
     val elapsed = turn.elapsedMs?.let(::formatElapsed)
     val tone = turnTone(turn.state)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         Row(
             Modifier.heightIn(min = NoemaSpacing.TouchTarget).clip(NoemaShapes.Pill)
-                .clickable(role = Role.Button, onClickLabel = if (expanded) "收起思考记录" else "展开思考记录") {
+                .clickable(role = Role.Button, onClickLabel = if (expanded) labelContext.getString(R.string.label_collapse_reasoning_details) else labelContext.getString(R.string.label_expand_reasoning_details)) {
                     expanded = !expanded
                 }
-                .semantics { stateDescription = if (expanded) "已展开" else "已收起" },
+                .semantics { stateDescription = if (expanded) labelContext.getString(R.string.label_expanded) else labelContext.getString(R.string.label_collapsed) },
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
@@ -353,7 +416,14 @@ private fun ThinkingCapsule(turn: ConversationTurn) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
             ) {
-                Box(Modifier.size(6.dp).background(tone.foreground, CircleShape))
+                val pulse = if (tone == StatusTone.Active) {
+                    val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "task")
+                    transition.animateFloat(initialValue = 0.35f, targetValue = 1f,
+                        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                            androidx.compose.animation.core.tween(850), androidx.compose.animation.core.RepeatMode.Reverse),
+                        label = "pulse").value
+                } else 1f
+                Box(Modifier.size(6.dp).background(tone.foreground.copy(alpha = pulse), CircleShape))
                 Text(
                     if (elapsed != null) "$status · $elapsed" else status,
                     Modifier.weight(1f, fill = false),
@@ -371,30 +441,48 @@ private fun ThinkingCapsule(turn: ConversationTurn) {
                 verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
             ) {
                 if (turn.modelId != null) {
-                    val effective = turn.effectiveReasoning?.let(::reasoningLabel)
-                    val configuration = listOfNotNull(turn.modelId, turn.effort.tier.name, effective).joinToString(" · ")
+                    val effective = turn.effectiveReasoning?.let { reasoningLabel(it, labelContext) }
+                    val configuration = listOfNotNull(turn.modelId, labelContext.getString(turn.effort.tier.labelResource()), effective).joinToString(" · ")
                     Text(configuration, style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+                }
+                val readings = turn.usageByAttempt.values
+                if (readings.isNotEmpty()) {
+                    val input = readings.sumIfComplete { it.inputTokens }
+                    val output = readings.sumIfComplete { it.outputTokens }
+                    Text(stringResource(R.string.sys_usage, input ?: "—", output ?: "—"), style = NoemaTypography.Micro)
+                    if (readings.all { it.estimatedUsd != null }) {
+                        Text(stringResource(R.string.sys_estimate, String.format(Locale.ROOT, "%.6f", readings.sumOf { it.estimatedUsd!! })),
+                            style = NoemaTypography.Micro)
+                    }
                 }
                 turn.modelOrigin?.let { Text(it, style = NoemaTypography.Hash, color = NoemaColors.InkMuted) }
                 turn.publicSummaries.forEach { summary -> Text(summary, style = NoemaTypography.BodySmall, color = NoemaColors.Ink) }
                 turn.steps.forEach { step ->
+                    val label = step.argument?.let { stringResource(step.labelRes, it) } ?: stringResource(step.labelRes)
                     val time = step.elapsedMs?.let(::formatElapsed)
                     Text(
-                        if (time == null) step.label else "${step.label} · $time",
+                        if (time == null) label else "$label · $time",
                         style = NoemaTypography.Micro,
                         color = NoemaColors.InkMuted,
                     )
                 }
                 if (turn.failureMessage != null && turn.failureMessage != status) {
-                    Text(turn.failureMessage, style = NoemaTypography.Micro, color = StatusTone.Danger.foreground)
+                    Text(labelContext.localizedRunDiagnostic(turn.failureMessage), style = NoemaTypography.Micro, color = StatusTone.Danger.foreground)
                 }
             }
         }
     }
 }
 
+internal fun Collection<dev.noema.agent.ModelUsage>.sumIfComplete(read: (dev.noema.agent.ModelUsage) -> Int?): Long? {
+    var total = 0L
+    if (isEmpty()) return null
+    for (usage in this) total += read(usage) ?: return null
+    return total
+}
+
 private fun formatElapsed(ms: Long): String =
-    if (ms < 1000) "$ms ms" else String.format(Locale.ROOT, "%.1f 秒", ms / 1000.0)
+    if (ms < 1000) "$ms ms" else String.format(Locale.ROOT, "%.1f s", ms / 1000.0)
 
 private fun turnTone(state: AgentTurnState): StatusTone = when (state) {
     AgentTurnState.Input, is AgentTurnState.Reasoning, is AgentTurnState.Tooling, is AgentTurnState.Executing -> StatusTone.Active
@@ -404,25 +492,31 @@ private fun turnTone(state: AgentTurnState): StatusTone = when (state) {
     is AgentTurnState.Failed -> StatusTone.Danger
 }
 
-private fun turnStatus(state: AgentTurnState): String = when (state) {
-    AgentTurnState.Input, is AgentTurnState.Reasoning -> "思考中"
-    is AgentTurnState.Tooling -> "检查工具调用"
-    is AgentTurnState.Executing -> "执行中"
-    is AgentTurnState.AwaitingApproval -> "等待本机确认"
-    is AgentTurnState.Delivered -> if (state.outcome == DeliveryOutcome.Completed) "已完成" else "部分完成"
-    is AgentTurnState.Cancelled -> "已停止"
-    is AgentTurnState.Failed -> if (state.isModelFailure) "模型请求失败" else state.safeMessage.ifBlank { "运行失败" }
+private fun turnStatus(state: AgentTurnState, context: android.content.Context): String = when (state) {
+    AgentTurnState.Input, is AgentTurnState.Reasoning -> context.getString(R.string.sys_state_thinking)
+    is AgentTurnState.Tooling -> context.getString(R.string.sys_state_tools)
+    is AgentTurnState.Executing -> context.getString(R.string.sys_state_running)
+    is AgentTurnState.AwaitingApproval -> context.getString(R.string.sys_state_approval)
+    is AgentTurnState.Delivered -> if (state.outcome == DeliveryOutcome.Completed) context.getString(R.string.sys_state_done) else context.getString(R.string.sys_state_partial)
+    is AgentTurnState.Cancelled -> context.getString(R.string.sys_state_stopped)
+    is AgentTurnState.Failed -> if (state.isModelFailure) context.getString(R.string.sys_state_model_error) else context.conversationFailureText(state.safeMessage).ifBlank { context.getString(R.string.sys_state_run_error) }
     is AgentTurnState.Paused -> when (state.reason) {
-        PauseReason.User -> "已暂停"
-        PauseReason.MissingCredential -> "等待配置模型或密钥"
-        PauseReason.MissingGrant -> "等待授权"
-        PauseReason.ApprovalExpired -> "审批已过期"
-        PauseReason.Budget -> "当前上下文超出模型预算"
-        PauseReason.Conflict -> "检测到版本冲突"
-        PauseReason.EffectUnknown -> "等待核对执行结果"
-        PauseReason.ProcessDeath -> "运行已中断"
-        PauseReason.BackgroundRestricted -> "等待前台继续"
-        PauseReason.ModelRequestEncoding -> "[REQUEST-ENCODE] 模型请求编码失败"
-        PauseReason.ModelContinuationUnavailable -> "模型工具续传信息已失效"
+        PauseReason.User -> context.getString(R.string.sys_state_paused)
+        PauseReason.MissingCredential -> context.getString(R.string.sys_state_needs_model)
+        PauseReason.MissingGrant -> context.getString(R.string.sys_state_grant)
+        PauseReason.ApprovalExpired -> context.getString(R.string.sys_state_expired)
+        PauseReason.Budget -> context.getString(R.string.sys_state_budget)
+        PauseReason.Conflict -> context.getString(R.string.sys_state_conflict)
+        PauseReason.EffectUnknown -> context.getString(R.string.sys_state_effect)
+        PauseReason.ProcessDeath -> context.getString(R.string.sys_state_interrupted)
+        PauseReason.BackgroundRestricted -> context.getString(R.string.sys_state_background)
+        PauseReason.ModelRequestEncoding -> context.getString(R.string.sys_state_encode)
+        PauseReason.ModelContinuationUnavailable -> context.getString(R.string.sys_state_unavailable)
     }
+}
+
+private fun android.content.Context.conversationFailureText(message: String): String = when (message) {
+    "chat.attachment_unavailable", getString(R.string.legacy_chat_attachment_failure) -> getString(R.string.chat_attachment_unavailable)
+    "chat.memory_unavailable", getString(R.string.legacy_chat_memory_failure) -> getString(R.string.chat_memory_unavailable)
+    else -> localizedRunDiagnostic(message)
 }

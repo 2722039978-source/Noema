@@ -1,5 +1,19 @@
 package dev.noema.app
 
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Text
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.activity.compose.PredictiveBackHandler
+import dev.noema.design.IconGlyph
+import dev.noema.design.NoemaIcon
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.widget.Toast
@@ -32,8 +46,12 @@ import dev.noema.skills.DeepLinkTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+@kotlinx.serialization.Serializable
+private data object AppSettingsDestination
+
 @Composable
-internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime, onOpenTemporary: () -> Unit) {
+internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime, intake: ConversationIntake? = null, onOpenTemporary: () -> Unit) {
+    val labelContext = androidx.compose.ui.platform.LocalContext.current
     val navController = rememberNavController()
     val state = runtime.state.collectAsStateWithLifecycle()
     val taskRequest = app.taskForeground.openRequests.collectAsStateWithLifecycle()
@@ -66,7 +84,17 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
         }
     }
     LifecycleResumeEffect(runtime) { onPauseOrDispose { runtime.retainWorkspacePage(null) } }
+    val availableWidth = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp().value }
+    val rail = availableWidth >= 600
+    val wide = availableWidth >= 720
+    val previewSaver = remember { androidx.compose.runtime.saveable.Saver<DeepLinkTarget?, String>(
+        save = { it?.let { target -> kotlinx.serialization.json.Json.encodeToString(DeepLinkTarget.serializer(), target) } },
+        restore = { encoded -> runCatching { kotlinx.serialization.json.Json.decodeFromString(DeepLinkTarget.serializer(), encoded) }.getOrNull() },
+    ) }
+    var preview by androidx.compose.runtime.saveable.rememberSaveable(stateSaver = previewSaver) { mutableStateOf<DeepLinkTarget?>(null) }
+    var backFraction by remember { mutableFloatStateOf(0f) }
     val newConversation = {
+        preview = null
         cuaOrigin?.let(app.flavorHost::abandonVisiblePage)
         cuaOrigin = null
         runtime.reset()
@@ -83,7 +111,12 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
         if (target == DeepLinkTarget.CuaCenter) {
             cuaOrigin = navController.currentBackStackEntry?.visiblePage(navController)?.takeIf { it.isVisible() }
         }
-        if (target == DeepLinkTarget.Home) newConversation() else navController.open(target)
+        if (wide && (target is DeepLinkTarget.ArtifactPreview || target is DeepLinkTarget.Lightbox || target is DeepLinkTarget.Diff)) {
+            preview = target
+        } else {
+            preview = null
+            if (target == DeepLinkTarget.Home) newConversation() else navController.open(target)
+        }
     }
     val deleteConversation: suspend (String) -> Boolean = { id ->
         val deleted = runtime.deleteConversation(id)
@@ -93,9 +126,12 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
         deleted
     }
     val activated: (Long?) -> Unit = { elapsed ->
-        if (elapsed != null) Toast.makeText(context, "连接成功 · $elapsed ms", Toast.LENGTH_SHORT).show()
+        if (elapsed != null) Toast.makeText(context, labelContext.getString(R.string.detail_connected_ms, elapsed), Toast.LENGTH_SHORT).show()
         back()
         if (navController.currentDestination?.hasRoute<DeepLinkTarget.Connections>() == true) back()
+    }
+    LaunchedEffect(intake?.pending?.id) {
+        if (intake?.pending != null && navController.currentDestination?.hasRoute<DeepLinkTarget.Home>() != true) newConversation()
     }
     LaunchedEffect(taskRequest.value) {
         taskRequest.value?.let { id ->
@@ -103,6 +139,27 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
             app.taskForeground.consumeOpenRequest(id)
         }
     }
+    LaunchedEffect(wide) {
+        if (!wide) preview?.let { preview = null; navController.open(it) }
+    }
+    val current by navController.currentBackStackEntryAsState()
+    Row(Modifier.fillMaxSize()) {
+        if (rail) {
+            NavigationRail {
+                val chat = current?.destination?.let { it.hasRoute<DeepLinkTarget.Chat>() || it.hasRoute<DeepLinkTarget.Home>() } == true
+                NavigationRailItem(selected = chat, onClick = {
+                    if (!chat && !navController.popBackStack<DeepLinkTarget.Chat>(false)) navController.popBackStack<DeepLinkTarget.Home>(false)
+                    preview = null
+                }, icon = { IconGlyph(NoemaIcon.Model) }, label = { Text(stringResource(R.string.sys_rail_chat)) })
+                NavigationRailItem(selected = current?.destination?.hasRoute<DeepLinkTarget.Library>() == true,
+                    onClick = { open(DeepLinkTarget.Library) }, icon = { IconGlyph(NoemaIcon.Document) },
+                    label = { Text(stringResource(R.string.sys_library)) })
+                NavigationRailItem(selected = current?.destination?.hasRoute<DeepLinkTarget.Workspaces>() == true,
+                    onClick = { open(DeepLinkTarget.Workspaces) }, icon = { IconGlyph(NoemaIcon.Folder) },
+                    label = { Text(stringResource(R.string.sys_workspace)) })
+            }
+        }
+        Box(Modifier.weight(1f).fillMaxHeight()) {
     NavHost(
         navController, startDestination = DeepLinkTarget.Home,
         enterTransition = { fadeIn(tween(155)) + slideInHorizontally(tween(185)) { it / 18 } },
@@ -116,6 +173,7 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
             ConversationScreen(
                 state = state.value,
                 conversationId = null,
+                intake = intake,
                 onToggleTemporary = onOpenTemporary,
                 onNewConversation = newConversation,
                 onOpen = open,
@@ -143,6 +201,12 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
                 onImage = images,
                 onOpenCuaCenter = navController.liveCuaEntry()?.let { { open(DeepLinkTarget.CuaCenter) } },
                 workspaceCapsule = { WorkspaceBindingCapsule(app.workspaces, app.workspaceAuthorization, page) { open(DeepLinkTarget.Workspaces) } },
+                onLoadMoreHistory = runtime::loadMoreHistory,
+                searchHistory = { query, limit -> app.database.searchDao().conversations(query, limit).map {
+                    ConversationHistoryItem(it.conversationId, it.title, it.lastActiveAt)
+                } },
+                quickText = remember(app) { QuickTextActions(app) },
+                onSettings = { navController.navigate(AppSettingsDestination) },
                 onRenameConversation = runtime::renameConversation,
                 onDeleteConversation = deleteConversation,
             )
@@ -165,6 +229,16 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
                     local.showSubmission(runtime.submitWithImages(target.conversationId, text, photos, page))
                 },
                 onConversationImage = conversationImages,
+                onBranch = { turnId -> coroutine.launch {
+                    val title = local.getString(R.string.sys_branch_title, state.value.conversation(target.conversationId)?.title.orEmpty())
+                    val branchId = try { runtime.branchConversation(target.conversationId, turnId, title) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { null }
+                    if (page.isVisible()) {
+                        if (branchId != null) open(DeepLinkTarget.Chat(branchId))
+                        else Toast.makeText(local, R.string.sys_branch_failed, Toast.LENGTH_SHORT).show()
+                    }
+                } },
                 onRetryTurn = { turnId -> coroutine.launch {
                     local.showSubmission(runtime.retryVisible(target.conversationId, turnId, page))
                 } },
@@ -174,6 +248,12 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
                 onImage = images,
                 onOpenCuaCenter = navController.liveCuaEntry()?.let { { open(DeepLinkTarget.CuaCenter) } },
                 workspaceCapsule = { WorkspaceBindingCapsule(app.workspaces, app.workspaceAuthorization, page) { open(DeepLinkTarget.Workspaces) } },
+                onLoadMoreHistory = runtime::loadMoreHistory,
+                searchHistory = { query, limit -> app.database.searchDao().conversations(query, limit).map {
+                    ConversationHistoryItem(it.conversationId, it.title, it.lastActiveAt)
+                } },
+                quickText = remember(app) { QuickTextActions(app) },
+                onSettings = { navController.navigate(AppSettingsDestination) },
                 onRenameConversation = runtime::renameConversation,
                 onDeleteConversation = deleteConversation,
                 onOpenCalendar = { turnId, eventRef ->
@@ -200,6 +280,7 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
             )
             RunApprovalDialog(state.value.conversation(target.conversationId), runtime, target.conversationId)
         }
+        composable<AppSettingsDestination> { ApplicationSettingsScreen(app, back) }
         composable<DeepLinkTarget.Library> {
             LibraryRoute(app, back, open)
         }
@@ -263,12 +344,36 @@ internal fun NoemaNavigation(app: NoemaApplication, runtime: ConversationRuntime
         }
         registerFlavorDestinations(app, back, open, currentCuaOrigin = { cuaOrigin })
     }
+        }
+        if (wide && preview != null) {
+            val close = { preview = null }
+            val currentPreview = preview
+            Box(Modifier.weight(1f).fillMaxHeight().graphicsLayer {
+                translationX = size.width * backFraction / 5
+                alpha = 1f - backFraction * 0.35f
+            }) {
+                when (currentPreview) {
+                    is DeepLinkTarget.ArtifactPreview -> ArtifactRoute(currentPreview, app, close, open)
+                    is DeepLinkTarget.Lightbox -> LightboxRoute(currentPreview, app, close)
+                    is DeepLinkTarget.Diff -> WorkspaceDiffRoute(currentPreview, app, close)
+                    else -> Unit
+                }
+            }
+            PredictiveBackHandler { events ->
+                try {
+                    events.collect { backFraction = it.progress }
+                    close()
+                } finally { backFraction = 0f }
+            }
+        }
+    }
 }
 
 internal fun Context.showSubmission(result: ConversationSubmission): Boolean = when (result) {
     is ConversationSubmission.Accepted -> true
     is ConversationSubmission.Rejected -> {
-        Toast.makeText(this, result.message, Toast.LENGTH_SHORT).show()
+        val message = result.limit?.let { getString(result.message, it) } ?: getString(result.message)
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         false
     }
 }

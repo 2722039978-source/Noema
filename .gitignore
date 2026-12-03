@@ -16,6 +16,8 @@ signing.properties
 *.apk
 *.aab
 *.idsig
+*.log
+*.log.*
 release-dist/
 /toolpack-linux/src/main/jniLibs/arm64-v8a/
 /toolpack-linux/src/main/assets/noema-linux/

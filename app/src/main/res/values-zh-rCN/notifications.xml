@@ -1,0 +1,19 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="notice_temp_title">Noema 正在运行任务</string>
+    <string name="notice_temp_body">任务运行中</string>
+    <string name="notice_prepare">准备任务</string>
+    <string name="notice_model">等待模型结果</string>
+    <string name="notice_tools">核对工具与权限</string>
+    <string name="notice_execution">执行与回读核验</string>
+    <string name="notice_approval">等待本机确认</string>
+    <string name="notice_download">正在下载并校验文件</string>
+    <string name="notice_title">Noema 任务进行中</string>
+    <string name="notice_channel">任务进度</string>
+    <string name="notice_description">显示用户启动的任务进度、停止入口和待确认提醒</string>
+    <string name="notice_stop">停止</string>
+    <string name="notice_steer">追加输入</string>
+    <string name="notice_message">输入新的任务消息</string>
+    <string name="notice_pending">Noema 等待确认</string>
+    <string name="notice_verified">%1$s · 已核验 %2$d 项</string>
+</resources>

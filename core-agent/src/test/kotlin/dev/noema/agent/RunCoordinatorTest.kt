@@ -32,6 +32,34 @@ import java.io.IOException
 import java.net.URI
 
 class RunCoordinatorTest {
+    @Test fun queuedSteeringReachesNextModelRequestWithoutApprovingOrDispatchingStaleCalls() = runBlocking {
+        val reading = CompletableDeferred<Unit>()
+        val proceed = CompletableDeferred<Unit>()
+        val fixture = Fixture { req ->
+            if (req.messages.size == 1) flow {
+                emit(LlmStreamEvent.TextDelta("first"))
+                reading.complete(Unit)
+                proceed.await()
+                emit(LlmStreamEvent.Completed(listOf(call)))
+            } else {
+                assertEquals("只需要说明", (req.messages.last() as ModelMessage.User).text)
+                flowOf(LlmStreamEvent.Completed(emptyList()))
+            }
+        }
+        val run = fixture.coordinator(this)
+        val work = requireNotNull(run.start(input))
+        reading.await()
+        assertTrue(run.steer("只需要说明"))
+        proceed.complete(Unit)
+        work.join()
+        assertEquals(0, fixture.dispatchCount)
+        assertFalse(run.steer("late"))
+        assertTrue(fixture.journal.entries.any { it.event == AgentEvent.UserSteering("只需要说明", 5) })
+        val stale = fixture.journal.entries.mapNotNull { it.event as? AgentEvent.ToolFailed }.single()
+        assertEquals(call.callId, stale.callId)
+        assertEquals(ToolEffectState.NotDispatched, stale.failure.effectState)
+    }
+
     private val scope = SessionScope.Persistent(TurnRef("chat", "turn", "run"))
     private val profile = ModelProfile("profile", "1", "model", URI("https://example.org/v1/chat/completions"), LlmProtocol.OpenAiChat)
     private val tool = ProviderTool("noema_t0001", SkillKey("calendar.query", "1", "b".repeat(64)), "Query", JsonObject(emptyMap()), setOf("schema"))
@@ -113,6 +141,49 @@ class RunCoordinatorTest {
         assertEquals(AgentTurnState.Paused(PauseReason.EffectUnknown, ResumeStage.Executing, null), run.status.value.state)
         assertTrue(fixture.journal.entries.any { it.event is AgentEvent.EffectRecorded })
         assertFalse(fixture.journal.entries.toString().contains("private log data"))
+    }
+
+    @Test
+    fun textIsBatchedOnTheTimerAndPhaseBoundaries() = runBlocking {
+        val checkpoint = CompletableDeferred<Unit>()
+        var textWrites = 0
+        var firstTokenAt = 0L
+        val fixture = Fixture { flow {
+            firstTokenAt = System.nanoTime()
+            repeat(200) { emit(LlmStreamEvent.TextDelta("a")) }
+            checkpoint.await()
+            emit(LlmStreamEvent.TextDelta("b"))
+            emit(LlmStreamEvent.PublicSummary("summary"))
+            emit(LlmStreamEvent.TextDelta("c"))
+            emit(LlmStreamEvent.Completed(emptyList()))
+        } }
+        fixture.journal.afterAppend = { update ->
+            if (update.events.any { it.event is AgentEvent.AssistantText }) {
+                if (++textWrites == 1) assertTrue(System.nanoTime() - firstTokenAt >= 450_000_000L)
+                checkpoint.complete(Unit)
+            }
+        }
+        val run = fixture.coordinator(this)
+        withTimeout(5_000) { requireNotNull(run.start(input)).join() }
+        val visible = fixture.journal.entries.map { it.event }.filter { it is AgentEvent.AssistantText || it is AgentEvent.PublicSummary }
+        assertEquals(listOf(AgentEvent.AssistantText("a".repeat(200)), AgentEvent.AssistantText("b"),
+            AgentEvent.PublicSummary("summary"), AgentEvent.AssistantText("c")), visible)
+        assertEquals(3, textWrites)
+    }
+
+    @Test
+    fun continuousStreamMayOutliveItsIndividualReadDeadline() = runBlocking {
+        val fixture = Fixture { flow {
+            repeat(8) {
+                kotlinx.coroutines.delay(25)
+                emit(LlmStreamEvent.TextDelta("x"))
+            }
+            emit(LlmStreamEvent.Completed(emptyList()))
+        } }
+        val run = fixture.coordinator(this, firstByte = 100, idleRead = 100)
+        requireNotNull(run.start(input)).join()
+        assertEquals(AgentTurnState.Delivered(DeliveryOutcome.Completed, emptyList()), run.status.value.state)
+        assertEquals(1, fixture.requestCount)
     }
 
     @Test
@@ -566,7 +637,7 @@ class RunCoordinatorTest {
             else {
                 assertEquals(listOf(
                     ModelMessage.ToolReply(call.callId, "No events", setOf("tool-source")),
-                    ModelMessage.ToolReply(second.callId, "No events", setOf("tool-source")),
+                    ModelMessage.ToolReply(second.callId, "No events\n本机提示：连续两次相同调用得到了相同结果。请重新核对目标、参数和已取得的回执。", setOf("tool-source")),
                     followUp,
                 ), request.messages.drop(2))
                 assertTrue("approved-image-source" in request.requiredSourceRefs)
@@ -660,9 +731,91 @@ class RunCoordinatorTest {
         ExecutionGrantRef("tool-grant", (request.subject as PermissionSubject.Tool).callId, request.epoch)
     )
 
+    @Test fun independentReadsOverlapThreeAtATimeAndPublishInPlanOrder() = runBlocking {
+        for (sameResource in listOf(false, true)) {
+            val calls = (1..5).map { call.copy(callId = "read-$it", arguments = JsonObject(mapOf("page" to JsonPrimitive(it)))) }
+            val fixture = Fixture { request ->
+                flowOf(LlmStreamEvent.Completed(if (request.requestId == "request-1") calls else emptyList()))
+            }
+            var active = 0
+            var peak = 0
+            fixture.readResource = { if (sameResource) "shared" else it.callId }
+            fixture.performTool = { invocation ->
+                active++
+                peak = maxOf(peak, active)
+                kotlinx.coroutines.delay(if (invocation == calls.first()) 60 else 10)
+                active--
+                fixture.successFor(invocation)
+            }
+            requireNotNull(fixture.coordinator(this).start(input)).join()
+            assertEquals(if (sameResource) 1 else 3, peak)
+            assertEquals(calls.map { it.callId }, fixture.journal.entries.mapNotNull { (it.event as? AgentEvent.EffectRecorded)?.callId })
+        }
+    }
+
+    @Test fun independentCoordinatorsDoNotSerializeEachOthersResourceLocks() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fun response(request: LlmRequest) = flowOf(LlmStreamEvent.Completed(if (request.messages.size == 1) listOf(call) else emptyList()))
+        val first = Fixture(response = ::response)
+        first.performTool = { entered.complete(Unit); release.await(); first.successFor(it) }
+        val otherScope = SessionScope.Persistent(TurnRef("another-chat", "another-turn", "another-run"))
+        val other = Fixture(scope = otherScope, response = ::response)
+        val held = requireNotNull(first.coordinator(this).start(input))
+        try {
+            withTimeout(2_000) { entered.await() }
+            val second = other.coordinator(this)
+            withTimeout(2_000) { requireNotNull(second.start(input)).join() }
+            assertTrue(second.status.value.state is AgentTurnState.Delivered)
+            assertEquals(1, other.dispatchCount)
+        } finally { release.complete(Unit); held.join() }
+    }
+
+    @Test fun cancelPreservesCompletedSiblingReceiptsBehindABlockedRead() = runBlocking {
+        val calls = listOf(call.copy(callId = "slow"), call.copy(callId = "done"))
+        val completed = CompletableDeferred<Unit>()
+        val fixture = Fixture { flowOf(LlmStreamEvent.Completed(calls)) }
+        fixture.readResource = { it.callId }
+        fixture.performTool = {
+            if (it.callId == "slow") awaitCancellation()
+            completed.complete(Unit)
+            fixture.successFor(it)
+        }
+        val run = fixture.coordinator(this)
+        val job = requireNotNull(run.start(input))
+        withTimeout(2_000) { completed.await() }
+        assertTrue(run.stop(CancelReason.User))
+        job.join()
+        val events = fixture.journal.entries.map { it.event }
+        assertEquals(listOf("done"), events.filterIsInstance<AgentEvent.CardUpsert>().map { it.card.callId })
+        assertEquals(listOf("slow"), events.filterIsInstance<AgentEvent.ToolFailed>().map { it.callId })
+    }
+
+    @Test fun firstTokenAndFollowingBatchReachLiveDisplayBeforeJournalFlush() = runBlocking {
+        val next = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val fixture = Fixture { flow {
+            emit(LlmStreamEvent.TextDelta("a"))
+            next.await()
+            emit(LlmStreamEvent.TextDelta("b"))
+            finish.await()
+            emit(LlmStreamEvent.Completed(emptyList()))
+        } }
+        val run = fixture.coordinator(this)
+        val job = requireNotNull(run.start(input))
+        withTimeout(300) { run.streamingAnswer.first { it == "a" } }
+        next.complete(Unit)
+        withTimeout(300) { run.streamingAnswer.first { it == "ab" } }
+        assertFalse(fixture.journal.entries.any { it.event is AgentEvent.AssistantText })
+        finish.complete(Unit)
+        job.join()
+        assertEquals(listOf("ab"), fixture.journal.entries.mapNotNull { (it.event as? AgentEvent.AssistantText)?.delta })
+    }
+
     private inner class Fixture(
         private val requestProfile: ModelProfile = profile,
         private val effectiveReasoning: EffectiveReasoning = EffectiveReasoning.EndpointDefault,
+        private val scope: SessionScope.Persistent = this@RunCoordinatorTest.scope,
         private val response: (LlmRequest) -> Flow<LlmStreamEvent>,
     ) {
         val journal = TestJournal()
@@ -674,6 +827,7 @@ class RunCoordinatorTest {
         var invalidations = 0
         var boundArgsDigest: String? = null
         var repeatIntent: String? = null
+        var readResource: (ProviderCall) -> String? = { null }
         var followUp: (String) -> ModelMessage.User? = { null }
         var deliveryIds: List<String> = emptyList()
         var finishDelivery: suspend () -> TurnDelivery = { TurnDelivery.Verified(DeliveryOutcome.Completed, emptyList()) }
@@ -687,7 +841,7 @@ class RunCoordinatorTest {
             success.copy(cards = success.cards.map { it.copy(callId = call.callId) }, receiptRef = "receipt-${call.callId}")
         }
 
-        fun coordinator(parent: kotlinx.coroutines.CoroutineScope): RunCoordinator<SessionScope.Persistent> = RunCoordinator(
+        fun coordinator(parent: kotlinx.coroutines.CoroutineScope, firstByte: Long = 120_000, idleRead: Long = 90_000): RunCoordinator<SessionScope.Persistent> = RunCoordinator(
             scope, parent, journal, object : LlmProviderClient {
                 override val protocol = requestProfile.protocol
                 override fun stream(request: LlmRequest): Flow<LlmStreamEvent> {
@@ -718,7 +872,7 @@ class RunCoordinatorTest {
                     resolveCount++
                     val request = PermissionRequest(scope, PermissionSubject.Tool(call.callId, tool.key, "Read"),
                         boundArgsDigest ?: canonicalCallArguments(call.arguments).sha256, "calendar:chosen", epoch, PermissionGate.Tool)
-                    return ToolPreparation.Valid(request, repeatIntent = repeatIntent) {
+                    return ToolPreparation.Valid(request, repeatIntent = repeatIntent, readResource = readResource(call)) {
                         dispatchCount++
                         performTool(call)
                     }
@@ -730,7 +884,7 @@ class RunCoordinatorTest {
 
                 override suspend fun deliver(scope: SessionScope.Persistent, operationIds: List<String>, epoch: Long) =
                     finishDelivery()
-            }, wallClock = { 0L })
+            }, wallClock = { 0L }, firstByteTimeoutMs = firstByte, idleReadTimeoutMs = idleRead)
     }
 
     private inner class TestJournal : RunJournal<SessionScope.Persistent> {

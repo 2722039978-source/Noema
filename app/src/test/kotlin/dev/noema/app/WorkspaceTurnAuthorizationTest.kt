@@ -20,7 +20,7 @@ class WorkspaceTurnAuthorizationTest {
     private val registered = SessionScope.Persistent(TurnRef("chat", "turn", "run"))
 
     @Test
-    fun onlyTheRegisteredVisibleSubmissionConsumesTheSelection() {
+    fun onlyTheRegisteredVisibleSubmissionConsumesTheSelection() = runBlocking {
         val approvals = WorkspaceTurnAuthorization()
         approvals.grant(page, root)
         assertNull(approvals.pendingFor(null)) // Notification input has no visible page.
@@ -35,7 +35,7 @@ class WorkspaceTurnAuthorizationTest {
     }
 
     @Test
-    fun losingThePageOrChangingTheRegisteredGrantInvalidatesTheSelection() {
+    fun losingThePageOrChangingTheRegisteredGrantInvalidatesTheSelection() = runBlocking {
         val approvals = WorkspaceTurnAuthorization()
         var visible = true
         val owner = VisibleConversationPage("page", "chat") { visible }
@@ -61,7 +61,7 @@ class WorkspaceTurnAuthorizationTest {
     }
 
     @Test
-    fun aHomeGrantCanBindToTheNewlyCreatedConversationOnlyOnce() {
+    fun aHomeGrantCanBindToTheNewlyCreatedConversationOnlyOnce() = runBlocking {
         val approvals = WorkspaceTurnAuthorization()
         val home = VisibleConversationPage("home", null) { true }
         approvals.grant(home, root)
@@ -70,7 +70,7 @@ class WorkspaceTurnAuthorizationTest {
     }
 
     @Test
-    fun managedBindingFollowsTheConversationAndRevokesOlderAuthority() {
+    fun managedBindingFollowsTheConversationAndRevokesOlderAuthority() = runBlocking {
         val managed = root.copy(backendKind = "Managed", treeUri = null, authority = null, rootDocumentId = null)
         val approvals = WorkspaceTurnAuthorization()
         val home = VisibleConversationPage("home", null) { true }
@@ -94,7 +94,21 @@ class WorkspaceTurnAuthorizationTest {
     }
 
     @Test
-    fun safNeverAcquiresManagedPermissionsAndStillNeedsTheVisiblePage() {
+    fun externalBindingIsRetainedForVisibleRoundsAndRevokedOnUnbind() = runBlocking {
+        val approvals = WorkspaceTurnAuthorization()
+        approvals.grant(page, root)
+        assertEquals(root, approvals.consume(page, registered, requireNotNull(approvals.pendingFor(page)), root))
+        val bound = requireNotNull(approvals.boundFor(page))
+        assertFalse(bound.autoApprove)
+        assertEquals(root.lastCheckedAt, bound.safGeneration)
+        assertNull(approvals.boundFor(null))
+        assertNull(approvals.managedFor(page))
+        assertTrue(approvals.unbind(page))
+        assertFalse(approvals.isCurrent("chat", bound))
+    }
+
+    @Test
+    fun safNeverAcquiresManagedPermissionsAndStillNeedsTheVisiblePage() = runBlocking {
         val approvals = WorkspaceTurnAuthorization()
         assertFalse(approvals.bindManaged(page, root))
         approvals.grant(page, root)

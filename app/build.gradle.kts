@@ -7,6 +7,9 @@ import org.w3c.dom.Element
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.ZipFile
+import java.util.jar.JarFile
+import java.security.KeyStore
+import com.android.aapt.Resources.XmlNode
 import java.util.zip.ZipEntry
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -44,14 +47,15 @@ fun localSigningValue(property: String, environment: String): String? = provider
 
 android {
     namespace = "dev.noema.app"
+    bundle.language.enableSplit = false
     compileSdk = 36
     buildToolsVersion = "36.0.0"
     defaultConfig {
         applicationId = "dev.noema.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.1.7"
+        versionCode = 9
+        versionName = "0.1.8"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "distribution"
@@ -59,6 +63,7 @@ android {
         create("full") { dimension = "distribution" }
         create("play") { dimension = "distribution" }
     }
+    if (officeEnabled) sourceSets.getByName("testFull").resources.srcDir(project(":toolpack-office").file("src/test/resources"))
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -96,6 +101,10 @@ kotlin {
     sourceSets.named("main") {
         kotlin.srcDir(if (officeEnabled) "src/office/kotlin" else "src/noOffice/kotlin")
     }
+    if (officeEnabled) {
+        sourceSets.named("test") { kotlin.srcDir("src/testOffice/kotlin") }
+        sourceSets.named("testFull") { kotlin.srcDir("src/testFullOffice/kotlin") }
+    }
 }
 dependencies {
     // Newer Compose BOMs selected by Lint require compileSdk 37.
@@ -119,6 +128,7 @@ dependencies {
     implementation(project(":toolpack-workspace"))
     implementation(project(":toolpack-device"))
     implementation(project(":toolpack-mcp"))
+    implementation(project(":toolpack-web"))
     // Use the 4.x security patch on API 36. OkHttp 5.5.1's Android AAR requires compileSdk 37.
     //noinspection NewerVersionAvailable
     implementation("com.squareup.okhttp3:okhttp:4.12.1")
@@ -156,7 +166,7 @@ val cuaClassName = Regex(
     "dev\\.noema\\.(?:cua\\..+|app\\.(?!CuaAudit(?:Node|Display|ScreenKt)(?:\\\$.*)?$)Cua[^.]+)",
 )
 // The shared DeepLinkTarget.LinuxCenter wire marker has no implementation in Play.
-val linuxClassName = Regex("(?:dev\\.noema\\.(?:linux\\..+|app\\.(?:Linux|LocalMcp)[^.]+)|com\\.jcraft\\.jsch\\..+)")
+val linuxClassName = Regex("(?:dev\\.noema\\.(?:linux\\..+|app\\.(?:Linux|LocalMcp|OfflineStdioPool)[^.]*)|com\\.jcraft\\.jsch\\..+)")
 val linuxRuntime = rootProject.layout.projectDirectory.dir("toolpack-linux/src/main/jniLibs/arm64-v8a")
 val linuxRequired = providers.gradleProperty("noema.linux.requireBinaries").map(String::toBooleanStrict).orElse(false)
 val cuaManifestPermissions = setOf(
@@ -321,6 +331,60 @@ androidComponents.onVariants { variant ->
         }
     }
     (if (release) verifyReleaseFlavorIsolation else verifyFlavorIsolation).configure { dependsOn(checkVariant) }
+}
+
+// Inspect the actual signed delivery bundle, including its protobuf manifest and embedded R8 mapping.
+androidComponents.onVariants(androidComponents.selector().withName("playRelease")) { variant ->
+    val bundle = variant.artifacts.get(SingleArtifact.BUNDLE)
+    val verify = tasks.register("verifyPlayReleaseBundle") {
+        group = "verification"
+        inputs.file(bundle)
+        dependsOn("verifyPlayReleaseIsolation")
+        doLast {
+            val certificate = android.signingConfigs.findByName("localRelease")?.let { signing ->
+                val store = KeyStore.getInstance(checkNotNull(signing.storeFile), checkNotNull(signing.storePassword).toCharArray())
+                checkNotNull(store.getCertificate(checkNotNull(signing.keyAlias)))
+            }
+            JarFile(bundle.get().asFile, true).use { jar ->
+                val entries = jar.entries().asSequence().filterNot { it.isDirectory }.toList()
+                check(entries.map { it.name }.distinct().size == entries.size)
+                val buffer = ByteArray(65536)
+                for (entry in entries.filterNot { it.name.startsWith("META-INF/") }) {
+                    jar.getInputStream(entry).use { data -> while (data.read(buffer) != -1) { /* JAR signature verification */ } }
+                    if (certificate != null) check(entry.codeSigners?.all { it.signerCertPath.certificates.first() == certificate } == true &&
+                        !entry.codeSigners.isNullOrEmpty()) { "Unexpected or absent release signature on " + entry.name }
+                }
+                val dex = entries.filter { it.name.matches(Regex("base/dex/classes[0-9]*\\.dex")) }
+                    .flatMap { jar.getInputStream(it).use { stream -> readDexClassNames(stream.readBytes()) } }
+                check(dex.isNotEmpty() && dex.none { cuaClassName.matches(it) || linuxClassName.matches(it) })
+                val mapping = checkNotNull(jar.getJarEntry("BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map"))
+                jar.getInputStream(mapping).bufferedReader().useLines { lines ->
+                    check(lines.filter { it.endsWith(':') && !it.startsWith(' ') }.none {
+                        val name = it.substringBefore(" -> ")
+                        cuaClassName.matches(name) || linuxClassName.matches(name)
+                    }) { "Full-only class found in bundle mapping" }
+                }
+                val runtimeNames = linuxRuntime.asFile.list().orEmpty().toSet()
+                check(entries.none { entry -> entry.name.startsWith("base/assets/noema-linux/") ||
+                    (entry.name.startsWith("base/lib/") && entry.name.substringAfterLast('/') in runtimeNames) })
+                val manifest = jar.getInputStream(checkNotNull(jar.getJarEntry("base/manifest/AndroidManifest.xml"))).use(XmlNode::parseFrom)
+                fun checkElement(node: XmlNode) {
+                    if (!node.hasElement()) return
+                    val element = node.element
+                    for (attr in element.attributeList) check(!attr.value.startsWith("dev.noema.cua.") &&
+                        attr.value !in cuaManifestPermissions && attr.value !in setOf("android.permission.BIND_ACCESSIBILITY_SERVICE",
+                            "android.permission.HIDE_OVERLAY_WINDOWS", "android.accessibilityservice", "mediaProjection")) {
+                        "Full-only system entry in Play bundle"
+                    }
+                    element.childList.forEach(::checkElement)
+                }
+                check(manifest.hasElement() && manifest.element.name == "manifest")
+                checkElement(manifest)
+            }
+            logger.lifecycle("Play AAB isolation verified. Release certificate verified: ${certificate != null}")
+        }
+    }
+    tasks.matching { it.name == "bundlePlayRelease" }.configureEach { finalizedBy(verify) }
 }
 
 // DEX class_defs points through type_ids and string_ids to definitions, without counting references.

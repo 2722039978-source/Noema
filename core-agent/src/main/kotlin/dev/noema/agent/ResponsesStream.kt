@@ -13,6 +13,7 @@ internal class ResponsesStream(
         var completed: ProviderCall? = null
     }
 
+    private val official = request.profile.endpoint.host.equals("api.openai.com", ignoreCase = true)
     private val calls = mutableMapOf<String, Call>()
     private val reasoning = sortedMapOf<Int, JsonObject>()
     private var responseId: String? = null
@@ -117,6 +118,7 @@ internal class ResponsesStream(
 
     private fun finish(response: JsonObject): LlmStreamEvent {
         checkResponseIdentity(response)
+        observeUsage(response.objectValue("usage"))
         if (response.requireText("status") != "completed") malformed()
         if (refused) return LlmStreamEvent.Failed(StreamFailure.Filtered)
         val output = response.arrayValue("output") ?: malformed()
@@ -135,7 +137,7 @@ internal class ResponsesStream(
                     val block = reasoning[index] ?: item
                     if (block.requireText("id") != item.requireText("id")) malformed()
                     if (block.text("encrypted_content").isNullOrEmpty()) {
-                        if (calls.isNotEmpty()) throw ProviderStreamException(StreamFailure.Truncated)
+                        if (calls.isNotEmpty() && official) throw ProviderStreamException(StreamFailure.Truncated)
                     } else {
                         continuation += block
                     }

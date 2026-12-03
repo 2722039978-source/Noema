@@ -16,6 +16,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,13 +68,13 @@ fun SkillCard(
         is SkillUiPayload.VectorChart -> {
             CardContainer(modifier) {
                 CardBody(primary) { VectorChartDisplay(payload) }
-                TextButton(onClick = audit) { Text("本轮审计") }
+                TextButton(onClick = audit) { Text(stringResource(R.string.card_turn_audit)) }
             }
         }
         is SkillUiPayload.DeliverableFile -> {
             CardContainer(modifier) {
                 CardBody(primary) { FileSummary(payload) }
-                TextButton(onClick = audit) { Text("本轮回执") }
+                TextButton(onClick = audit) { Text(stringResource(R.string.card_turn_receipt)) }
             }
         }
         is SkillUiPayload.CodeDiffSummary -> {
@@ -80,9 +82,9 @@ fun SkillCard(
                 CardBody(primary) { DiffSummary(payload) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     TextButton(onClick = { onOpen(DeepLinkTarget.WorkspaceFiles(payload.workspaceId, card.turnId)) }) {
-                        Text("草稿队列")
+                        Text(stringResource(R.string.card_draft_queue))
                     }
-                    TextButton(onClick = audit) { Text("审计与撤销") }
+                    TextButton(onClick = audit) { Text(stringResource(R.string.card_audit_and_undo)) }
                 }
             }
         }
@@ -98,7 +100,7 @@ fun SkillCard(
         is SkillUiPayload.CuaStepPreview -> {
             CardContainer(modifier) {
                 CardBody(primary) { CuaSummary(payload) }
-                if (onOpenCuaCenter != null) TextButton(onClick = onOpenCuaCenter) { Text("读屏与操控") }
+                if (onOpenCuaCenter != null) TextButton(onClick = onOpenCuaCenter) { Text(stringResource(R.string.card_screen_controls)) }
             }
         }
     }
@@ -118,13 +120,13 @@ private fun GalleryCard(
                     Box(
                         Modifier.weight(1f).aspectRatio(if (pair.size == 1) 1.85f else 1.15f).clip(NoemaShapes.Card)
                             .background(NoemaColors.Surface).border(NoemaSpacing.Hairline, NoemaColors.Hairline, NoemaShapes.Card)
-                            .clickable(role = Role.Button, onClickLabel = "查看大图") {
+                            .clickable(role = Role.Button, onClickLabel = stringResource(R.string.card_view_image)) {
                                 onOpen(DeepLinkTarget.Lightbox(gallery.galleryId, image.assetId))
                             },
                     ) {
                         if (thumbnail != null) thumbnail(gallery.galleryId, image, Modifier.matchParentSize())
                         else Text(
-                            "图像预览不可用",
+                            stringResource(R.string.card_image_preview_unavailable),
                             Modifier.align(Alignment.Center),
                             style = NoemaTypography.Micro,
                             color = NoemaColors.InkMuted,
@@ -145,7 +147,7 @@ private fun GalleryCard(
                 }
             }
         }
-        TextButton(onClick = { onOpen(DeepLinkTarget.Library) }) { Text("全部图像 · ${gallery.totalCount} 张") }
+        TextButton(onClick = { onOpen(DeepLinkTarget.Library) }) { Text(stringResource(R.string.card_all_images, gallery.totalCount)) }
     }
 }
 
@@ -185,15 +187,15 @@ private fun FileSummary(payload: SkillUiPayload.DeliverableFile) {
 
 @Composable
 private fun DiffSummary(payload: SkillUiPayload.CodeDiffSummary) {
-    Text("文件变更", style = NoemaTypography.Body, color = NoemaColors.Ink)
+    Text(stringResource(R.string.card_file_changes), style = NoemaTypography.Body, color = NoemaColors.Ink)
     val added = payload.addedLines
     val removed = payload.removedLines
     Row(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         if (added != null && removed != null) {
-            Badge("+$added 增行", NoemaColors.DiffAddInk, NoemaColors.DiffAddSurface)
-            Badge("−$removed 删行", NoemaColors.DiffRemoveInk, NoemaColors.DiffRemoveSurface)
+            Badge(stringResource(R.string.card_diff_added, added), NoemaColors.DiffAddInk, NoemaColors.DiffAddSurface)
+            Badge(stringResource(R.string.card_diff_removed, removed), NoemaColors.DiffRemoveInk, NoemaColors.DiffRemoveSurface)
         } else {
-            Badge("摘要对照", NoemaColors.InkMuted, NoemaColors.Canvas)
+            Badge(stringResource(R.string.card_compare_digests), NoemaColors.InkMuted, NoemaColors.Canvas)
         }
     }
     Text(diffLabel(payload.status), style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
@@ -201,24 +203,25 @@ private fun DiffSummary(payload: SkillUiPayload.CodeDiffSummary) {
 
 @Composable
 private fun CalendarSummary(payload: SkillUiPayload.CalendarReceipt, onOpenCalendar: ((String) -> Unit)?) {
+    val context = LocalContext.current
     Text(calendarTitle(payload.operation), style = NoemaTypography.Body, color = NoemaColors.Ink)
     for (entry in payload.entries) {
         Text(entry.title, style = NoemaTypography.BodySmall, color = NoemaColors.Ink)
-        val time = calendarTime(entry)
+        val time = calendarTime(context, entry)
         Text(time, style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
         if (onOpenCalendar != null) {
             TextButton(onClick = { onOpenCalendar(entry.eventRef) }, modifier = Modifier.semantics {
-                contentDescription = "在日历中看 ${entry.title}"
-            }) { Text("在日历中看") }
+                contentDescription = context.getString(R.string.card_calendar_entry, entry.title)
+            }) { Text(stringResource(R.string.card_open_in_calendar)) }
         }
     }
     val state = when (payload.outcome) {
-        CalendarOutcome.Observed -> "查询结果"
-        CalendarOutcome.Verified -> "回读已核验"
-        CalendarOutcome.Mismatch -> "回读与预期不符"
-        CalendarOutcome.EffectUnknown -> "等待核对结果"
+        CalendarOutcome.Observed -> stringResource(R.string.card_query_result)
+        CalendarOutcome.Verified -> stringResource(R.string.card_result_verified)
+        CalendarOutcome.Mismatch -> stringResource(R.string.card_verification_mismatch)
+        CalendarOutcome.EffectUnknown -> stringResource(R.string.card_needs_reconciliation)
     }
-    Text("$state · ${payload.totalCount} 项", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
+    Text(stringResource(R.string.card_count_results, state, payload.totalCount), style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
 }
 
 @Composable
@@ -226,18 +229,18 @@ private fun CuaSummary(payload: SkillUiPayload.CuaStepPreview) {
     Text(payload.targetAppLabel, style = NoemaTypography.Body, color = NoemaColors.Ink)
     Text("${cuaAction(payload.actionClass)} · ${payload.safeTargetLabel}", style = NoemaTypography.BodySmall, color = NoemaColors.Ink)
     val decision = when (payload.decision) {
-        DecisionKind.Allow -> "允许"
-        DecisionKind.Ask -> "需确认"
-        DecisionKind.Deny -> "已拦截"
+        DecisionKind.Allow -> stringResource(R.string.card_allowed)
+        DecisionKind.Ask -> stringResource(R.string.card_confirmation_required)
+        DecisionKind.Deny -> stringResource(R.string.card_blocked)
     }
     val outcome = when (payload.effectState) {
-        CuaEffectState.Proposed -> "预览"
-        CuaEffectState.AwaitingApproval -> "等待本机确认"
-        CuaEffectState.NotDispatched -> "尚未分发"
-        CuaEffectState.Dispatched -> "已分发"
-        CuaEffectState.Verified -> "效果已核验"
-        CuaEffectState.HandedToUser -> "等待用户操作"
-        CuaEffectState.EffectUnknown -> "等待核对结果"
+        CuaEffectState.Proposed -> stringResource(R.string.card_preview)
+        CuaEffectState.AwaitingApproval -> stringResource(R.string.card_waiting_for_confirmation)
+        CuaEffectState.NotDispatched -> stringResource(R.string.card_not_dispatched)
+        CuaEffectState.Dispatched -> stringResource(R.string.card_dispatched)
+        CuaEffectState.Verified -> stringResource(R.string.card_effect_verified)
+        CuaEffectState.HandedToUser -> stringResource(R.string.card_waiting_for_user)
+        CuaEffectState.EffectUnknown -> stringResource(R.string.card_needs_reconciliation)
     }
     Text(
         "$decision · $outcome · ${payload.elapsedMs} ms",
@@ -255,74 +258,81 @@ private fun Badge(label: String, ink: Color, background: Color) {
     ) { Text(label, color = ink, style = NoemaTypography.Action) }
 }
 
+@Composable
 fun verificationLabel(value: Verification): String = when (value) {
-    Verification.Pending -> "待回读"
-    Verification.Verified -> "SHA-256 已核验"
-    Verification.Failed -> "回读校验失败"
+    Verification.Pending -> stringResource(R.string.card_awaiting_verification)
+    Verification.Verified -> stringResource(R.string.card_sha_256_verified)
+    Verification.Failed -> stringResource(R.string.card_verification_failed)
 }
 
+@Composable
 fun fileKind(value: PreviewKind): String = when (value) {
     PreviewKind.Slides -> "PPTX"
     PreviewKind.Document -> "DOCX"
     PreviewKind.Workbook -> "XLSX"
-    PreviewKind.Text -> "文本"
-    PreviewKind.Image -> "图像"
-    PreviewKind.Binary -> "文件"
+    PreviewKind.Text -> stringResource(R.string.card_text)
+    PreviewKind.Image -> stringResource(R.string.card_image)
+    PreviewKind.Binary -> stringResource(R.string.card_file)
 }
 
+@Composable
 fun fileSize(bytes: Long): String = when {
     bytes >= 1024L * 1024 -> String.format(Locale.ROOT, "%.1f MiB", bytes / (1024.0 * 1024))
     bytes >= 1024 -> String.format(Locale.ROOT, "%.1f KiB", bytes / 1024.0)
-    else -> "$bytes 字节"
+    else -> stringResource(R.string.card_byte_count, bytes)
 }
 
+@Composable
 private fun locationLabel(value: LocationState): String = when (value) {
-    LocationState.Memory -> "内存"
-    LocationState.Draft -> "草稿"
-    LocationState.Copy -> "副本"
-    LocationState.Committed -> "已发布"
+    LocationState.Memory -> stringResource(R.string.card_in_memory)
+    LocationState.Draft -> stringResource(R.string.card_draft)
+    LocationState.Copy -> stringResource(R.string.card_copy)
+    LocationState.Committed -> stringResource(R.string.card_published)
 }
 
+@Composable
 private fun diffLabel(status: DiffStatus): String = when (status) {
-    DiffStatus.Draft -> "草稿"
-    DiffStatus.ReadyForApproval -> "待确认"
-    DiffStatus.Applying -> "正在写入"
-    DiffStatus.AppliedVerified -> "已回读核验"
-    DiffStatus.Conflict -> "版本冲突"
-    DiffStatus.Skipped -> "已跳过"
-    DiffStatus.Undone -> "已撤销"
-    DiffStatus.EffectUnknown -> "等待对账"
+    DiffStatus.Draft -> stringResource(R.string.card_draft)
+    DiffStatus.ReadyForApproval -> stringResource(R.string.card_awaiting_approval)
+    DiffStatus.Applying -> stringResource(R.string.card_writing)
+    DiffStatus.AppliedVerified -> stringResource(R.string.card_verified)
+    DiffStatus.Conflict -> stringResource(R.string.card_version_conflict)
+    DiffStatus.Skipped -> stringResource(R.string.card_skipped)
+    DiffStatus.Undone -> stringResource(R.string.card_undone)
+    DiffStatus.EffectUnknown -> stringResource(R.string.card_awaiting_reconciliation)
 }
 
+@Composable
 private fun calendarTitle(operation: CalendarOperation): String = when (operation) {
-    CalendarOperation.Query -> "日历查询"
-    CalendarOperation.Create -> "新建日历事件"
-    CalendarOperation.Update -> "日历事件变更"
-    CalendarOperation.Delete -> "日历事件删除"
+    CalendarOperation.Query -> stringResource(R.string.card_calendar_query)
+    CalendarOperation.Create -> stringResource(R.string.card_create_calendar_event)
+    CalendarOperation.Update -> stringResource(R.string.card_change_calendar_event)
+    CalendarOperation.Delete -> stringResource(R.string.card_delete_calendar_event)
 }
 
-private fun calendarTime(entry: CalendarEntry): String = runCatching {
+private fun calendarTime(context: android.content.Context, entry: CalendarEntry): String = runCatching {
     val start = Instant.ofEpochMilli(entry.startUtc)
     val end = Instant.ofEpochMilli(entry.endUtc)
     if (entry.allDay) {
         val date = DateTimeFormatter.ISO_LOCAL_DATE.withZone(ZoneOffset.UTC)
-        "${date.format(start)} 至 ${date.format(end)}（全天，结束日不含）"
+        context.getString(R.string.card_all_day, date.format(start), date.format(end))
     } else {
-        val format = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.of(entry.zoneId))
-        "${format.format(start)} 至 ${format.format(end)} · ${entry.zoneId}"
+        val format = DateTimeFormatter.ofLocalizedDateTime(java.time.format.FormatStyle.SHORT).withLocale(context.resources.configuration.locales[0]).withZone(ZoneId.of(entry.zoneId))
+        context.getString(R.string.card_timed, format.format(start), format.format(end), entry.zoneId)
     }
-}.getOrElse { "时区或日期无法解析 · ${entry.zoneId}" }
+}.getOrElse { context.getString(R.string.card_invalid_time, entry.zoneId) }
 
+@Composable
 private fun cuaAction(value: CuaActionClass): String = when (value) {
-    CuaActionClass.Observe -> "观察"
-    CuaActionClass.Scroll -> "滚动"
-    CuaActionClass.Select -> "选择"
-    CuaActionClass.Edit -> "编辑"
-    CuaActionClass.Send -> "发送"
-    CuaActionClass.Pay -> "支付"
-    CuaActionClass.Transfer -> "转账"
-    CuaActionClass.Delete -> "删除"
-    CuaActionClass.GrantSensitivePermission -> "授予敏感权限"
-    CuaActionClass.Handoff -> "人工接管"
-    CuaActionClass.Unknown -> "未知操作"
+    CuaActionClass.Observe -> stringResource(R.string.card_observe)
+    CuaActionClass.Scroll -> stringResource(R.string.card_scroll)
+    CuaActionClass.Select -> stringResource(R.string.card_select)
+    CuaActionClass.Edit -> stringResource(R.string.card_edit)
+    CuaActionClass.Send -> stringResource(R.string.card_send)
+    CuaActionClass.Pay -> stringResource(R.string.card_pay)
+    CuaActionClass.Transfer -> stringResource(R.string.card_transfer)
+    CuaActionClass.Delete -> stringResource(R.string.card_delete)
+    CuaActionClass.GrantSensitivePermission -> stringResource(R.string.card_grant_sensitive_permission)
+    CuaActionClass.Handoff -> stringResource(R.string.card_manual_action)
+    CuaActionClass.Unknown -> stringResource(R.string.card_unknown_action)
 }

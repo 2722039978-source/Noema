@@ -27,12 +27,18 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
-enum class StatusTone(val background: Color, val foreground: Color) {
-    Active(Color(0xFFEEF0FF), Color(0xFF4338CA)),
-    Ready(Color(0xFFEAF7EF), Color(0xFF14613B)),
-    Pending(Color(0xFFFFF6E5), Color(0xFF8A5300)),
-    Danger(Color(0xFFFDECEF), Color(0xFFA72C3B)),
-    Neutral(Color(0xFFF1F2F6), Color(0xFF4A4E59)),
+enum class StatusTone(private val lightBackground: Color, private val lightForeground: Color,
+    private val darkBackground: Color, private val darkForeground: Color) {
+    Active(Color(0xFFEEF0FF), Color(0xFF4338CA), Color(0xFF34314C), Color(0xFFCAC4FF)),
+    Ready(Color(0xFFEAF7EF), Color(0xFF14613B), Color(0xFF173B2B), Color(0xFFA1E5B8)),
+    Pending(Color(0xFFFFF6E5), Color(0xFF8A5300), Color(0xFF40331F), Color(0xFFFFD793)),
+    Danger(Color(0xFFFDECEF), Color(0xFFA72C3B), Color(0xFF48252E), Color(0xFFFFB4BE)),
+    Neutral(Color(0xFFF1F2F6), Color(0xFF4A4E59), Color(0xFF2B303C), Color(0xFFD4D7E0));
+
+    val background @Composable get() = background(NoemaColors.dark)
+    internal fun background(dark: Boolean) = if (dark) darkBackground else lightBackground
+    val foreground @Composable get() = foreground(NoemaColors.dark)
+    internal fun foreground(dark: Boolean) = if (dark) darkForeground else lightForeground
 }
 
 @Composable

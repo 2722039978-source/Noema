@@ -1,5 +1,7 @@
 package dev.noema.app
 
+import androidx.compose.ui.res.stringResource
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -111,7 +113,7 @@ internal fun EffortPopover(
                 ) {
                     NavIcon(NavShape.Bolt, Modifier.size(20.dp), color = NoemaColors.EffortMid)
                     Text(
-                        "${effort.tier.name} · $percent",
+                        "${stringResource(effort.tier.labelResource())} · $percent",
                         style = NoemaTypography.Title,
                         color = NoemaColors.EffortMid,
                     )
@@ -154,7 +156,7 @@ internal fun EffortPopover(
                                 .semantics { selected = tier == effort.tier },
                         ) {
                             Text(
-                                tier.name,
+                                stringResource(tier.labelResource()),
                                 style = if (tier == effort.tier) NoemaTypography.Action else NoemaTypography.Micro,
                                 color = if (tier == effort.tier) NoemaColors.Focus else NoemaColors.InkMuted,
                             )
@@ -168,7 +170,7 @@ internal fun EffortPopover(
                 ) {
                     Surface(shape = NoemaShapes.Pill, color = NoemaColors.Surface) {
                         Text(
-                            "选择推理强度",
+                            stringResource(R.string.ui_select_reasoning_effort),
                             Modifier.padding(horizontal = NoemaSpacing.Medium, vertical = NoemaSpacing.Small),
                             style = NoemaTypography.Micro,
                             color = NoemaColors.InkMuted,
@@ -177,7 +179,7 @@ internal fun EffortPopover(
                     TextButton(
                         onClick = { onEffortChange(ReasoningEffort()) },
                         modifier = Modifier.heightIn(min = NoemaSpacing.TouchTarget),
-                    ) { Text("重置", style = NoemaTypography.Action) }
+                    ) { Text(stringResource(R.string.ui_reset), style = NoemaTypography.Action) }
                 }
             }
         }
@@ -192,6 +194,8 @@ private fun EffortSlider(
     compact: Boolean,
     onEffortChange: (ReasoningEffort) -> Unit,
 ) {
+    val sliderDescription = stringResource(R.string.effort_slider)
+    val tierDescription = stringResource(effort.tier.labelResource())
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusedAsState()
     val frameTime = rememberStardustFrameTime()
@@ -199,8 +203,8 @@ private fun EffortSlider(
         value = effort.value,
         onValueChange = { onEffortChange(ReasoningEffort(it)) },
         modifier = Modifier.fillMaxWidth().heightIn(min = NoemaSpacing.TouchTarget).semantics {
-            contentDescription = "推理强度"
-            stateDescription = "${effort.tier.name}，$percent"
+            contentDescription = sliderDescription
+            stateDescription = "$tierDescription · $percent"
         },
         interactionSource = interactions,
         steps = 0,
@@ -245,4 +249,11 @@ private class EffortPopupPosition(private val gap: Int, private val margin: Int)
 private fun ReasoningEffort.percentLabel(): String {
     val decimal = permille % 10
     return if (decimal == 0) "${permille / 10}%" else "${permille / 10}.$decimal%"
+}
+
+internal fun EffortTier.labelResource(): Int = when (this) {
+    EffortTier.Light -> R.string.effort_light
+    EffortTier.Standard -> R.string.effort_standard
+    EffortTier.High -> R.string.effort_high
+    EffortTier.Ultra -> R.string.effort_ultra
 }

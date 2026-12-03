@@ -23,12 +23,14 @@ import android.provider.Settings
 import java.util.Locale
 import java.security.MessageDigest
 
-internal class CuaPlatform(val context: Context, private val icon: Int) {
+internal class CuaPlatform(val context: Context, private val icon: Int,
+    private val localizedResources: (Context) -> android.content.res.Resources) {
+    val ui get() = localizedResources(context)
     private val notifications = context.getSystemService(NotificationManager::class.java)
     private val launcherApps = context.getSystemService(LauncherApps::class.java)
 
     init {
-        notifications?.createNotificationChannel(NotificationChannel(CHANNEL_ID, "Noema 读屏与急停",
+        notifications?.createNotificationChannel(NotificationChannel(CHANNEL_ID, ui.getString(R.string.cua_notice_channel),
             NotificationManager.IMPORTANCE_LOW))
     }
 
@@ -51,11 +53,11 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
         if (!notificationsAvailable()) return false
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED) return false
-        val action = Notification.Action.Builder(null, "停止", CuaRuntime.stopPendingIntent(context, sessionId)).build()
+        val action = Notification.Action.Builder(null, ui.getString(R.string.cua_overlay_stop), CuaRuntime.stopPendingIntent(context, sessionId)).build()
         val notice = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(icon)
-            .setContentTitle("Noema 读屏与操控")
-            .setContentText("点击停止可立即结束当前操控任务")
+            .setContentTitle(ui.getString(R.string.cua_notice_title))
+            .setContentText(ui.getString(R.string.cua_notice_body))
             .setLocalOnly(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOngoing(true)
@@ -103,6 +105,40 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
         val application: ApplicationInfo, val component: ComponentName, val label: () -> CharSequence,
     )
 
+    /** Explicit user handoff only. These IDs never enter the model tool registry or a CUA authorization. */
+    fun profileHandoffs(): List<ProfileHandoff> {
+        val launcher = launcherApps ?: return emptyList()
+        val mine = Process.myUserHandle()
+        val profiles = runCatching { launcher.profiles }.getOrNull()?.takeIf { mine in it } ?: return emptyList()
+        val visible = profiles.flatMap { user ->
+            launcherActivities(null, user).mapNotNull { entry ->
+                val app = entry.applicationInfo
+                val pkg = entry.componentName.packageName
+                if (entry.user != user || !eligibleApplication(app, user, pkg)) return@mapNotNull null
+                val label = runCatching { context.packageManager.getUserBadgedLabel(entry.label, user).toString() }.getOrDefault(pkg)
+                ProfileHandoff(entry.componentName, user, app.uid, entry.firstInstallTime, label.filterNot(Char::isISOControl).take(96))
+            }
+        }
+        val shared = visible.groupBy { it.component.packageName }.filterValues { rows -> rows.distinctBy { it.user }.size > 1 }.keys
+        return visible.filter { it.user != mine || it.component.packageName in shared }.distinctBy { it.component to it.user }
+    }
+
+    fun openProfileHandoff(target: ProfileHandoff): Boolean {
+        val launcher = launcherApps ?: return false
+        val allowed = runCatching { target.user in launcher.profiles }.getOrDefault(false)
+        if (!allowed) return false
+        val current = launcherActivities(target.component.packageName, target.user).singleOrNull { activity ->
+            val app = activity.applicationInfo
+            eligibleApplication(app, target.user, target.component.packageName) &&
+                profileLaunchMatches(target.component.flattenToString(), activity.componentName.flattenToString(),
+                    target.uid, app.uid, activity.user == target.user, target.firstInstallAt, activity.firstInstallTime)
+        } ?: return false
+        return runCatching {
+            launcher.startMainActivity(current.componentName, current.user, null, null)
+            true
+        }.getOrDefault(false)
+    }
+
     private fun ownerCandidates(
         packageName: String? = null,
         requireProfileCheck: Boolean = false,
@@ -121,6 +157,7 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
             ?: context.getSystemService(UserManager::class.java)?.let { users ->
                 runCatching { users.userProfiles }.getOrDefault(emptyList())
             }.orEmpty()
+        if (requireProfileCheck && owner !in profiles) return emptyList()
         val otherProfiles = profiles.filter { it != owner }
         val otherLaunchers = otherProfiles.flatMap { profile ->
             launcherActivities(packageName, profile).filter { it.user == profile }.map { it.componentName.packageName }
@@ -161,6 +198,8 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
         user: UserHandle,
         requireProfileCheck: Boolean,
     ): Boolean = try {
+        val unlocked = context.getSystemService(UserManager::class.java)?.isUserUnlocked(user) == true
+        if (!unlocked) throw SecurityException("Profile unavailable")
         val app = launcher.getApplicationInfo(packageName, PackageManager.MATCH_DISABLED_COMPONENTS, user)
         app != null && app.packageName == packageName && app.flags and ApplicationInfo.FLAG_INSTALLED != 0 &&
             UserHandle.getUserHandleForUid(app.uid) == user
@@ -184,6 +223,14 @@ internal class CuaPlatform(val context: Context, private val icon: Int) {
     }
 }
 
+data class ProfileHandoff(val component: ComponentName, val user: UserHandle, val uid: Int, val firstInstallAt: Long, val label: String)
+
+internal fun profileLaunchMatches(
+    expectedComponent: String, foundComponent: String, expectedUid: Int, foundUid: Int, sameUser: Boolean,
+    expectedInstall: Long, foundInstall: Long,
+): Boolean = sameUser && expectedUid >= 0 && expectedUid == foundUid && expectedComponent == foundComponent &&
+    expectedInstall > 0 && expectedInstall == foundInstall
+
 internal object CuaTargetPackagePolicy {
     private val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+")
     private val launcherSegment = Regex("(?:^|\\.)launcher[0-9]*(?:\\.|$)")
@@ -196,6 +243,8 @@ internal object CuaTargetPackagePolicy {
         "com.bitwarden.android", "com.x8bit.bitwarden", "com.agilebits.onepassword", "com.onepassword.android",
         "com.lastpass.lpandroid", "com.dashlane", "com.kunzisoft.keepass.free", "com.microsoft.aad.authenticator",
         "com.google.android.apps.authenticator2", "com.google.android.apps.walletnfcrel", "com.alipay.mobile.alipay",
+        "com.eg.android.alipaygphone", "com.paypal.android.p2pmobile", "com.venmo", "com.squareup.cash",
+        "com.revolut.revolut", "com.wise.android", "com.chase.sig.android", "com.infonow.bofa",
         "cmb.pb", "com.icbc", "com.chinamworld.main", "com.chinamworld.bocmbci", "com.ccb.longjilife",
         "com.bankcomm.bankcomm", "com.abchina.dnps", "cn.com.cmbc.newmbank", "com.cib.cibmb", "com.android.bankabc",
     )
@@ -216,6 +265,11 @@ internal fun <App> selectCuaTargets(
     packageName: (App) -> String,
     isConflict: (String) -> Boolean,
 ): List<App> = launcher.ifEmpty(fallback).distinctBy(packageName).filterNot { isConflict(packageName(it)) }
+
+internal fun <T : Any> pinCuaTargets(primary: String, selected: Set<String>, identity: (String) -> T?): Map<String, T>? {
+    if (primary !in selected || selected.size !in 1..5) return null
+    return selected.associateWith { identity(it) ?: return null }
+}
 
 internal data class InstalledTarget(
     val packageName: String, val uid: Int, val lastUpdateUtcMs: Long, val signers: Set<Signature>,

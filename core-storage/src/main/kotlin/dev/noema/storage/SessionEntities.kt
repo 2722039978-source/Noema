@@ -13,6 +13,7 @@ data class ConversationEntity(
     val lastActiveAt: Long,
     val title: String,
     val archivedAt: Long? = null,
+    val quickSummary: String? = null,
 )
 
 @Entity(
@@ -32,6 +33,7 @@ data class TurnEntity(
     val effortPermille: Int,
     @ColumnInfo(defaultValue = "0") val toolsDisabled: Boolean = false,
     val memorySnapshotId: String? = null,
+    val workspaceId: String? = null,
 )
 
 @Entity(

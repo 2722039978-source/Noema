@@ -20,29 +20,43 @@ internal const val CUA_SCREENSHOT_INTERVAL_MS = 1_100L
 internal fun screenshotDelayMs(previous: Long?, now: Long): Long =
     previous?.let { (CUA_SCREENSHOT_INTERVAL_MS - (now - it)).coerceAtLeast(0L) } ?: 0L
 
+internal data class PublicMark(val id: String, val area: NodeBounds, val label: String)
+
 internal data class CuaScreenshotPlan(
     val display: NodeBounds,
     val rotation: Int,
     val visibleAreas: List<NodeBounds>,
     val masks: Set<NodeBounds>,
+    val marks: List<PublicMark> = emptyList(),
 )
 
 internal fun screenshotPlan(window: LocalWindow, tree: LocalWindow.Collection, overlay: NodeBounds): CuaScreenshotPlan? {
     val display = window.displayBounds ?: return null
-    if (window.screenshotViewport.isEmpty() || tree.hasPassword || tree.screenHazard != null) {
+    if (window.screenshotViewport.isEmpty() || !tree.screenshotAllowed) {
         return null
     }
     val visibleAreas = screenshotVisibleAreas(window.screenshotViewport, tree)
-    if (visibleAreas.isEmpty()) return null
     val masks = buildSet {
         add(overlay)
         addAll(window.screenshotOcclusions)
         addAll(tree.pixelOnlyMasks)
         tree.masked.mapTo(this) { it.bounds }
-        tree.hitCandidates.filter { it.role == CuaNodeRole.Input }.mapNotNullTo(this) { it.bounds }
+        tree.hitCandidates.filter { it.role == CuaNodeRole.Input || it.hazard != null }.mapNotNullTo(this) { it.bounds }
     }
-    return CuaScreenshotPlan(display, window.rotation, visibleAreas, masks)
+    val marks = publicMarks(tree, window.screenshotViewport, masks)
+    if (visibleAreas.isEmpty() && marks.isEmpty()) return null
+    return CuaScreenshotPlan(display, window.rotation, visibleAreas, masks, marks)
 }
+
+/** The numbers are snapshot node references. Never draw a label over a clipped or redacted region. */
+internal fun publicMarks(tree: LocalWindow.Collection, viewport: List<NodeBounds>, masks: Set<NodeBounds>): List<PublicMark> =
+    tree.candidates.mapNotNull { (id, candidate) ->
+        val box = candidate.bounds ?: return@mapNotNull null
+        if (!candidate.clickable || candidate.editable || candidate.hazard != null ||
+            candidate.label.isBlank() || masks.any(box::overlaps) ||
+            viewport.none { it.intersection(box) == box }) return@mapNotNull null
+        PublicMark(id, box, candidate.label)
+    }
 
 internal fun screenshotVisibleAreas(viewport: List<NodeBounds>, tree: LocalWindow.Collection): List<NodeBounds> {
     if (tree.coordinateWindowProven && tree.proofComplete) return viewport
@@ -100,14 +114,32 @@ internal fun encodeCuaScreenshot(raw: Bitmap, plan: CuaScreenshotPlan): ByteArra
     val masked = Region(display)
     plan.visibleAreas.forEach { masked.op(it.toRect(), Region.Op.DIFFERENCE) }
     plan.masks.forEach { it.intersection(plan.display)?.let { rect -> masked.op(rect.toRect(), Region.Op.UNION) } }
-    if (masked.isRect && masked.bounds == display) return null
+    if (masked.isRect && masked.bounds == display && plan.marks.isEmpty()) return null
 
     val canvas = Canvas(raw)
     val pixel = Paint().apply { color = Color.BLACK }
     val bounds = Rect()
     val overlays = RegionIterator(masked)
     while (overlays.next(bounds)) canvas.drawRect(bounds, pixel)
-    if (!hasVisiblePixels(raw)) return null
+    if (!hasVisiblePixels(raw) && plan.marks.isEmpty()) return null
+    val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 2f; textSize = 18f }
+    plan.marks.forEach { mark ->
+        val box = mark.area.toRect()
+        val save = canvas.save()
+        try {
+            canvas.clipRect(box)
+            ink.color = Color.WHITE
+            ink.style = Paint.Style.STROKE
+            canvas.drawRect(box, ink)
+            ink.style = Paint.Style.FILL
+            val label = mark.id + " " + mark.label
+            ink.color = Color.BLACK
+            canvas.drawRect(box.left.toFloat(), box.top.toFloat(), box.left + ink.measureText(label) + 6f,
+                box.top + 24f, ink)
+            ink.color = Color.WHITE
+            canvas.drawText(label, box.left + 3f, box.top + 19f, ink)
+        } finally { canvas.restoreToCount(save) }
+    }
 
     val longEdge = maxOf(raw.width, raw.height)
     for (limit in intArrayOf(1080, 864, 690, 552, 441)) {

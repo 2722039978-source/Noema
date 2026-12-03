@@ -14,7 +14,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 internal class QemuVmDisk(image: LinuxInstalledImage, private val engine: QemuNativeRuntime) {
-    private val instance = image.directory.resolve("guest")
+    // The old qcow2 and internal snapshots can contain recoverable workspace blocks.
+    // Never use that disk as a backing image, including when restoring a snapshot.
+    internal val instance = image.directory.resolve("guest-v2")
     private val overlay = instance.resolve("overlay.qcow2")
     private val hostPin = instance.resolve("ssh-host-pin")
     val baseDisk = image.directory.resolve(LinuxImageStore.BASE_DISK)

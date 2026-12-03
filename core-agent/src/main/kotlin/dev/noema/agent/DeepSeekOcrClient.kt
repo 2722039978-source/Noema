@@ -112,7 +112,7 @@ class DeepSeekOcrClient(
         val request = Request.Builder().url(url)
             .header("Accept", "application/json")
             .header("Cache-Control", "no-store")
-            .modelAuthentication(profile.protocol, credential.secret)
+            .modelAuthentication(profile, credential.secret)
             .post(upload.body)
             .build()
         return try {

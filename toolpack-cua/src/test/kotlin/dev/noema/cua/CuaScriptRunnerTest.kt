@@ -29,6 +29,42 @@ class CuaScriptRunnerTest {
         assertEquals(listOf<Byte>(42), result.terminal?.screenshotJpeg?.toList())
     }
 
+    @Test fun aVerifiedSelectorIsSavedForEachStepEvenWhenRefsHaveTheSameNumber() {
+        val node = CuaScriptTarget.Node("n1")
+        val script = CuaScript(listOf(TapOnElementCommand(node), TapOnElementCommand(node)))
+        val replay = requireNotNull(script.withReplayTargets { index, _ -> ElementSelector(text = listOf("Open", "Details")[index]) })
+        assertEquals(listOf("Open", "Details"), replay.steps.map { (it.target as CuaScriptTarget.Element).selector.text })
+        assertNull(script.withReplayTargets { index, _ -> ElementSelector(text = "Open").takeIf { index == 0 } })
+    }
+
+    @Test fun macroParametersAreLimitedToTheInputValueAndCannotTargetAnotherNode() {
+        val target = CuaScriptTarget.Element(ElementSelector(id = "fixture:id/search"))
+        val script = CuaScript(listOf(InputTextCommand(target, "original"), TapOnElementCommand(target)))
+        assertNull(script.parameterizeInputs(mapOf(1 to "button")))
+        val template = requireNotNull(script.parameterizeInputs(mapOf(0 to "query")))
+        assertEquals(setOf("query"), template.parameterNames)
+        assertNull(template.bindInputs(mapOf("query" to "password = example123")))
+        assertNull(template.bindInputs(mapOf("query" to "{{other}}")))
+        assertNull(template.bindInputs(emptyMap()))
+        val field = requireNotNull(template.bindInputs(mapOf("query" to "flowers"))).steps[0] as InputTextCommand
+        assertEquals("flowers", field.text)
+        assertEquals(target, field.target)
+    }
+
+    @Test fun retryOnlyWhenTheSelectorWasAbsentAndNothingWasDispatched() = runBlocking {
+        val target = CuaScriptTarget.Element(ElementSelector(text = "Open"))
+        val script = CuaScript(listOf(TapOnElementCommand(target)), mapOf(0 to 2))
+        for (effect in listOf(CuaEffectState.NotDispatched, CuaEffectState.EffectUnknown, CuaEffectState.HandedToUser)) {
+            var attempts = 0
+            runner().run(script, request()) { step ->
+                val initial = receipt(step)
+                if (step.operation !is CuaOperation.Tap || ++attempts > 1) initial
+                else initial.copy(result = initial.result.copy(effectState = effect, reason = CuaBlockReason.SelectorNotFound))
+            }
+            assertEquals(if (effect == CuaEffectState.NotDispatched) 2 else 1, attempts)
+        }
+    }
+
     @Test fun waitForPollsFreshFieldsAndNeverSearchesRedactedBranches() = runBlocking {
         val selector = ElementSelector(textContains = "结果", contentDesc = "运算结果", id = "result", role = "Text", index = 0)
         val steps = listOf(AssertConditionCommand(CuaScriptTarget.Element(selector), timeoutMs = 480))

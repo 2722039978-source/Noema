@@ -51,7 +51,7 @@ class EffortPopoverTest {
                         EffortPopover(
                             effort = effort,
                             modelLabel = "测试模型",
-                            effectiveLabel = "端点默认",
+                            effectiveLabel = testLabel(R.string.state_endpoint_default),
                             onEffortChange = { value -> last = value; effort = value },
                             onDismissRequest = { open = false },
                         )
@@ -59,12 +59,12 @@ class EffortPopoverTest {
                 }
             }
         }
-        val slider = compose.onNodeWithContentDescription("推理强度")
+        val slider = compose.onNodeWithContentDescription(testLabel(R.string.effort_slider))
         slider.assertDoesNotExist()
         compose.onNodeWithText("打开推理强度").performClick()
         compose.onNodeWithText("测试模型").assertIsDisplayed()
-        compose.onNodeWithText("端点默认").assertIsDisplayed()
-        compose.onNodeWithText("选择推理强度").assertIsDisplayed()
+        compose.onNodeWithText(testLabel(R.string.state_endpoint_default)).assertIsDisplayed()
+        compose.onNodeWithText(testLabel(R.string.ui_select_reasoning_effort)).assertIsDisplayed()
         slider.assertHeightIsAtLeast(48.dp)
         compose.onNodeWithTag("StardustTrack", useUnmergedTree = true).assertHeightIsEqualTo(36.dp)
         for ((value, tier) in listOf(
@@ -82,7 +82,7 @@ class EffortPopoverTest {
                 assertEquals(tier, last.tier)
             }
         }
-        compose.onNodeWithText("重置").performClick()
+        compose.onNodeWithText(testLabel(R.string.ui_reset)).performClick()
         compose.runOnIdle { assertEquals(ReasoningEffort(), last) }
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
         slider.assertDoesNotExist()
@@ -104,8 +104,8 @@ class EffortPopoverTest {
                 Box(Modifier.fillMaxWidth()) {
                     EffortPopover(
                         effort = ReasoningEffort(),
-                        modelLabel = "当前模型",
-                        effectiveLabel = "端点默认",
+                        modelLabel = testLabel(R.string.ui_current_model),
+                        effectiveLabel = testLabel(R.string.state_endpoint_default),
                         onEffortChange = {},
                         onDismissRequest = {},
                         compact = true,
@@ -115,10 +115,10 @@ class EffortPopoverTest {
                 }
             }
         }
-        compose.onNodeWithContentDescription("推理强度").assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithContentDescription(testLabel(R.string.effort_slider)).assertHeightIsAtLeast(48.dp)
         compose.onNodeWithTag("StardustTrack", useUnmergedTree = true).assertHeightIsEqualTo(32.dp)
         compose.onNodeWithText("已授权模型").assertDoesNotExist()
-        compose.onNodeWithText("当前模型").performClick()
+        compose.onNodeWithText(testLabel(R.string.ui_current_model)).performClick()
         compose.onNodeWithText("未授权模型").assertDoesNotExist()
         compose.onNodeWithText("已授权模型").performClick()
         compose.runOnIdle { assertEquals("approved", selected) }

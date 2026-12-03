@@ -9,6 +9,7 @@ import com.jcraft.jsch.SftpException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -135,7 +136,15 @@ internal class SshGuestExecutor(
         }
     }
 
-    override suspend fun <T> withSftp(workspaceId: String, action: suspend (LinuxSftpWorkspace) -> T): T {
+    override suspend fun <T> withSftp(workspaceId: String, action: suspend (LinuxSftpWorkspace) -> T): T =
+        workspaceAt(workspaceRoot, workspaceId, action)
+
+    override suspend fun <T> withDiskWorkspace(workspaceId: String, action: suspend (LinuxSftpWorkspace) -> T): T {
+        require(workspaceRoot == "/workspace" || workspaceRoot == "/mnt/noema-exchange")
+        return workspaceAt("/workspace", workspaceId, action)
+    }
+
+    private suspend fun <T> workspaceAt(anchor: String?, workspaceId: String, action: suspend (LinuxSftpWorkspace) -> T): T {
         requireWorkspaceId(workspaceId)
         val channel = newChannel("sftp") as ChannelSftp
         try {
@@ -145,7 +154,7 @@ internal class SshGuestExecutor(
                         connection.requireCurrent()
                         channel.setBulkRequests(4)
                         channel.connect(CONNECT_TIMEOUT_MILLIS)
-                        SshSftpWorkspace(connection, channel, workspaceRoot, workspaceId)
+                        SshSftpWorkspace(connection, channel, anchor, workspaceId)
                     }
                 } ?: throw LinuxTransportException(LinuxTransportFailure.Timeout)
             } catch (_: JSchException) {
@@ -158,6 +167,81 @@ internal class SshGuestExecutor(
             return action(workspace)
         } finally {
             connection.closeChannel(channel)
+        }
+    }
+
+    internal suspend fun <T> withUserConsole(previewPort: Int?, action: suspend (LinuxUserConsole) -> T): T = coroutineScope {
+        require(previewPort == null || previewPort in 1024..65535)
+        val shell = newChannel("shell") as com.jcraft.jsch.ChannelShell
+        val previewLock = Any()
+        var closing = false
+        var preview: LoopbackHttpPreview? = null
+        try {
+            val streams = interruptibleSsh(connection::abort) {
+                connection.requireCurrent()
+                shell.setPty(true)
+                shell.setPtyType("dumb", 80, 32, 0, 0)
+                shell.setAgentForwarding(false)
+                shell.setXForwarding(false)
+                val output = shell.inputStream.bufferedReader(Charsets.UTF_8)
+                val input = shell.outputStream
+                shell.connect(CONNECT_TIMEOUT_MILLIS)
+                output to input
+            }
+            val console = object : LinuxUserConsole {
+                override suspend fun readApprovedPreviewRoot(): LinuxPreviewText? {
+                    val current = synchronized(previewLock) { check(!closing); requireNotNull(preview) }
+                    return current.readRootText()
+                }
+
+                override suspend fun openApprovedPreview(): String {
+                    val target = requireNotNull(previewPort) { "No approved guest port" }
+                    val helper = "/usr/bin/python3 -I /usr/libexec/noema-preview.py "
+                    synchronized(previewLock) { check(!closing); preview?.let { return it.url } }
+                    val checked = exec("test -r /usr/libexec/noema-preview.py || exit 78; " + helper + "probe " + target, 5)
+                    if (checked.exitCode == 78) throw LinuxPreviewUpgradeRequired()
+                    check(checked.exitCode == 0 && checked.stdout.decodeToString() == "NOEMA_HTTP_PREVIEW_1\n")
+                    return withContext(Dispatchers.IO) {
+                        connection.requireCurrent()
+                        synchronized(previewLock) {
+                            check(!closing)
+                            preview ?: LoopbackHttpPreview(this@coroutineScope) { request ->
+                                connection.requireCurrent()
+                                openStdio(helper + "read " + target).use { channel ->
+                                    interruptibleSsh(channel::close) {
+                                        channel.stdin.write((request + "\n").toByteArray(Charsets.US_ASCII))
+                                        channel.stdin.flush()
+                                        readPreviewPage(channel.stdout.buffered())
+                                    }
+                                }.also { connection.requireCurrent() }
+                            }.also { preview = it }
+                        }.url
+                    }
+                }
+                override suspend fun read(): String? = interruptibleSsh(connection::abort) {
+                    connection.requireCurrent()
+                    val chars = CharArray(4096)
+                    val count = streams.first.read(chars)
+                    if (count < 0) null else String(chars, 0, count)
+                }
+                override suspend fun typeLine(line: String) {
+                    require(line.length <= 2048 && line.none { it.isISOControl() })
+                    send((line + "\n").encodeToByteArray())
+                }
+                override suspend fun interrupt() = send(byteArrayOf(3))
+                private suspend fun send(bytes: ByteArray) = interruptibleSsh(connection::abort) {
+                    connection.requireCurrent()
+                    streams.second.write(bytes)
+                    streams.second.flush()
+                }
+            }
+            action(console)
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                val published = synchronized(previewLock) { closing = true; preview }
+                published?.close()
+                connection.closeChannel(shell, terminate = true)
+            }
         }
     }
 

@@ -15,7 +15,11 @@ data class CuaSessionView(
     val displayId: Int = 0,
     val epoch: Long = 0,
     val stopReason: StopReason? = null,
-    val stepLabel: String? = null,
+    val stepLabel: CuaOverlayText? = null,
+    val userPaused: Boolean = false,
+    val stepNumber: Int = 0,
+    val allowedPackages: Set<String> = emptySet(),
+    val recentsHandoff: Boolean = false,
 )
 
 data class CuaReadiness(
@@ -60,8 +64,18 @@ data class CuaPoint(val x: Int, val y: Int)
 internal val CuaPoint.normalized get() = x in 0..1000 && y in 0..1000
 enum class CuaSwipeDirection { Up, Down, Left, Right }
 enum class CuaSystemAction { Back, Home }
+enum class CuaNodeGesture { LongPress, DoubleTap, DragDrop, ImeAction, ImeNext, ImePrevious }
 
 sealed interface CuaOperation {
+    data object Recents : CuaOperation
+    data class NodeGesture(val kind: CuaNodeGesture, val nodeRef: String, val destination: String? = null) : CuaOperation {
+        init {
+            require(nodeRef.matches(Regex("n[1-9][0-9]{0,2}")))
+            require((destination != null) == (kind == CuaNodeGesture.DragDrop))
+            require(destination == null || destination != nodeRef && destination.matches(Regex("n[1-9][0-9]{0,2}")))
+        }
+    }
+    data class SwitchApp(val packageName: String) : CuaOperation
     data object LaunchTarget : CuaOperation
     data object Observe : CuaOperation
     data class Tap(
@@ -90,6 +104,7 @@ sealed interface CuaOperation {
 }
 
 internal val CuaOperation.nodeRef: String? get() = when (this) {
+    is CuaOperation.NodeGesture -> nodeRef
     is CuaOperation.Tap -> nodeRef
     is CuaOperation.Swipe -> nodeRef
     is CuaOperation.InputText -> nodeRef
@@ -113,6 +128,7 @@ data class CuaStepRequest(
     val captureImage: Boolean = true,
     val scriptId: String? = null,
     val condition: CuaScriptTarget? = null,
+    val scriptIndex: Int? = null,
     val callerActive: () -> Boolean,
 )
 
@@ -144,7 +160,26 @@ data class CuaAuditRecord(
     val result: CuaStepResult? = null,
 )
 
+data class CuaOverlayText(@param:androidx.annotation.StringRes val resource: Int, val argument: String? = null) {
+    fun resolve(resources: android.content.res.Resources): String =
+        if (argument == null) resources.getString(resource) else resources.getString(resource, argument)
+}
+
+internal fun CuaNodeGesture.overlayText() = CuaOverlayText(when (this) {
+    CuaNodeGesture.LongPress -> R.string.cua_overlay_long_press
+    CuaNodeGesture.DoubleTap -> R.string.cua_overlay_double_tap
+    CuaNodeGesture.DragDrop -> R.string.cua_overlay_drag_drop
+    CuaNodeGesture.ImeAction -> R.string.cua_overlay_ime_action
+    CuaNodeGesture.ImeNext -> R.string.cua_overlay_ime_next
+    CuaNodeGesture.ImePrevious -> R.string.cua_overlay_ime_previous
+})
+
+data class CuaOverlayReview(val id: String, val packageName: String, val actionLabel: CuaOverlayText, val entityLabel: String)
+
 interface CuaOverlayControl {
+    fun review(sessionId: String, review: CuaOverlayReview, decide: (Boolean) -> Unit): Boolean = false
+    fun clearReview(sessionId: String, reviewId: String) = Unit
+    fun ownsWindow(sessionId: String, windowId: Int): Boolean = false
     fun ready(sessionId: String): Boolean
     fun touchBounds(sessionId: String): NodeBounds?
     fun stop(sessionId: String)

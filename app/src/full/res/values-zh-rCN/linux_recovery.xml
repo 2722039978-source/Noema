@@ -1,0 +1,22 @@
+<resources>
+    <string name="lin_input_paths">工作区路径不唯一、不可同步或数量超过上限</string>
+    <string name="lin_upload_hash">Linux 工作区上传未通过回读校验</string>
+    <string name="lin_sync_bounds">持久工作区超出同步范围</string>
+    <string name="lin_sync_path">持久工作区相对路径无效</string>
+    <string name="lin_sync_hash">持久工作区 SHA 回读失败</string>
+    <string name="lin_share_unmounted">9p 工作区未映射到访客</string>
+    <string name="lin_collect_path">Linux 回收路径不在本次工作区</string>
+    <string name="lin_collect_size">Linux 工作区在回收时超过上限</string>
+    <string name="lin_cleanup_bounds">临时目录超过回收边界</string>
+    <string name="lin_export_limit">导出达到上限，保留在工作区的原件未改动 %1$s</string>
+    <string name="lin_export_missing">无法导出 %1$s</string>
+    <string name="lin_nonzero">命令非零退出，仅保留诊断草稿或导出</string>
+    <string name="lin_skip_link">已跳过链接或特殊文件 %1$s</string>
+    <string name="lin_delete_skipped">Linux 删除未回写 %1$s</string>
+    <string name="lin_file_limit">文件超过回收上限 %1$s</string>
+    <string name="lin_local_changed">本机版本有变更，已保留原件 %1$s</string>
+    <string name="lin_external_changed">外部原件有变更，已保留原件 %1$s</string>
+    <string name="lin_needs_foreground">当前操作需要可见的 Noema 窗口或前台任务服务</string>
+    <string name="lin_input_limit">文件超过 Linux 读取上限</string>
+    <string name="lin_idle_save_failed">无法保存温待机设置。</string>
+</resources>

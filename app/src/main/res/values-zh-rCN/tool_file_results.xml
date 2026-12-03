@@ -1,0 +1,21 @@
+<resources>
+    <string name="web_read_purpose">检索公共 HTTPS 网页，返回经本机保存的来源与正文</string>
+    <string name="web_request_revoked">网页访问授权已失效</string>
+    <string name="web_search_no_key">请在设置中配置搜索密钥</string>
+    <string name="web_search_file">网页搜索.json</string>
+    <string name="web_article_file">网页正文.md</string>
+    <string name="web_read_failed">网页访问或本机回读失败</string>
+    <string name="web_skill_search_title">搜索网页</string>
+    <string name="web_skill_fetch_title">读取网页</string>
+    <string name="web_result_origin">来源 %1$s</string>
+    <string name="artifact_page_unavailable">本轮文本产物不可用</string>
+    <string name="artifact_page_title">分页回读产物</string>
+    <string name="artifact_page_purpose">按字符偏移或关键词读取本轮核验文本</string>
+    <string name="office_workfile_error">Office 文件、授权、章节或编辑目标不可用</string>
+    <string name="office_extract_name">Office 摘录.json</string>
+    <string name="office_copy_name">编辑副本.%1$s</string>
+    <string name="office_section_verified">已编辑并重新打开第 %1$d 部分。</string>
+    <string name="office_workfile_edit_title">编辑 Office 副本</string>
+    <string name="office_workfile_read_title">分页读取 Office</string>
+    <string name="office_draft_target">%1$s · %2$s · 私有草稿</string>
+</resources>

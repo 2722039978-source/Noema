@@ -58,7 +58,7 @@ v1 允许可选字段新增。未知可选字段忽略，不认识的 major/kind
 | VectorChart | `artifactId, chartType(Line/Bar), title, xAxis, yAxis, series[{label,points[{x,y}]}], accessibleSummary`。轴标单位必填或显式无单位，数值有限，≤8 系列、卡上每系列≤64 点。详情保留全量引用。 | Compose Canvas 画图，点图 → L3-1 ArtifactPreview(artifactId) 的图表与等价数据表。审计 → L4-2。无远程 SVG/脚本。 |
 | DeliverableFile | `artifactId, displayName, mime, byteCount, sha256, locationState, verification, previewKind`。locationState 为 Memory/Draft/Copy/Committed，verification 为 Verified/Pending/Failed。绑定实际字节，外部打开只对已核验且允许分享的文件生效。 | 文件名、类型、大小、校验状态 → L3-1。若关联真实文件 opId 可到 L4-1。本轮回执 → L4-2。 |
 | CodeDiffSummary | `workspaceId, opId, changeKind(Create/Replace/Delete), baseHash?, proposedHash?, addedLines?, removedLines?, representation(Text/Binary), status`。缺失文件用空引用，空文件用真实 SHA。二进制禁止伪造行数。 | 文本红绿增删行数 → L4-1 Diff(opId)，二进制显示大小/哈希对比。草稿队列 → L3-2 WorkspaceFiles。撤销 → L4-2。 |
-| CalendarReceipt | `operation(Query/Create/Update/Delete), entries[{eventRef,title,startUtc,endUtc,zoneId,allDay}], totalCount, verifiedAt?, outcome, receiptRef`。查询可空，卡上最多 3 条。变更成功须含已核验回执，删除显示核对过的原事件摘要及缺席证据。 | 主入口进 L4-2 TurnAudit(turnId,callId)。L1 与 L4 的“在日历中看”按事件逐条提供，点击时用记录所属 turn 的非空 conversationId 复核回执及系统事件。Home 无归属时没有此动作。引用到期、进程重启或事件变化后提示“请重新查询”。 |
+| CalendarReceipt | `operation(Query/Create/Update/Delete), entries[{eventRef,title,startUtc,endUtc,zoneId,allDay}], totalCount, verifiedAt?, outcome, receiptRef`。查询可空，卡上最多 3 条。变更成功须含已核验回执，删除显示核对过的原事件摘要及缺席证据。 | 主入口进 L4-2 TurnAudit(turnId,callId)。L1 与 L4 的“在日历中看”按事件逐条提供，点击时用记录所属 turn 的非空 conversationId 复核回执及系统事件。Home 无归属时没有此动作。引用到期、取消日历绑定或事件变化后提示“请重新查询”。 |
 | CuaStepPreview | `sessionId, stepId, snapshotId, targetAppLabel, actionClass, safeTargetLabel, risk, decision, effectState, elapsedMs`。只含经最终门脱敏的字段。 | 单步、目标、批准/拦截/人工接管状态 → L4-3 NodeAudit(snapshotId)。“读屏与操控” → L2-1。用户从该页显式打开 L3-★。 |
 
 **线格式与枚举。** ID/Ref 均编码为不透明字符串，模型不能提供可执行句柄。card revision、尺寸、行数和计数为非负整数，时间/长度用 64 位整数，布尔只接受 true/false，枚举按表中固定英文名序列化。
@@ -103,6 +103,18 @@ tools/call 前验证该修订 inputSchema，同一调用返回的 structuredCont
 
 桥接按可验证的数据形状复用适配器，不要求给每台服务器单独写 Kotlin。标准图片内容经 MIME/尺寸验证后取得本地 assetId，符合数表 Schema 的数据可建 VectorChart，真实文件字节回读后取得 artifactId。服务器自称“已改本地文件”“已写系统日历”或“CUA 已批准”不能生成这些本地回执。此类卡片必须关联相应本地包产生的 opId、事件回读或full 本地 CUA 步骤记录。
 
+### 远程能力与回执
+
+普通对话首次打开时探测已启用的远程服务器。MCP 参数按 UTF-8 计量，单次至多 64 KiB。专属密钥可选 Bearer 或用户配置的认证头。服务器的只读与破坏性提示展示在本机审批中。声明 resources 或 prompts 能力的服务器会提供 list/read 或 list/get 工具；目录、资源和提示也逐次经过本机出站门。请求级 SSE 进度只接收与本次 progressToken 匹配的非负数值。
+
+标准文本、Markdown、CSV、JSON、PDF 和图片在本机适配成原有卡片。普通 JSON 对象作为资料保存，任一服务器都不能借 JSON 声明本机操作成功。单次格式错误会结束该调用；下一次调用仍重新校验。Schema 校验支持本地定义与引用、联合类型、组合约束、数值开闭界、常用格式和数组去重。引用深度、分支求值、正则读取均有上限。支持平坦字符类和量词模式，服务器无法引入外部引用。
+
+### 网页资料与产物回读
+
+普通会话可逐次确认 `web.fetch`、`web.search`。抓取只连接公共 HTTPS 域名，按 socket 使用的 DNS 结果拒绝内部地址和平台元数据地址。禁用代理代解析、Cookie 和自动重试。抓取最多跟随三次同源 HTTPS 跳转，搜索请求固定到配置端点。解压后最多读取 1 MiB。HTML 在 JVM 中抽取标题、段落、表格和链接。搜索设置支持 Tavily、Brave、Serper 和公网 HTTPS SearXNG；前三种服务的密钥按供应商、源和 SearchApi 用途保存。搜索卡片指向已回读的结果文件，预览可由用户逐条打开出处。
+
+文本产物在本轮取得有效回执后可用 `artifact.read` 回读。调用绑定 turnId、artifactId 与原披露来源，传入 offset、limit 及可选 query。偏移与长度按 Unicode 码点计量，每页上限 4,000。回执返回实际起点、下一页起点和正文；找不到关键词时返回空页。临时会话不注册这些持久工具。
+
 ### Full 本地 stdio MCP
 
 本地 Server 由用户在「Linux 环境」中配置，探测后按 `mcp.local.<serverId>.<tool>` 注册。普通持久会话按当前后端、工具签名和调用参数重新求值。联网和外部 SSH 调用逐次确认。控制消息通过 UTF-8 JSON-RPC 交换，合法文本写入回读校验过的 DeliverableFile。 [Linux 执行与卡片回收](LINUX_VM_SPEC.md#本地-stdio-mcp)
@@ -114,3 +126,16 @@ tools/call 前验证该修订 inputSchema，同一调用返回的 structuredCont
 - 给同一动作更换参数顺序，应保留同一规范摘要。更换收件人、工作区版本、端点或权限必须使审批失效。重复批准、并发提交和应用重启最多产生一次本地发放记录。
 - 验证日历跨时区/全天/撤权、剪贴板失去焦点、取消系统分享、MCP 断流、协议版本不合、无法映射的 JSON。卡片状态只来自本机可核验事实。
 - 在模型 A 执行工具后，同一对话切到模型 B 并提交消息。核对请求按预算包含可见对话及精简回执，附件字节和厂商私有续传留在原先轮次。验证跨 origin 的 HTTP 307/308 被拒绝。
+
+## 文档、工作区与设备工具
+
+- `office.generate` v3 使用原生 Office 对象。DOCX 的 `paragraphs` 按从 1 开始的单列正文行绑定粗体、斜体与项目符号或编号列表，运行文字须与原行完全匹配。新文档的页脚含 PAGE 字段。PPTX 可用 `picture` 版式嵌入带替代文字的 PNG，`notes` 写入标准演讲者备注页。回读验证文稿、像素数据及内部关系。XLSX 的 `cellTypes` 选择数字、日期、公式，`cellStyles` 可设表头、两位小数和百分比样式。工作区编辑另存可保留未修改的样式、单元格公式和备注。
+- 普通与临时聊天可从系统文件选择器附加 UTF-8 文本、Markdown、代码、CSV、DOCX、XLSX、PPTX 和 PDF。Office 版本提取可编辑正文，文本作为独立资料块送给所选模型。PDF 交给开启视觉输入的 Responses、Anthropic 或 Gemini 原生协议。每轮最多四个附件，每个至多 4 MiB。临时聊天只使用内存。
+- 普通会话绑定工作区后，`office.read` 按章节与码点翻页，`office.edit` 默认修改所选章节标题，XLSX 定位已有单元格。DOCX/PPTX 提供 `oldText` 时只替换所选章节或页内唯一匹配的正文，支持同一段落及表格单元格内跨文字样式匹配；未命中和多处命中均停止。替换文字沿用起始文字的样式，其他文字保留原样，回读核对后另存。XLSX 读取共享字符串、数值、布尔、公式和日期，按常用日期样式及工作簿的 1900/1904 日期系统还原日期。HTTP(S) 超链接作为文档元数据保留。PDF 可用 `pdf.generate` 生成，`pdf.render_pages` 从工作区每次渲染最多四页，返回页面图库与首张工具视觉图像。
+- `vision.ocr` 的 `engine` 可选 auto、vlm 或 deepseek。auto 优先使用本轮可处理该输入的视觉模型。工具审批绑定输入 SHA、上传目的地和结果接收模型，再由本轮权限引擎核对出站正文摘要。每次识别生成单独的已核验文本产物。
+- `workspace.edit` 接收不超过 4 MiB 的 UTF-8 或带 BOM 的 UTF-16 文件，用唯一原文或从 1 开始的闭区间行号生成条件草稿。`workspace.stat` 返回实际字节数与 SHA。自管文件的删除、改名和创建目录须本机确认。改名以同一数据库事务完成源和目的变更，整轮撤销遇到任一端版本冲突会跳过该对变更。第三方 SAF 另存根据目录创建标志协商，并核验新文件身份、祖先及空文件回读。
+- `workspace.search` 支持大小写、受限正则、文件名或路径 glob，返回后续 fileOffset 与 lineOffset。正则限制模式长度、字符读取预算并禁用分组与反向引用。记忆可通过 `memory.search` 分页检索启用区块。记忆操作将可重建的 JSON 回执登记在卡片中。
+- 日历查询每页三条，offset 指向下一组。事件支持描述、地点与日/周/月/年有限重复。引用归属对话和日历，进程重启后仍须对照系统记录。剪贴板只读取解锁前台可访问的单项文本或本地转换后的 HTML，最大 64 KiB，敏感标记仅允许当前进程自行写入且匹配原值的内容。
+- 联系人姓名查询需系统读取权限与本机确认，每页最多十项。短信、邮件、拨号、计时器和网页由系统目标应用接管。操作回执仅确认已调起界面。
+
+Gemini 的附件入口接受 WAV、MP3、Ogg、FLAC、M4A 和 AAC。设备从内存读取时长，按每秒 32 个音频 token 预估输入预算；请求用 `inlineData` 携带原始音频和 MIME 类型。

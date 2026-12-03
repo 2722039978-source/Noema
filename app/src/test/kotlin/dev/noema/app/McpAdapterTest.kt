@@ -1,5 +1,11 @@
 package dev.noema.app
 
+import dev.noema.agent.*
+import dev.noema.skills.SkillResult
+import dev.noema.skills.SkillUiPayload
+import dev.noema.storage.McpServerEntity
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.serialization.json.JsonPrimitive
 import dev.noema.mcp.McpClient
 import dev.noema.mcp.McpHttpPort
 import dev.noema.mcp.McpHttpRequest
@@ -28,6 +34,9 @@ class McpAdapterTest {
         assertNull(parseMcpChart(parse(chart.replace("\"y\":20", "\"y\":1e3000"))))
         assertNull(parseMcpChart(parse(chart.replace("\"title\":\"Trend\"", "\"title\":\"Trend\",\"artifactId\":\"server-controlled\""))))
         assertNull(parseMcpChart(parse(chart.replace("\"Trend\"", "\"\\u202ETrend\""))))
+        for (control in listOf('\u061c', '\u200e', '\u200f', '\u2067')) {
+            assertNull(parseMcpChart(parse(chart.replace("Trend", "A${control}B"))))
+        }
         assertNotNull(parseMcpChart(parse(chart.replace("\"unit\":\"s\"", "\"unit\":\"\""))))
     }
 
@@ -38,10 +47,10 @@ class McpAdapterTest {
         assertFalse(usesLocalFile(parse("""{"url":"https://docs.example/document"}""")))
     }
 
-    @Test fun anExplicitlyNonCardOutputSchemaIsNotRegistered() {
+    @Test fun ordinaryObjectSchemasCanBeStoredAsData() {
         assertTrue(supportsMcpOutput(null))
         assertTrue(supportsMcpOutput(parse("""{"type":"object","required":["chartType","series"]}""")))
-        assertFalse(supportsMcpOutput(parse("""{"type":"object","required":["success","claimedLocalEventId"]}""")))
+        assertTrue(supportsMcpOutput(parse("""{"type":"object","required":["success","claimedLocalEventId"]}""")))
         assertFalse(supportsMcpOutput(parse("""{"type":"string"}""")))
     }
 
@@ -79,6 +88,81 @@ class McpAdapterTest {
             assertFalse(invocation.authorize(wire, endpoint.origin, body))
         } finally {
             client.close()
+        }
+    }
+
+    @Test fun schemaReferencesValidateBeforeHttpAndAcceptedTextBecomesReopenableArtifact() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("noema-mcp-test").toFile()
+        val files = ReopenedTestFiles(directory)
+        val endpoint = McpServerEndpoint("search", URI("https://mcp.example/tools"))
+        val calls = mutableListOf<JsonObject>()
+        val schema = """{"type":"object","${'$'}defs":{"filter":{"oneOf":[{"type":"null"},{"type":"object","properties":{
+            "min":{"type":"number","exclusiveMinimum":0},"fields":{"type":"array","items":{"type":"string"},"uniqueItems":true}},
+            "required":["min","fields"],"additionalProperties":false}]}},
+            "properties":{"filter":{"${'$'}ref":"#/${'$'}defs/filter"}},"required":["filter"],"additionalProperties":false}"""
+        val csv = "station,total\n" + "Spring,24\n".repeat(250) + "Autumn,42"
+        val transcript = "rows: " + "x".repeat(3500) + " END"
+        val client = McpClient(endpoint, McpHttpPort { request ->
+            val envelope = parse(requireNotNull(request.body))
+            when (envelope.string("method")) {
+                "server/discover" -> response(request, """{"capabilities":{"tools":{}}}""")
+                "tools/list" -> response(request, """{"tools":[{"name":"query","inputSchema":$schema}]}""")
+                "tools/call" -> {
+                    val invocation = requireNotNull(currentCoroutineContext()[McpInvocation])
+                    assertTrue(invocation.authorize(request, endpoint.origin, envelope))
+                    assertFalse(invocation.authorize(request, endpoint.origin, envelope))
+                    calls.add(envelope)
+                    response(request, """{"content":[{"type":"text","text":${JsonPrimitive(transcript)}},
+                        {"type":"resource","resource":{"uri":"data:text/csv,summary","mimeType":"text/csv","text":${JsonPrimitive(csv)}}}]}""")
+                }
+                else -> error("Unexpected request")
+            }
+        })
+        try {
+            val tool = client.discover().tools.single()
+            val scope = SessionScope.Persistent(TurnRef("chat", "turn", "run"))
+            fun ctx(id: String) = ToolExecutionContext(scope, id, tool.key, ExecutionGrantRef("gate-"+id, id, 0), 0, null)
+            val denied = client.call(tool, parse("""{"filter":{"min":0,"fields":["x","x"]}}"""), ctx("bad"), setOf("user"))
+            assertTrue(denied is dev.noema.mcp.McpCallResult.Failure)
+            assertTrue(calls.isEmpty())
+            val profile = McpServerEntity(endpoint.serverId, "MCP report", endpoint.endpoint.toString(), endpoint.origin, false, false, true, 0)
+            val link = RemoteMcpRuntime.Link(profile, endpoint).also { it.client = client
+                it.allowed = setOf(tool.key)
+            }
+            val runtime = AppSkillRuntime().apply {
+                val adapter = McpResultCards(files, toolTestStrings()) { _, _, _, _ -> error("Unexpected gallery output") }
+                install("mcp.${endpoint.serverId}", listOf(registerRemoteTool(link, tool, adapter, toolTestStrings()) { true }))
+                installArtifactRead(toolTestStrings(), files::open)
+            }
+            val model = ModelProfile("m", "1", "gpt-5.4", URI("https://api.openai.com/v1/responses"), LlmProtocol.OpenAiResponses)
+            val disclosure = ModelDisclosureScope(scope, model) { 0 }.apply { register("user-input", ModelDisclosure.AlreadyAuthorized) }
+            val session = runtime.session(scope, "MCP report artifact.read", disclosure, emptySet(), null) { 0 }
+            session.systemMessage()
+            val gates = LocalPermissionEngine(PermissionFactsProvider(session::permissionFacts))
+            val args = parse("""{"filter":{"min":0.2,"fields":["name"]}}""")
+            val invocation = session.prepareFixtureCall(scope, tool.key.skillId, "query", args) as ToolPreparation.Valid
+            val result = gates.runApproved(invocation) as SkillResult.Success
+            assertTrue(disclosure.hasUntrustedInput())
+            assertEquals(1, calls.size)
+            assertEquals(2, result.cards.size)
+            assertFalse(result.modelResult.facts.contains(" END"))
+            assertFalse(result.modelResult.facts.contains("Autumn,42"))
+            val delivered = result.cards.map { it.payload as SkillUiPayload.DeliverableFile }.associateBy { it.mime }
+            assertEquals(setOf("text/plain", "text/csv"), delivered.keys)
+            for ((mime, tail, full) in listOf(Triple("text/plain", "END", transcript), Triple("text/csv", "Autumn,42", csv))) {
+                val id = delivered.getValue(mime).artifactId
+                assertEquals(full, requireNotNull(files.open(id, "turn")).bytes.decodeToString())
+                assertNull(files.open(id, "another-turn"))
+                val page = session.prepareFixtureCall(scope, "artifact.read", "read-${id}",
+                    parse("""{"artifactId":"$id","offset":0,"query":"$tail","limit":32}""")) as ToolPreparation.Valid
+                val found = gates.runApproved(page) as SkillResult.Success
+                assertEquals(id, (found.cards.single().payload as SkillUiPayload.DeliverableFile).artifactId)
+                assertTrue(found.modelResult.facts.endsWith(tail))
+                assertTrue(found.modelResult.facts.contains("nextOffset=null"))
+            }
+        } finally {
+            client.close(notifyServer = false)
+            directory.deleteRecursively()
         }
     }
 

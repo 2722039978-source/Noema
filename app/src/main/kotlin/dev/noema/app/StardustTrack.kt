@@ -118,6 +118,7 @@ internal fun StardustTrack(progress: () -> Float, frameTime: LongState?, height:
     }
     val view = LocalView.current
     val stars = remember { createStars() }
+    val colors = NoemaColors
     Box(
         rail.drawWithCache {
             val radius = CornerRadius(size.height / 2f)
@@ -125,16 +126,16 @@ internal fun StardustTrack(progress: () -> Float, frameTime: LongState?, height:
                 addRoundRect(RoundRect(0f, 0f, size.width, size.height, radius))
             }
             val gradient = Brush.horizontalGradient(
-                0f to NoemaColors.EffortStart,
-                .5f to NoemaColors.EffortMid,
-                1f to NoemaColors.EffortEnd,
+                0f to colors.EffortStart,
+                .5f to colors.EffortMid,
+                1f to colors.EffortEnd,
                 endX = size.width,
             )
             val shader = if (
                 Build.VERSION.SDK_INT >= 33 && view.isHardwareAccelerated &&
                 size.width > 0f && size.height > 0f
             ) {
-                AgslTrack.tryCreate(size.width, size.height, density, stars)
+                AgslTrack.tryCreate(size.width, size.height, density, stars, colors)
             } else {
                 null
             }
@@ -218,15 +219,15 @@ private class AgslTrack private constructor(private val shader: RuntimeShader) :
     }
 
     companion object {
-        fun tryCreate(width: Float, height: Float, density: Float, stars: List<Star>): TrackShader? {
+        fun tryCreate(width: Float, height: Float, density: Float, stars: List<Star>, colors: dev.noema.design.NoemaPalette): TrackShader? {
             return try {
                 val shader = RuntimeShader(STARDUST_AGSL)
                 shader.setFloatUniform("uSize", width, height)
                 shader.setFloatUniform("uDensity", density)
                 shader.setFloatUniform("uSeed", STAR_SEED.toFloat())
-                shader.setColorUniform("uBlue", NoemaColors.EffortStart.toArgb())
-                shader.setColorUniform("uMid", NoemaColors.EffortMid.toArgb())
-                shader.setColorUniform("uViolet", NoemaColors.EffortEnd.toArgb())
+                shader.setColorUniform("uBlue", colors.EffortStart.toArgb())
+                shader.setColorUniform("uMid", colors.EffortMid.toArgb())
+                shader.setColorUniform("uViolet", colors.EffortEnd.toArgb())
                 val particles = FloatArray(STAR_COUNT * 4)
                 stars.forEachIndexed { index, star ->
                     particles[index * 4] = star.x

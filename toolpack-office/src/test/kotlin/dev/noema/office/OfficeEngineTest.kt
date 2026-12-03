@@ -19,6 +19,96 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 class OfficeEngineTest {
+    @Test fun editBodyMatchesOnlyOnceWithinAWordSectionAndPreservesRunStyles() {
+        val page = OfficePage("First", listOf(listOf("one TWO three"), listOf("Do not modify")),
+            paragraphs = listOf(WordParagraph(1, listOf(WordTextRun("one T", bold = true), WordTextRun("WO three", italic = true)))))
+        val other = page.copy(title = "Second")
+        val source = OfficeEngine.generate(OfficeArguments(OfficeFormat.Docx, "report", listOf(page, other)))
+        val edited = OfficeEngine.edit(OfficeFormat.Docx, source, "two", section = 2, oldText = "TWO")
+        val result = OfficeEngine.verify(OfficeFormat.Docx, edited)
+        assertEquals(page, result.pages[0])
+        assertEquals(listOf(listOf("one two three"), listOf("Do not modify")), result.pages[1].rows)
+        assertEquals(listOf(WordTextRun("one two", bold = true), WordTextRun(" three", italic = true)),
+            result.pages[1].paragraphs.single().runs)
+        assertNativeSchema(DocumentDocument.Factory.parse(entry(edited, "word/document.xml")))
+        assertThrows(IllegalArgumentException::class.java) { OfficeEngine.edit(OfficeFormat.Docx, source, "new", oldText = "Second") }
+        assertThrows(IllegalArgumentException::class.java) { OfficeEngine.edit(OfficeFormat.Docx, source, "new", oldText = "o") }
+    }
+
+    @Test fun editSlideBodyAcrossRunsPreservesOtherSlidesShapesAndNotes() {
+        val page = OfficePage("Title", listOf(listOf("prefix old suffix")), layout = SlideLayout.Cards, notes = "old")
+        val source = OfficeEngine.generate(OfficeArguments(OfficeFormat.Pptx, "deck", listOf(page, page)))
+        val split = rewrite(source, "ppt/slides/slide2.xml") {
+            it.replace("<a:t>prefix old suffix</a:t>", """<a:t>prefix o</a:t></a:r><a:r><a:rPr i="1"/><a:t>ld suffix</a:t>""")
+        }
+        val edited = OfficeEngine.edit(OfficeFormat.Pptx, split, "new", section = 2, oldText = "old")
+        assertEquals(listOf(page, page.copy(rows = listOf(listOf("prefix new suffix")))), OfficeEngine.verify(OfficeFormat.Pptx, edited).pages)
+        val changed = entry(edited, "ppt/slides/slide2.xml")
+        assertTrue(changed.contains("""i="1"""") && changed.contains("<a:t> suffix</a:t>"))
+        assertNativeSchema(SldDocument.Factory.parse(changed))
+        assertThrows(IllegalArgumentException::class.java) { OfficeEngine.edit(OfficeFormat.Pptx, source, "x", oldText = "Title") }
+        assertThrows(IllegalArgumentException::class.java) { OfficeEngine.edit(OfficeFormat.Pptx, source, "x", oldText = "fix") }
+    }
+
+    @Test fun embedPictureAndSpeakerNotesSurviveNativeEditAndReopen() {
+        val image = SlideImage("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC", "点 & 图")
+        val page = OfficePage("演讲", listOf(listOf("背景")), image = image, notes = "第一页\n\n复查 <数据>")
+        val args = OfficeArguments(OfficeFormat.Pptx, "deck", listOf(page))
+        val file = OfficeEngine.generate(args)
+        assertNativeSchema(SldDocument.Factory.parse(entry(file, "ppt/slides/slide1.xml")))
+        assertNativeSchema(org.openxmlformats.schemas.presentationml.x2006.main.PresentationDocument.Factory.parse(entry(file, "ppt/presentation.xml")))
+        assertNativeSchema(org.openxmlformats.schemas.presentationml.x2006.main.NotesDocument.Factory.parse(entry(file, "ppt/notesSlides/notesSlide1.xml")))
+        assertNativeSchema(org.openxmlformats.schemas.presentationml.x2006.main.NotesMasterDocument.Factory.parse(entry(file, "ppt/notesMasters/notesMaster1.xml")))
+        val edited = OfficeEngine.edit(args.format, file, "改后")
+        assertEquals(page.copy(title = "改后"), OfficeEngine.verify(args.format, edited).pages.single())
+        val corrupt = image.copy(pngBase64 = image.pngBase64.replace("GPg", "HPg"))
+        for (bad in listOf(page.copy(image = corrupt), page.copy(image = image.copy(pngBase64 = "https://example.org/img")),
+            page.copy(image = null, layout = SlideLayout.Picture), page.copy(layout = SlideLayout.Table),
+            page.copy(notes = "x".repeat(4097)))) {
+            assertThrows(IllegalArgumentException::class.java) { OfficeEngine.generate(args.copy(pages = listOf(bad))) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { OfficeEngine.generate(args.copy(format = OfficeFormat.Docx)) }
+    }
+
+    @Test fun richRunsListsAndPageFieldsSurviveWordEdit() {
+        val page = OfficePage("概览", listOf(listOf("优先项"), listOf("下一步")), paragraphs = listOf(
+            WordParagraph(1, listOf(WordTextRun("优先", bold = true), WordTextRun("项", italic = true)), WordList.Bullet),
+            WordParagraph(2, list = WordList.Number)))
+        val args = OfficeArguments(OfficeFormat.Docx, "memo", listOf(page))
+        val file = OfficeEngine.generate(args)
+        val result = OfficeEngine.edit(args.format, file, "审核")
+        assertEquals(page.copy(title = "审核"), OfficeEngine.verify(args.format, result).pages.single())
+        val document = entry(result, "word/document.xml")
+        assertNativeSchema(DocumentDocument.Factory.parse(document))
+        assertTrue(document.contains("footerReference"))
+        val footer = entry(result, "word/footer1.xml")
+        assertNativeSchema(org.openxmlformats.schemas.wordprocessingml.x2006.main.FtrDocument.Factory.parse(footer))
+        assertTrue(footer.contains("w:instr=\"PAGE\""))
+        assertNativeSchema(org.openxmlformats.schemas.wordprocessingml.x2006.main.NumberingDocument.Factory.parse(entry(result, "word/numbering.xml")))
+        for (bad in listOf(page.copy(rows = listOf(listOf("不匹配"), listOf("下一步"))),
+            page.copy(paragraphs = page.paragraphs + WordParagraph(1, list = WordList.Bullet)))) {
+            assertThrows(IllegalArgumentException::class.java) { OfficeEngine.generate(args.copy(pages = listOf(bad))) }
+        }
+    }
+
+    @Test fun spreadsheetDateAndDisplayStylesSurviveReopen() {
+        val page = OfficePage("Formats", listOf(listOf("2024-02-29", "0.25", "Column", "1.25")),
+            cellTypes = listOf(ExcelCellType(1, 1, ExcelValueType.Date), ExcelCellType(1, 2, ExcelValueType.Number), ExcelCellType(1, 4, ExcelValueType.Number)),
+            cellStyles = listOf(ExcelCellStyle(1, 1, ExcelStyle.Header), ExcelCellStyle(1, 2, ExcelStyle.Percent),
+                ExcelCellStyle(1, 3, ExcelStyle.Header), ExcelCellStyle(1, 4, ExcelStyle.Decimal)))
+        val args = OfficeArguments(OfficeFormat.Xlsx, "styled", listOf(page))
+        val file = OfficeEngine.generate(args)
+        val edited = OfficeEngine.edit(args.format, file, "Updated", cellRef = "C1")
+        assertEquals(listOf("2024-02-29", "0.25", "Updated", "1.25"), OfficeEngine.verify(args.format, edited).pages.single().rows.single())
+        val styles = entry(edited, "xl/styles.xml")
+        assertNativeSchema(org.openxmlformats.schemas.spreadsheetml.x2006.main.StyleSheetDocument.Factory.parse(styles))
+        assertTrue(styles.contains("yyyy-mm-dd"))
+        val sheet = entry(edited, "xl/worksheets/sheet1.xml")
+        for (style in listOf("2", "3", "4", "5")) assertTrue(sheet.contains("s=\"$style\""))
+        assertThrows(IllegalArgumentException::class.java) {
+            OfficeEngine.generate(args.copy(pages = listOf(page.copy(cellStyles = listOf(ExcelCellStyle(1, 3, ExcelStyle.Percent))))))
+        }
+    }
     @Test fun allPresentationLayoutsAndThemesRemainNativeAndEditable() {
         val palettes = mapOf(
             "editorial_blue" to "2454A3", "midnight_indigo" to "5342A1",
@@ -157,6 +247,73 @@ class OfficeEngineTest {
         }
         assertThrows(IllegalArgumentException::class.java) { OfficeEngine.verify(OfficeFormat.Docx, external) }
         assertThrows(IllegalArgumentException::class.java) { OfficeEngine.verify(OfficeFormat.Docx, dtd) }
+    }
+
+    @Test fun typedCellsRetainDatesNumbersFormulasAndUntargetedStylesAfterEdit() {
+        val page = OfficePage("Data", listOf(listOf("2026-12-01", "2.5", "=SUM(B1:B1)")),
+            cellTypes = listOf(ExcelCellType(1, 1, ExcelValueType.Date), ExcelCellType(1, 2, ExcelValueType.Number),
+                ExcelCellType(1, 3, ExcelValueType.Formula)))
+        val file = OfficeEngine.generate(OfficeArguments(OfficeFormat.Xlsx, "typed", listOf(page)))
+        val edited = OfficeEngine.edit(OfficeFormat.Xlsx, file, "label", cellRef = "A1")
+        assertEquals(listOf("label", "2.5", "=SUM(B1:B1)"), OfficeEngine.verify(OfficeFormat.Xlsx, edited).pages.single().rows.single())
+        assertTrue(entry(edited, "xl/worksheets/sheet1.xml").contains("<f>SUM(B1:B1)</f>"))
+        assertThrows(IllegalArgumentException::class.java) {
+            spreadsheetCell("A1", "=SUM(WEBSERVICE(\"https://example.invalid\"))", ExcelValueType.Formula)
+        }
+        assertThrows(IllegalArgumentException::class.java) { spreadsheetCell("A1", "not a date", ExcelValueType.Date) }
+    }
+
+    @Test fun editingAFormulaRemovesTheCalculationChainPartAndItsReferences() {
+        val original = OfficeEngine.generate(OfficeArguments(OfficeFormat.Xlsx, "formula", listOf(OfficePage("Data",
+            listOf(listOf("=SUM(B1:B1)", "2")), cellTypes = listOf(ExcelCellType(1, 1, ExcelValueType.Formula))))))
+        val out = ByteArrayOutputStream()
+        val pkg = org.apache.poi.openxml4j.opc.OPCPackage.open(original.inputStream())
+        try {
+            val workbook = pkg.getPart(pkg.getRelationshipsByType("$REL/officeDocument").single())
+            val name = org.apache.poi.openxml4j.opc.PackagingURIHelper.createPartName("/xl/calcChain.xml")
+            val chain = pkg.createPart(name, "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml")
+            chain.outputStream.use { it.write("""<calcChain xmlns="$SHEET"><c r="A1" i="1"/></calcChain>""".encodeToByteArray()) }
+            workbook.addRelationship(name, org.apache.poi.openxml4j.opc.TargetMode.INTERNAL, "$REL/calcChain")
+            pkg.save(out)
+        } finally { pkg.revert() }
+        val edited = OfficeEngine.edit(OfficeFormat.Xlsx, out.toByteArray(), "replacement", cellRef = "a1")
+        assertFalse(entry(edited, "[Content_Types].xml").contains("calcChain"))
+        assertFalse(entry(edited, "xl/_rels/workbook.xml.rels").contains("calcChain"))
+        assertEquals("replacement", OfficeEngine.verify(OfficeFormat.Xlsx, edited).pages.single().rows.first().first())
+    }
+
+    @Test fun editsLowercaseCellReferencesAndEmptyTitleParagraphs() {
+        val content = listOf(OfficePage("Title", listOf(listOf("first"))))
+        val book = OfficeEngine.generate(OfficeArguments(OfficeFormat.Xlsx, "workbook", content))
+        val edited = OfficeEngine.edit(OfficeFormat.Xlsx, book, "changed", cellRef = "a1")
+        assertEquals("changed", OfficeEngine.verify(OfficeFormat.Xlsx, edited).pages.single().rows.first().first())
+        assertThrows(IllegalArgumentException::class.java) { OfficeEngine.edit(OfficeFormat.Xlsx, book, "none", cellRef = "z9") }
+        val doc = OfficeEngine.generate(OfficeArguments(OfficeFormat.Docx, "paragraph", content))
+        val emptyTitle = rewrite(doc, "word/document.xml") { xml -> xml.replace(Regex("<w:t(?: [^>]*)?>Title</w:t>"), "") }
+        assertFalse(entry(emptyTitle, "word/document.xml").contains(">Title<"))
+        val replaced = OfficeEngine.edit(OfficeFormat.Docx, emptyTitle, "Inserted")
+        assertEquals("Inserted", OfficeEngine.verify(OfficeFormat.Docx, replaced).pages.single().title)
+    }
+
+    @Test fun passiveLinksArePreservedAndActiveTargetsAreRejected() {
+        val args = OfficeArguments(OfficeFormat.Docx, "sample", listOf(OfficePage("Title", listOf(listOf("Body")))))
+        fun docLink(target: String) = rewrite(OfficeEngine.generate(args), "word/_rels/document.xml.rels") {
+            it.replace("</Relationships>", """<Relationship Id="link1" Type="$REL/hyperlink" Target="$target" TargetMode="External"/></Relationships>""")
+        }
+        assertEquals(args.pages, OfficeEngine.verify(args.format, docLink("https://example.org/doc")).pages)
+        listOf("file:///priv", "javascript:alert(1)", "https://user@example.org/").forEach {
+            assertThrows(IllegalArgumentException::class.java) { OfficeEngine.verify(args.format, docLink(it)) }
+        }
+    }
+
+    @Test fun readsIndependentOpenpyxlAndSharedStringWorkbooks() {
+        for ((file, label, number) in listOf(Triple("shared-strings", "standard text", "4.25"), Triple("openpyxl", "openpyxl", "7"))) {
+            val bytes = requireNotNull(javaClass.getResourceAsStream("/workbooks/$file.xlsx")).use { it.readBytes() }
+            val rows = OfficeEngine.verify(OfficeFormat.Xlsx, bytes).pages.single().rows
+            assertEquals(listOf(label, number, "=SUM(B1:B1)"), rows.first().take(3))
+            assertTrue(rows.first()[3].isNotBlank())
+            if (file == "shared-strings") assertEquals("passive link", rows[1][0])
+        }
     }
 
     private fun rewrite(input: ByteArray, path: String, update: (String) -> String): ByteArray {

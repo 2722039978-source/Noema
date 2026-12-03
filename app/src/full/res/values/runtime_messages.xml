@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="runtime_manifest_empty">The GitHub release manifest is empty.</string>
+    <string name="runtime_manifest_invalid">The GitHub release manifest is invalid.</string>
+    <string name="runtime_asset_missing">This release has no uploaded Alpine image.</string>
+    <string name="runtime_sha_missing">The GitHub release is missing the image SHA-256.</string>
+    <string name="runtime_size_invalid">The image size is invalid.</string>
+    <string name="runtime_dir_missing">The image download directory is unavailable.</string>
+    <string name="runtime_reset_failed">Unable to reset the partial image download.</string>
+    <string name="runtime_body_missing">The image download is empty.</string>
+    <string name="runtime_length_mismatch">The image size does not match the release record.</string>
+    <string name="runtime_over_limit">The download exceeds the size in the release manifest.</string>
+    <string name="runtime_interrupted">Download interrupted. The partial image is available to resume.</string>
+    <string name="runtime_hash_mismatch">The downloaded image SHA-256 does not match the release.</string>
+    <string name="runtime_bad_range">The resume range does not match the release record.</string>
+    <string name="runtime_domain_denied">This image download host is not permitted.</string>
+    <string name="runtime_http_failure">Image download failed (HTTP %1$d).</string>
+    <string name="runtime_no_redirect">The GitHub redirect has no destination.</string>
+    <string name="runtime_redirect_limit">Too many redirects during the image download.</string>
+    <string name="runtime_image_loading">Downloading and verifying the Alpine image…</string>
+    <string name="runtime_image_visible">Keep Noema visible while the Alpine image downloads.</string>
+    <string name="runtime_image_cancelled">Alpine image download cancelled.</string>
+    <string name="runtime_image_failed">The Alpine image download did not finish.</string>
+    <string name="runtime_check_macro">Checking the saved macro…</string>
+    <string name="runtime_unreadable_macro">Unable to read the saved macro.</string>
+    <string name="runtime_restart_here">Restart from the screen control settings.</string>
+    <string name="runtime_cannot_start">Unable to start. Check the target app signature, installation, and emergency stop access.</string>
+    <string name="runtime_no_overlay">Unable to show the floating stop button.</string>
+    <string name="runtime_no_stop_control">The floating stop button and stop notification are unavailable.</string>
+    <string name="runtime_replay_stale">Local replay authorization has expired.</string>
+    <string name="runtime_replaying">Replaying on this device…</string>
+    <string name="runtime_replay_stopped">Local replay stopped.</string>
+    <string name="runtime_complete">Completed</string>
+    <string name="runtime_stopped">Emergency stop</string>
+    <string name="runtime_blocked">Local safety check blocked the action</string>
+    <string name="runtime_target_background">The target app is not in the foreground</string>
+    <string name="runtime_target_missing">The selected control is unavailable</string>
+    <string name="runtime_timed_out">The macro timed out</string>
+    <string name="runtime_handed_off">Complete the action in the target app</string>
+    <string name="runtime_unknown_effect">The system did not confirm the outcome</string>
+    <string name="runtime_replay_progress">Macro progress %1$d/%2$d · %3$s</string>
+    <string name="runtime_target_changed">The control or app changed. Observe the current screen again.</string>
+    <string name="runtime_session_unavailable">Unable to verify the target app. Check that screen access is still running.</string>
+</resources>

@@ -56,20 +56,19 @@ class ModelQuickSetupTest {
         val app = compose.activity.application as NoemaApplication
         showSettings(app.models, app.credentials)
 
-        for (provider in listOf("DeepSeek", "OpenAI", "自定义兼容中转")) {
-            compose.onNodeWithText(provider).assertIsDisplayed()
+        for (provider in listOf("DeepSeek", "OpenAI", "Anthropic Claude", "Google Gemini", testLabel(R.string.custom_endpoint))) {
+            compose.onNodeWithText(provider).performScrollTo().assertIsDisplayed()
         }
-        compose.onNodeWithText("Claude").assertDoesNotExist()
-        compose.onNodeWithText("DeepSeek").performClick()
+        compose.onNodeWithText("DeepSeek").performScrollTo().performClick()
         compose.onNode(hasText("deepseek-flash") and isSelected()).assertIsDisplayed()
         compose.onNodeWithText("deepseek-v4-pro").assertIsDisplayed()
-        compose.onNodeWithText("粘贴 API Key").assertIsDisplayed()
-        compose.onNodeWithText("测试连接并启用").assertIsDisplayed()
-        compose.onNodeWithText("跳过测试直接保存").assertIsDisplayed()
-        compose.onNodeWithText("模型 ID").assertDoesNotExist()
-        compose.onNodeWithText("新密钥存储方式").assertDoesNotExist()
-        compose.onNodeWithText("高级选项").performScrollTo().performClick()
-        compose.onNodeWithText("模型 ID").assertExists()
+        compose.onNodeWithText(testLabel(R.string.label_paste_api_key)).assertIsDisplayed()
+        compose.onNodeWithText(testLabel(R.string.label_test_connection_and_enable)).assertIsDisplayed()
+        compose.onNodeWithText(testLabel(R.string.ui_save_without_testing)).assertIsDisplayed()
+        compose.onNodeWithText(testLabel(R.string.label_model_id)).assertDoesNotExist()
+        compose.onNodeWithText(testLabel(R.string.ui_storage_for_new_keys)).assertDoesNotExist()
+        compose.onNodeWithText(testLabel(R.string.ui_advanced_options)).performScrollTo().performClick()
+        compose.onNodeWithText(testLabel(R.string.label_model_id)).assertExists()
     }
 
     @Test fun openAiOffersFourModelsWithMiniSelectedOnEntry() {
@@ -97,26 +96,26 @@ class ModelQuickSetupTest {
         compose.runOnUiThread { previousClip = clipboard.primaryClip }
         try {
             showSettings(store, credentials) { activated.incrementAndGet() }
-            compose.onNodeWithText("自定义兼容中转").performClick()
-            field("API 基础地址").performTextReplacement("https://before.example/v1")
-            field("模型 ID").performTextReplacement("deepseek-reasoner")
-            compose.onNodeWithText("测试连接并启用").performClick()
-            compose.onNodeWithText("请粘贴可用于该地址的 API Key").assertIsDisplayed()
+            compose.onNodeWithText(testLabel(R.string.custom_endpoint)).performClick()
+            field(testLabel(R.string.label_api_base_address)).performTextReplacement("https://before.example/v1")
+            field(testLabel(R.string.label_model_id)).performTextReplacement("deepseek-reasoner")
+            compose.onNodeWithText(testLabel(R.string.label_test_connection_and_enable)).performClick()
+            compose.onNodeWithText(testLabel(R.string.label_paste_an_api_key_for_this_endpoint)).assertIsDisplayed()
 
             compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
             compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
             compose.runOnUiThread { clipboard.setPrimaryClip(ClipData.newPlainText("测试", secret)) }
-            field("粘贴 API Key").performScrollTo().performClick().performKeyInput {
+            field(testLabel(R.string.label_paste_api_key)).performScrollTo().performClick().performKeyInput {
                 keyDown(Key.CtrlLeft)
                 pressKey(Key.V)
                 keyUp(Key.CtrlLeft)
             }
             compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
             compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
-            field("API 基础地址").performScrollTo().performTextReplacement("https://after.example/v1")
-            compose.onNodeWithText("高级选项").performScrollTo().performClick()
-            compose.onNodeWithText("仅内存").performScrollTo().performClick()
-            compose.onNodeWithText("跳过测试直接保存").performClick()
+            field(testLabel(R.string.label_api_base_address)).performScrollTo().performTextReplacement("https://after.example/v1")
+            compose.onNodeWithText(testLabel(R.string.ui_advanced_options)).performScrollTo().performClick()
+            compose.onNodeWithText(testLabel(R.string.label_memory_only)).performScrollTo().performClick()
+            compose.onNodeWithText(testLabel(R.string.ui_save_without_testing)).performClick()
             compose.waitUntil(5_000) { activated.get() == 1 }
 
             runBlocking {
@@ -158,10 +157,10 @@ class ModelQuickSetupTest {
             }
             val lease = runBlocking { requireNotNull(credentials.credentialFor(binding)) }
             showSettings(store, credentials) { activated.incrementAndGet() }
-            compose.onNodeWithText("编辑").performScrollTo().performClick()
+            compose.onNodeWithText(testLabel(R.string.ui_edit)).performScrollTo().performClick()
             compose.onNodeWithText("gpt-6.2-sol").performScrollTo().performClick()
-            compose.onNodeWithText("新的 API Key（留空保留）").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText("跳过测试直接保存").performClick()
+            compose.onNodeWithText(testLabel(R.string.label_new_api_key_leave_empty_to_keep)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(testLabel(R.string.ui_save_without_testing)).performClick()
             compose.waitUntil(5_000) { activated.get() == 1 }
             runBlocking {
                 val edited = store.profiles.first().single()
@@ -171,8 +170,8 @@ class ModelQuickSetupTest {
                 assertEquals(binding, verifyBinding(edited, "https://api.openai.com", secret, credentials))
             }
 
-            compose.onNodeWithText("删除").performScrollTo().performClick()
-            compose.onNodeWithText("确认删除").performClick()
+            compose.onNodeWithText(testLabel(R.string.audit_delete)).performScrollTo().performClick()
+            compose.onNodeWithText(testLabel(R.string.ui_confirm_deletion)).performClick()
             compose.waitUntil(5_000) { runBlocking { store.profiles.first().isEmpty() } }
             runBlocking {
                 assertFalse(lease.isCurrent())
@@ -198,8 +197,8 @@ class ModelQuickSetupTest {
                 )
             }
         }
-        compose.onNodeWithText("模型服务未完成请求，请检查模型配置后重试").assertIsDisplayed()
-        compose.onNodeWithText("检查模型配置").performClick()
+        compose.onNodeWithText(testLabel(R.string.model_error_provider)).assertIsDisplayed()
+        compose.onNodeWithText(testLabel(R.string.ui_check_model_settings)).performClick()
         compose.runOnIdle { assertEquals(listOf(DeepLinkTarget.ModelDetail("configured-profile")), destinations) }
     }
 

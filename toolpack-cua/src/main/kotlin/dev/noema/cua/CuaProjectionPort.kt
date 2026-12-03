@@ -78,11 +78,14 @@ class CuaProjectionPort(
     context: Context,
     private val authority: CuaProjectionAuthority,
     internal val notificationIcon: Int,
+    private val localizedResources: (Context) -> android.content.res.Resources = { it.resources },
 ) {
     private val app = context.applicationContext
     private val stateFlow = MutableStateFlow<CuaProjectionState>(CuaProjectionState.Idle)
     val state: StateFlow<CuaProjectionState> = stateFlow.asStateFlow()
     private var frame: Pair<CuaProjectionBinding, MaskedProjectionFrame>? = null
+
+    internal fun label(id: Int): String = localizedResources(app).getString(id)
 
     fun supportsTarget(packageName: String): Boolean = app.isDebugProjectionTemplate(packageName)
 
@@ -97,7 +100,7 @@ class CuaProjectionPort(
             stateFlow.value = CuaProjectionState.Unavailable(CuaProjectionFailure.StaleScope)
             return null
         }
-        createProjectionNotificationChannel(app)
+        createProjectionNotificationChannel(app, label(R.string.cua_projection_channel))
         if (!projectionNotificationsAvailable(app)) {
             stateFlow.value = CuaProjectionState.Unavailable(CuaProjectionFailure.NotificationUnavailable)
             return null
@@ -258,9 +261,9 @@ internal object ProjectionInbox {
     }
 }
 
-internal fun createProjectionNotificationChannel(context: Context) {
+private fun createProjectionNotificationChannel(context: Context, label: String) {
     context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(
-        NotificationChannel(ProjectionChannel, "Noema 单帧投屏", NotificationManager.IMPORTANCE_LOW)
+        NotificationChannel(ProjectionChannel, label, NotificationManager.IMPORTANCE_LOW)
     )
 }
 

@@ -60,6 +60,31 @@ class TaskForegroundHostDeviceTest {
     @Test fun firstAndSubsequentPrivateTurnsStreamInTheVisibleActivity() =
         verifyVisibleRounds(TemporaryChatActivity::class.java, temporary = true)
 
+    @Test fun stoppingOneOfTwoConfirmedOperationsKeepsTheOtherHosted() = runBlocking {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val host = app.taskForeground
+            val first = Job()
+            val second = Job()
+            try {
+                val leases = withContext(Dispatchers.Main) {
+                    requireNotNull(host.startConfirmedOperation(first, TaskNoticeStage.Downloading)) to
+                        requireNotNull(host.startConfirmedOperation(second, TaskNoticeStage.Downloading))
+                }
+                withTimeout(5_000) { host.runningLeases.first { it == setOf(leases.first, leases.second) } }
+                withContext(Dispatchers.Main) { host.stopFromNotification(leases.first.id) }
+                assertTrue(first.isCancelled)
+                assertTrue(second.isActive)
+                assertEquals(setOf(leases.second), host.runningLeases.value)
+                withContext(Dispatchers.Main) { host.stopFromNotification(leases.second.id) }
+                assertTrue(second.isCancelled)
+                assertTrue(host.runningLeases.value.isEmpty())
+            } finally {
+                first.cancel()
+                second.cancel()
+            }
+        }
+    }
+
     @Test fun confirmedOperationKeepsItsServiceAcrossRecreationAndCanBeStopped() = runBlocking {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val host = app.taskForeground
@@ -68,15 +93,15 @@ class TaskForegroundHostDeviceTest {
                 checkNotNull(host.startConfirmedOperation(operation, TaskNoticeStage.Downloading))
             }
             try {
-                withTimeout(5_000) { host.runningLease.first { it === lease } }
+                withTimeout(5_000) { host.runningLeases.first { lease in it } }
                 scenario.recreate()
                 scenario.moveToState(Lifecycle.State.CREATED)
-                assertSame(lease, host.runningLease.value)
+                assertEquals(setOf(lease), host.runningLeases.value)
                 assertTrue(operation.isActive)
 
                 withContext(Dispatchers.Main) { host.stopFromNotification(lease.id) }
                 assertTrue(operation.isCancelled)
-                assertNull(host.runningLease.value)
+                assertTrue(host.runningLeases.value.isEmpty())
             } finally {
                 withContext(Dispatchers.Main) {
                     operation.cancel()
@@ -224,7 +249,7 @@ class TaskForegroundHostDeviceTest {
                 run.events().take(run.status.value.lastSeq.toInt()).map { it.event }
                     .filterIsInstance<AgentEvent.AssistantText>().toList()
             }
-            assertEquals(listOf(AgentEvent.AssistantText("前半句"), AgentEvent.AssistantText("后半句")), chunks)
+            assertEquals("前半句后半句", chunks.joinToString("") { it.delta })
         }
     }
 }

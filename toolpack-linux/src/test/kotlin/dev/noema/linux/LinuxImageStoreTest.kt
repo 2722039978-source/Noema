@@ -33,6 +33,19 @@ class LinuxImageStoreTest {
         assertEquals(listOf(sha), root.resolve("images").list().orEmpty().toList())
     }
 
+    @Test fun sameSizeKernelReplacementInvalidatesVerificationCache() {
+        val store = LinuxImageStore(temp.newFolder())
+        val installed = store.install(archive().inputStream())
+        store.verify(installed) { }
+        store.verify(installed) { }
+        val file = installed.directory.resolve("vmlinuz-virt")
+        val replacement = installed.directory.resolve("new-kernel")
+        replacement.writeBytes(file.readBytes().also { it[0] = (it[0].toInt() xor 1).toByte() })
+        replacement.setLastModified(file.lastModified())
+        java.nio.file.Files.move(replacement.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        assertThrows(IOException::class.java) { store.verify(installed) { } }
+    }
+
     @Test
     fun `bad outer digest or manifest digest keeps the previous image active`() {
         val store = LinuxImageStore(temp.newFolder())
@@ -92,7 +105,7 @@ class LinuxImageStoreTest {
         val root = temp.newFolder()
         val installed = LinuxImageStore(root).install(archive().inputStream())
         val disk = QemuVmDisk(installed, QemuNativeRuntime(root, root))
-        val guest = installed.directory.resolve("guest").ensureDirectory()
+        val guest = disk.instance.ensureDirectory()
         guest.resolve("overlay.qcow2").writeBytes(byteArrayOf(1))
         val fingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         disk.recordPin(fingerprint)
@@ -102,6 +115,27 @@ class LinuxImageStoreTest {
         assertFalse(guest.exists())
         assertEquals(installed, LinuxImageStore(root).current())
         assertTrue(disk.baseDisk.isFile)
+    }
+
+    @Test fun legacyGuestAndSnapshotsRemainPrivateAndCannotBeRestoredIntoTheNewGuest() {
+        val root = temp.newFolder()
+        val store = LinuxImageStore(root)
+        val installed = store.install(archive().inputStream())
+        assertFalse(installed.hasRetiredSystemDisk)
+        val old = installed.directory.resolve("guest").ensureDirectory()
+        val overlay = old.resolve("overlay.qcow2").apply { writeText("old workspace sectors and snapshots") }
+        val pin = old.resolve("ssh-host-pin").apply { writeText("old fingerprint") }
+        assertTrue(requireNotNull(store.current()).hasRetiredSystemDisk)
+        val disk = QemuVmDisk(installed, QemuNativeRuntime(root, root))
+        assertEquals(emptyList<String>(), disk.snapshots(null) {})
+        assertThrows(IOException::class.java) { disk.restore("old-snapshot") {} }
+        val fresh = disk.instance.ensureDirectory().resolve("overlay.qcow2").apply { writeText("fresh") }
+        assertEquals(fresh, disk.prepare {})
+        disk.recordPin("fresh fingerprint")
+        disk.reset()
+        assertFalse(fresh.exists())
+        assertEquals("old workspace sectors and snapshots", overlay.readText())
+        assertEquals("old fingerprint", pin.readText())
     }
 
     private fun archive(

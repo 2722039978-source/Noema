@@ -25,6 +25,18 @@ class CuaWindowSelectionTest {
         assertEquals(CuaWindowSelection.ActiveRootFallback, selectCuaWindow(emptyList(), target))
     }
 
+    @Test fun modernActiveRootAlwaysRequiresTheApplicationWindowAndDefaultDisplay() {
+        for (sdk in 34..36) {
+            assertTrue(provesWindowSource(sdk, 9, 9, true, 0, false))
+            assertFalse(provesWindowSource(sdk, 9, null, false, null, false))
+            assertFalse(provesWindowSource(sdk, 9, 10, true, 0, false))
+            assertFalse(provesWindowSource(sdk, 9, 9, false, 0, false))
+            assertFalse(provesWindowSource(sdk, 9, 9, true, 1, true))
+        }
+        assertTrue(provesWindowSource(26, 9, null, false, null, false))
+        assertFalse(provesWindowSource(26, 9, null, false, null, true))
+    }
+
     @Test fun defaultAndInactiveMagnificationPermitCoordinates() {
         assertTrue(magnificationAllowsCoordinates(null, null))
         assertTrue(magnificationAllowsCoordinates(1.5f, false))

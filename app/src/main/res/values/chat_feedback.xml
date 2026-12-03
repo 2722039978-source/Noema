@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_retry_unavailable">This turn cannot be regenerated.</string>
+    <string name="chat_retry_original">Select the original model for this turn and try again.</string>
+    <string name="chat_input_missing">The original input is unavailable.</string>
+    <string name="chat_image_missing">The original image is unavailable.</string>
+    <string name="chat_closed">This chat is closed.</string>
+    <string name="chat_input_limit">Enter a message or add an attachment. Character limit · %1$d</string>
+    <string name="chat_attachment_limit">Each attachment can be up to 4 MiB. Attachments per turn · %1$d</string>
+    <string name="chat_history_read">Unable to load chat history.</string>
+    <string name="chat_model_read">Unable to load model settings. Check the connection in a regular chat.</string>
+    <string name="chat_return_to_chat">Return to the chat where you started this message.</string>
+    <string name="chat_busy">This chat cannot accept another message right now.</string>
+    <string name="chat_no_image_input">Select a model with image input enabled.</string>
+    <string name="chat_unsupported_attachment">Select a model that accepts this attachment type.</string>
+    <string name="chat_could_not_save">Unable to save this conversation.</string>
+    <string name="chat_resume_setup">Configure a model and its API key to resume.</string>
+    <string name="chat_resume_model">Select the model configuration originally used for this turn.</string>
+    <string name="chat_resume_restart">Start a new request to continue.</string>
+    <string name="chat_resume_audit">Check the results in the turn audit.</string>
+    <string name="chat_resume_changed">This turn has changed. Reopen the conversation.</string>
+    <string name="chat_title_image">Image conversation</string>
+    <string name="chat_title_attachment">Attachment conversation</string>
+    <string name="chat_attachment_unavailable">This attachment could not be read or is unsupported by the selected model.</string>
+    <string name="chat_memory_unavailable">Unable to read local memory blocks.</string>
+    <string name="legacy_chat_attachment_failure" translatable="false">无法读取本轮图片或当前模型不支持图片</string>
+    <string name="legacy_chat_memory_failure" translatable="false">无法读取本地记忆区块</string>
+</resources>

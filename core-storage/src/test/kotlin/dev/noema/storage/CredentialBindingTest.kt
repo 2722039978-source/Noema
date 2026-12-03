@@ -10,6 +10,17 @@ import java.net.URI
 
 class CredentialBindingTest {
     @Test
+    fun wireCredentialsAndMultilineSecretsUsePurposeSpecificFraming() {
+        val pem = "-----BEGIN PRIVATE KEY-----\r\nYQ==\n-----END PRIVATE KEY-----\n".encodeToByteArray()
+        for (purpose in CredentialPurpose.entries) {
+            assertEquals(purpose == CredentialPurpose.SshSecret, validCredential(pem, purpose))
+            assertEquals(true, validCredential(ByteArray(dev.noema.agent.MaxWireCredentialBytes) { 65 }, purpose))
+            assertEquals(false, validCredential(ByteArray(dev.noema.agent.MaxWireCredentialBytes + 1) { 65 }, purpose))
+            assertEquals(false, validCredential(byteArrayOf(65, 0, 66), purpose))
+        }
+    }
+
+    @Test
     fun sshSecretBindsToCanonicalProfileHostAndExplicitPort() {
         val binding = CredentialBinding.forSsh("server", "SSH.Example.com", 22)
         assertEquals(CredentialPurpose.SshSecret, binding.purpose)

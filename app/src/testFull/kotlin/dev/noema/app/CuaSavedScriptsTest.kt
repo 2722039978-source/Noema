@@ -71,6 +71,22 @@ class CuaSavedScriptsTest {
         assertNull(store.load("../fixture"))
     }
 
+    @Test fun namesRoundTripAndVersionOneScriptsKeepTheirPackageLabel() {
+        val folder = temp.newFolder("named")
+        val store = CuaScriptStore(folder)
+        val script = requireNotNull(CuaScriptJson.decode(json("""{"steps":[{"action":"back"}]}""")))
+        val draft = CuaReplayableScript("fixture.calculator", signer, script)
+        assertNull(store.save(draft, "  ", ""))
+        assertNull(store.save(draft, "A".repeat(81), ""))
+        val saved = requireNotNull(store.save(draft, "Quarter total", "Local calculation"))
+        assertEquals("Quarter total", store.load(saved.id)?.name)
+        assertEquals("Local calculation", store.load(saved.id)?.description)
+        val file = folder.resolve("${saved.id}.json")
+        val legacy = json(file.readText()) - "name" - "description" + ("version" to JsonPrimitive(1))
+        file.writeText(JsonObject(legacy).toString())
+        assertEquals("fixture.calculator", store.load(saved.id)?.name)
+    }
+
     @Test fun refusesSavedJsonWithMissingOrMalformedSignerBinding() {
         val folder = temp.newFolder("untrusted")
         val store = CuaScriptStore(folder)

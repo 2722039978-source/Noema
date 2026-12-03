@@ -42,6 +42,13 @@ internal class LocalWindow(
         val contentDesc: String? = null,
         val resourceId: String? = null,
         val publicPixelBounds: NodeBounds? = null,
+        val longClickable: Boolean = false,
+        val canIme: Boolean = false,
+        val canDrag: Boolean = false,
+        val canDrop: Boolean = false,
+        val ordinaryField: Boolean = false,
+        val canBindEditor: Boolean = false,
+        val addressField: Boolean = false,
     )
 
     data class Collection(
@@ -57,6 +64,8 @@ internal class LocalWindow(
         val pixelOnlyMasks: Set<NodeBounds> = emptySet(),
         val coordinateWindowProven: Boolean = false,
     ) {
+        val screenshotAllowed get() = !hasSensitiveContent && !hasPassword && screenHazard == null
+
         fun rebound(expected: Candidate): String? {
             val node = hitCandidates.singleOrNull { it.semanticKey == expected.semanticKey } ?: return null
             return candidates.entries.firstOrNull { it.value === node }?.key
@@ -103,13 +112,11 @@ internal class LocalWindow(
             val safeBounds = rectangle ?: ancestor
             if (!hasOwner(node)) return redacted(rectangle, ancestor, path, true, emit)
             val metadata = node.metadata()
-            val role = CuaNodePolicy.role(metadata)
             val resource = metadata.resourceName?.substringAfterLast('/')
             val metadataHazard = CuaNodePolicy.hazard(resource, metadata.className)
             fun rememberScreenHazard(hazard: CuaActionClass?) {
-                if (hazard in screenWideHazards &&
-                    (role == CuaNodeRole.Container || role == CuaNodeRole.Text || CuaNodePolicy.isCredential(resource))
-                ) screenHazard = CuaNodePolicy.strongest(listOf(screenHazard, hazard))
+                if (CuaNodePolicy.isScreenHazard(hazard, metadata, path.isEmpty(),
+                        Build.VERSION.SDK_INT >= 28 && node.isHeading)) screenHazard = CuaNodePolicy.strongest(listOf(screenHazard, hazard))
             }
             rememberScreenHazard(metadataHazard)
             val sensitivity = CuaNodePolicy.sensitivity(metadata)
@@ -165,9 +172,23 @@ internal class LocalWindow(
         }
     }
 
-    fun click(expected: Candidate): Boolean = withFreshCandidate(expected) { target, node ->
+    fun click(expected: Candidate, approvedEffect: CuaActionClass? = null): Boolean = withFreshCandidate(expected,
+        approvedEffect?.takeIf { it == CuaActionClass.Send || it == CuaActionClass.Delete }) { target, node ->
         target.clickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     }
+
+    fun nodeGesture(expected: Candidate, kind: CuaNodeGesture, drop: Boolean = false): Boolean =
+        withFreshCandidate(expected) { current, node ->
+            when (kind) {
+                CuaNodeGesture.LongPress -> current.longClickable && node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+                CuaNodeGesture.ImeAction -> Build.VERSION.SDK_INT >= 30 && current.ordinaryField && current.focused && current.canIme &&
+                    node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                CuaNodeGesture.DragDrop -> Build.VERSION.SDK_INT >= 32 && if (drop) current.canDrop &&
+                    node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_DRAG_DROP.id)
+                    else current.canDrag && node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_DRAG_START.id)
+                CuaNodeGesture.DoubleTap, CuaNodeGesture.ImeNext, CuaNodeGesture.ImePrevious -> false
+            }
+        }
 
     fun setText(expected: Candidate, text: String): Boolean = withFreshCandidate(expected) { target, node ->
         target.editable && target.focused && node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
@@ -175,7 +196,7 @@ internal class LocalWindow(
         })
     }
 
-    private fun withFreshCandidate(expected: Candidate, use: (Candidate, AccessibilityNodeInfo) -> Boolean): Boolean {
+    private fun withFreshCandidate(expected: Candidate, approvedEffect: CuaActionClass? = null, use: (Candidate, AccessibilityNodeInfo) -> Boolean): Boolean {
         fun visit(node: AccessibilityNodeInfo, depth: Int, parents: String, parentHazard: CuaActionClass?): Boolean {
             if (!hasOwner(node) || !node.isVisibleToUser) return false
             val metadata = node.metadata()
@@ -183,7 +204,7 @@ internal class LocalWindow(
             val current = candidate(node, expected.path.take(depth), parents, metadata, node.clippedBounds(), parentHazard)
                 ?: return false
             if (depth == expected.path.size) {
-                return current.fingerprint == expected.fingerprint && current.hazard == null && use(current, node)
+                return current.fingerprint == expected.fingerprint && current.hazard == approvedEffect && use(current, node)
             }
             val index = expected.path[depth]
             if (index !in 0 until node.childCount) return false
@@ -211,15 +232,17 @@ internal class LocalWindow(
         val resource = metadata.resourceName?.substringAfterLast('/')
         val customActions = if (!metadata.hasChildren && (role == CuaNodeRole.Action || metadata.editable || metadata.scrollable))
             node.actionList.mapNotNull { CuaNodePolicy.boundedText(it.label) } else emptyList()
-        val ownHazard = CuaNodePolicy.hazard(resource, metadata.className, CuaNodePolicy.boundedText(rawDescription),
+        val containerDescription = if (metadata.hasChildren && metadata.clickable && !metadata.editable)
+            CuaNodePolicy.boundedText(node.contentDescription) else null
+        val ownHazard = CuaNodePolicy.hazard(resource, metadata.className, containerDescription, CuaNodePolicy.boundedText(rawDescription),
             CuaNodePolicy.boundedText(rawText), CuaNodePolicy.boundedText(rawHint), *customActions.toTypedArray())
         inspectHazard(ownHazard)
         val hazard = ownHazard ?: parentHazard
         val hint = CuaNodePolicy.label(rawHint) ?: return null
-        val description = CuaNodePolicy.label(rawDescription) ?: return null
-        val text = CuaNodePolicy.label(rawText) ?: return null
+        val description = CuaNodePolicy.label(rawDescription, resource) ?: return null
+        val text = CuaNodePolicy.label(rawText, resource) ?: return null
         val label = listOf(hint, description, text).firstOrNull(String::isNotBlank)
-            ?: if (metadata.editable) CuaNodePolicy.fieldLabel(resource) else ""
+            ?: if (metadata.editable) CuaNodePolicy.fieldLabel(resource)?.let(CuaRuntime::text).orEmpty() else ""
         if (customActions.any(CuaNodePolicy::isCredential)) return null
         val identity = hash(parents, node.hashCode(), path, metadata.className, resource)
         val semanticKey = hash(identity, role, hint, label, hazard, metadata.inputType)
@@ -229,13 +252,20 @@ internal class LocalWindow(
         val fingerprint = hash(semanticKey, rectangle, description, text, enabled,
             metadata.clickable, editable, directions)
         val publicPixels = rectangle.takeIf {
-            !metadata.hasChildren && metadata.className?.startsWith("android.widget.") == true &&
-                role in pixelLeafRoles && label.isNotBlank() && hazard == null
+            !metadata.hasChildren && !metadata.editable && metadata.className?.startsWith("android.widget.") == true &&
+                !CuaNodePolicy.structural(metadata) && role in pixelLeafRoles && label.isNotBlank() && hazard == null
         }
         return Candidate(path, identity, semanticKey, fingerprint, label, role, rectangle, enabled && metadata.clickable,
             editable, node.isFocused, directions, hazard, !metadata.hasChildren,
             (if (editable) label else text).takeIf(String::isNotBlank), description.takeIf(String::isNotBlank),
-            metadata.resourceName?.takeIf(safeResourceId::matches), publicPixels)
+            metadata.resourceName?.takeIf(safeResourceId::matches), publicPixels,
+            enabled && node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_LONG_CLICK },
+            enabled && Build.VERSION.SDK_INT >= 30 && AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER in node.actionList,
+            enabled && Build.VERSION.SDK_INT >= 32 && AccessibilityNodeInfo.AccessibilityAction.ACTION_DRAG_START in node.actionList,
+            enabled && Build.VERSION.SDK_INT >= 32 && AccessibilityNodeInfo.AccessibilityAction.ACTION_DRAG_DROP in node.actionList,
+            enabled && CuaNodePolicy.sensitivity(metadata).ordinaryEditable,
+            enabled && Build.VERSION.SDK_INT >= 33 && metadata.inputType != 0 &&
+                metadata.resourceName?.startsWith(packageName + ":id/") == true, CuaNodePolicy.isAddressField(metadata))
     }
 
     private fun hasOwner(node: AccessibilityNodeInfo) =
@@ -300,8 +330,6 @@ internal class LocalWindow(
         const val HEX = "0123456789abcdef"
         val safeResourceId = Regex("[A-Za-z0-9_.:$/-]{1,240}")
         val pixelLeafRoles = setOf(CuaNodeRole.Text, CuaNodeRole.Image, CuaNodeRole.Action, CuaNodeRole.Choice)
-        val screenWideHazards = setOf(
-            CuaActionClass.Pay, CuaActionClass.Transfer, CuaActionClass.GrantSensitivePermission, CuaActionClass.Handoff,
-        )
+
     }
 }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="default_managed_workspace">我的工作区</string>
+    <string name="memory_seed_preferences">个人偏好与习惯</string>
+    <string name="memory_seed_project">长期项目上下文</string>
+</resources>

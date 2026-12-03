@@ -42,3 +42,5 @@ Windows 可直接用 `python -B tools/linux-runtime/build-alpine.py`。QEMU 如�
 ```powershell
 gh workflow run build-linux-runtime.yml --repo 2722039978-source/Noema --ref main -f release_tag=v0.1.6
 ```
+
+新镜像安装 /usr/libexec/noema-preview.py。可见的人工终端可逐次开启指定来宾回环端口的只读 HTTP 预览。Dropbear 继续以 -j -k 禁用 SSH 转发。镜像中的助手支持 probe 能力检查和有界 read，不启动常驻服务。

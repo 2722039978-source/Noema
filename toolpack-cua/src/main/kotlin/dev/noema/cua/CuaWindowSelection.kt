@@ -35,3 +35,11 @@ internal fun selectCuaWindow(windows: List<CuaWindowFacts>, target: String): Cua
 
 internal fun magnificationAllowsCoordinates(scale: Float?, activated: Boolean?): Boolean =
     scale == null || activated == false || (scale.isFinite() && scale <= 1.01f)
+
+/** On Android 14+ an active-root fallback must still resolve to a real application window and its display. */
+internal fun provesWindowSource(sdk: Int, rootId: Int, windowId: Int?, appWindow: Boolean,
+    displayId: Int?, anotherDisplay: Boolean): Boolean {
+    if (rootId < 0) return false
+    if (windowId == null) return sdk < 34 && !anotherDisplay
+    return rootId == windowId && appWindow && (sdk < 30 || displayId == 0)
+}

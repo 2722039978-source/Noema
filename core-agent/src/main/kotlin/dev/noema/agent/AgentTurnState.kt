@@ -34,10 +34,12 @@ sealed interface ExecutionStep {
 
 /** UI-visible events only. Raw provider reasoning and proof tokens never enter the Journal. */
 sealed interface AgentEvent {
+    data class Usage(val attempt: Int, val tokens: ModelUsage) : AgentEvent
     data class StateChanged(val state: AgentTurnState) : AgentEvent
     data class AssistantText(val delta: String) : AgentEvent
+    data class UserSteering(val text: String, val answerOffset: Int) : AgentEvent
     data class PublicSummary(val summary: String) : AgentEvent
-    data class ToolTiming(val callId: String, val elapsedMs: Long, val summary: String? = null) : AgentEvent
+    data class ToolTiming(val callId: String, val elapsedMs: Long, val summary: String? = null, val untrustedResult: Boolean? = null) : AgentEvent
     data class CardUpsert(val card: CardEnvelope) : AgentEvent
     data class ApprovalResolved(val approvalId: String, val accepted: Boolean) : AgentEvent
     data class EffectRecorded(val callId: String, val receiptRef: String) : AgentEvent

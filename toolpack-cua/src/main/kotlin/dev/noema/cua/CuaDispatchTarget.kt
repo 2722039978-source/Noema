@@ -4,6 +4,7 @@ package dev.noema.cua
 internal data class CuaDispatchTarget(
     val request: CuaStepRequest,
     val snapshot: UiTreeSnapshot,
+    val destination: LocalWindow.Candidate? = null,
 ) {
     fun matches(
         current: CuaSessionView, task: CuaTaskAuthorization?, phase: CuaPhase,

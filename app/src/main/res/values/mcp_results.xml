@@ -1,0 +1,15 @@
+<resources>
+    <string name="mcp_verified_text">MCP result · artifactId=%1$s\n%2$s</string>
+    <string name="mcp_verified_chart">Remote chart verified on this device</string>
+    <string name="mcp_picture_name">MCP image %1$d.png</string>
+    <string name="mcp_picture_description">Remote image %1$d</string>
+    <string name="mcp_verified_pictures">Remote images were decoded, re-encoded and read back</string>
+    <string name="mcp_artifact_name">MCP artifact.%1$s</string>
+    <string name="mcp_unverifiable_result">The remote response has no verifiable card or effect receipt. The turn is paused.</string>
+    <string name="mcp_server_purpose">Retrieve locally verified artifacts from %1$s</string>
+    <string name="mcp_request_revoked">Local authorization for the remote request expired</string>
+    <string name="mcp_missing_receipt">No execution receipt arrived. The effect is unknown.</string>
+    <string name="mcp_arguments_invalid">The remote tool arguments do not match the approved schema</string>
+    <string name="mcp_over_limit">The remote response exceeds the local limit</string>
+    <string name="mcp_remote_unavailable">The remote tool is unavailable</string>
+</resources>

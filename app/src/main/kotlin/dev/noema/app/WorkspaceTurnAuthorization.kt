@@ -1,6 +1,12 @@
 package dev.noema.app
 
+import androidx.core.content.edit
+
 import android.content.SharedPreferences
+import dev.noema.storage.WorkspaceBindingDao
+import dev.noema.storage.WorkspaceBindingEntity
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import dev.noema.skills.SessionScope
 import dev.noema.storage.WorkspaceEntity
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,17 +19,35 @@ internal class VisibleConversationPage(
 )
 
 /** The instance identity is the revocable revision held by a live turn. */
-internal class ManagedWorkspaceBinding(val workspaceId: String, val autoApprove: Boolean)
+internal class ManagedWorkspaceBinding(val workspaceId: String, val autoApprove: Boolean, val safGeneration: Long? = null)
 
 /** SAF selections are consumed at visible registration. Managed bindings are scoped to a persistent conversation. */
-internal class WorkspaceTurnAuthorization(private val preferences: SharedPreferences? = null) {
+internal class WorkspaceTurnAuthorization(
+    private val dao: WorkspaceBindingDao? = null,
+    private val legacy: SharedPreferences? = null,
+) {
+    private val changes = Mutex()
+    private var loaded = false
+
+    suspend fun load() = changes.withLock { loadLocked() }
+
+    private suspend fun loadLocked() {
+        if (loaded) return
+        if (dao != null) {
+            for ((id, binding) in readBindings()) if (id != null) dao.importManaged(id, binding.workspaceId, binding.autoApprove)
+            bindings.value = dao.list().associate { it.conversationId to ManagedWorkspaceBinding(it.workspaceId, it.autoApprove, it.safGeneration) }
+            legacy?.edit { clear() }
+        }
+        loaded = true
+    }
+
     class Selection(val pageId: String, val conversationId: String?, val root: WorkspaceEntity) {
         fun matches(page: VisibleConversationPage) = pageId == page.id && conversationId == page.conversationId
     }
 
     private val pending = MutableStateFlow<Selection?>(null)
     val safSelection = pending.asStateFlow()
-    private val bindings = MutableStateFlow(readBindings())
+    private val bindings = MutableStateFlow<Map<String?, ManagedWorkspaceBinding>>(emptyMap())
     val managedBindings = bindings.asStateFlow()
     private var draftPageId: String? = null
 
@@ -42,88 +66,91 @@ internal class WorkspaceTurnAuthorization(private val preferences: SharedPrefere
     fun pendingFor(page: VisibleConversationPage?): Selection? =
         pending.value?.takeIf { page != null && page.isVisible() && it.matches(page) }
 
-    @Synchronized
-    fun consume(
-        page: VisibleConversationPage,
-        registered: SessionScope.Persistent,
-        selection: Selection,
-        currentRoot: WorkspaceEntity?,
-    ): WorkspaceEntity? {
-        if (pending.value !== selection || !selection.matches(page)) return null
-        if (selection.conversationId != null && selection.conversationId != registered.turn.conversationId) return null
+    suspend fun consume(
+        page: VisibleConversationPage, registered: SessionScope.Persistent,
+        selection: Selection, currentRoot: WorkspaceEntity?,
+    ): WorkspaceEntity? = changes.withLock {
+        loadLocked()
+        if (pending.value !== selection || !selection.matches(page)) return@withLock null
+        if (selection.conversationId != null && selection.conversationId != registered.turn.conversationId) return@withLock null
         pending.value = null
-        return currentRoot?.takeIf { page.isVisible() && it == selection.root }
+        val root = currentRoot?.takeIf { page.isVisible() && it == selection.root } ?: return@withLock null
+        put(registered.turn.conversationId, ManagedWorkspaceBinding(root.workspaceId, false, root.lastCheckedAt))
+        root
     }
 
-    @Synchronized
-    fun managedFor(page: VisibleConversationPage?): ManagedWorkspaceBinding? = page
-        ?.takeIf { it.isVisible() && (it.conversationId != null || draftPageId == it.id) }
-        ?.let { bindings.value[it.conversationId] }
+    fun boundFor(page: VisibleConversationPage?): ManagedWorkspaceBinding? =
+        page?.takeIf { it.isVisible() && (it.conversationId != null || draftPageId == it.id) }
+            ?.let { bindings.value[it.conversationId] }
 
     @Synchronized
-    fun bindManaged(page: VisibleConversationPage, root: WorkspaceEntity, autoApprove: Boolean = true): Boolean {
-        if (!page.isVisible() || root.backendKind != "Managed" || root.grantState != "Granted") return false
-        if (page.conversationId == null) draftPageId = page.id
-        if (pending.value?.matches(page) == true) pending.value = null
-        put(page.conversationId, ManagedWorkspaceBinding(root.workspaceId, autoApprove))
-        return true
-    }
+    fun managedFor(page: VisibleConversationPage?): ManagedWorkspaceBinding? =
+        boundFor(page)?.takeIf { it.safGeneration == null }
 
-    @Synchronized
-    fun setAutomatic(page: VisibleConversationPage, enabled: Boolean): Boolean {
-        val current = managedFor(page) ?: return false
+    suspend fun bindManaged(page: VisibleConversationPage, root: WorkspaceEntity, autoApprove: Boolean = true): Boolean =
+        changes.withLock {
+            loadLocked()
+            if (!page.isVisible() || root.backendKind != "Managed" || root.grantState != "Granted") return@withLock false
+            if (page.conversationId == null) draftPageId = page.id
+            if (pending.value?.matches(page) == true) pending.value = null
+            put(page.conversationId, ManagedWorkspaceBinding(root.workspaceId, autoApprove))
+            true
+        }
+
+    suspend fun setAutomatic(page: VisibleConversationPage, enabled: Boolean): Boolean = changes.withLock {
+        loadLocked()
+        val current = managedFor(page) ?: return@withLock false
         if (current.autoApprove != enabled) put(page.conversationId, ManagedWorkspaceBinding(current.workspaceId, enabled))
-        return true
+        true
     }
 
-    @Synchronized
-    fun unbind(page: VisibleConversationPage): Boolean {
-        if (!page.isVisible()) return false
+    suspend fun unbind(page: VisibleConversationPage): Boolean = changes.withLock {
+        loadLocked()
+        if (!page.isVisible()) return@withLock false
         if (pending.value?.matches(page) == true) pending.value = null
-        if (page.conversationId == null) resetDraft() else forget(page.conversationId)
-        return true
+        if (page.conversationId == null) resetDraft() else put(page.conversationId, null)
+        true
     }
 
-    @Synchronized
     fun resetDraft() {
         draftPageId = null
-        put(null, null)
+        bindings.value = bindings.value - null
     }
 
-    @Synchronized
     fun forget(conversationId: String) {
         if (pending.value?.conversationId == conversationId) pending.value = null
-        put(conversationId, null)
+        bindings.value = bindings.value - conversationId
     }
 
-    @Synchronized
-    fun attachManaged(
+    suspend fun attachManaged(
         page: VisibleConversationPage, registered: SessionScope.Persistent,
         binding: ManagedWorkspaceBinding, currentRoot: WorkspaceEntity?,
-    ): ManagedWorkspaceBinding? {
+    ): ManagedWorkspaceBinding? = changes.withLock {
+        loadLocked()
         if (managedFor(page) !== binding || currentRoot?.workspaceId != binding.workspaceId ||
             currentRoot.backendKind != "Managed" || currentRoot.grantState != "Granted"
-        ) return null
+        ) return@withLock null
         val conversationId = registered.turn.conversationId
-        if (page.conversationId != null) return binding.takeIf { page.conversationId == conversationId }
+        if (page.conversationId != null) return@withLock binding.takeIf { page.conversationId == conversationId }
         resetDraft()
         put(conversationId, binding)
-        return binding
+        binding
     }
 
     @Synchronized
     fun isCurrent(conversationId: String, binding: ManagedWorkspaceBinding): Boolean =
         bindings.value[conversationId] === binding
 
-    private fun put(conversationId: String?, binding: ManagedWorkspaceBinding?) {
-        bindings.value = if (binding == null) bindings.value - conversationId else bindings.value + (conversationId to binding)
-        if (conversationId != null) preferences?.edit()?.apply {
-            if (binding == null) remove(conversationId)
-            else putString(conversationId, (if (binding.autoApprove) "1:" else "0:") + binding.workspaceId)
-        }?.apply()
+    private suspend fun put(conversationId: String?, binding: ManagedWorkspaceBinding?) {
+        bindings.value = bindings.value - conversationId
+        if (conversationId != null) {
+            if (binding == null) dao?.remove(conversationId)
+            else dao?.put(WorkspaceBindingEntity(conversationId, binding.workspaceId, binding.autoApprove, binding.safGeneration))
+        }
+        if (binding != null) bindings.value = bindings.value + (conversationId to binding)
     }
 
-    private fun readBindings(): Map<String?, ManagedWorkspaceBinding> = preferences?.all.orEmpty().mapNotNull { (key, value) ->
+    private fun readBindings(): Map<String?, ManagedWorkspaceBinding> = legacy?.all.orEmpty().mapNotNull { (key, value) ->
         val entry = value as? String ?: return@mapNotNull null
         val workspaceId = entry.substringAfter(':', "")
         if (!workspaceId.matches(Regex("[a-zA-Z0-9_-]{1,128}"))) return@mapNotNull null

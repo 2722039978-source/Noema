@@ -20,7 +20,7 @@ class QemuCommandBuilderTest {
         assertEquals("unix:/app/vm/run/qmp.sock,server=on,wait=off", arguments.valueAfter("-qmp"))
         val netdevs = arguments.valuesAfter("-netdev")
         assertEquals("user,id=net0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:0-10.0.2.15:22", netdevs[0])
-        assertEquals("user,id=net1,net=10.0.3.0/24,ipv6=off", netdevs[1])
+        assertEquals("user,id=net1,net=10.0.3.0/24,ipv6=on,ipv6-prefix=fd42:4e6f:656d:6100::,ipv6-prefixlen=64,ipv6-dns=fd42:4e6f:656d:6100::3", netdevs[1])
         val drives = arguments.valuesAfter("-blockdev").map { Json.parseToJsonElement(it).jsonObject }
         val base = drives.single { it["node-name"]?.jsonPrimitive?.content == "base" }
         val seed = drives.single { it["node-name"]?.jsonPrimitive?.content == "seed" }
@@ -37,8 +37,23 @@ class QemuCommandBuilderTest {
         assertFalse("-virtfs" in buildCommand(workspace = null))
     }
 
+    @Test fun disposableGuestHasOnlyOneWritableDiskAndNoHostShare() {
+        val installed = File("/app/vm/guest/installed.qcow2")
+        val args = buildCommand(workspace = null, installed = installed)
+        val nodes = args.valuesAfter("-blockdev").map { Json.parseToJsonElement(it).jsonObject }
+            .associateBy { it.getValue("node-name").jsonPrimitive.content }
+        val backing = nodes.getValue("installed")
+        assertEquals("base", backing.getValue("backing").jsonPrimitive.content)
+        assertEquals("true", backing.getValue("read-only").jsonPrimitive.content)
+        assertEquals("true", backing.getValue("file").jsonObject.getValue("read-only").jsonPrimitive.content)
+        assertEquals("installed", nodes.getValue("overlay").getValue("backing").jsonPrimitive.content)
+        assertEquals(listOf("overlay"), nodes.filterValues { it.getValue("read-only").jsonPrimitive.content == "false" }.keys.toList())
+        assertFalse("-virtfs" in args)
+        assertTrue(runCatching { buildCommand(installed = installed) }.isFailure)
+    }
+
     private fun buildCommand(
-        workspace: File? = File("/app/vm/exchange, isolated"),
+        workspace: File? = File("/app/vm/exchange, isolated"), installed: File? = null,
     ): List<String> = QemuCommandBuilder(File("/app/lib/libqemu-system-aarch64.so"), null).build(
         paths = QemuLaunchPaths(
             kernel = File("/app/vm/image/vmlinuz-virt"),
@@ -48,6 +63,7 @@ class QemuCommandBuilderTest {
             publicKeySeed = File("/app/vm/run/ssh-seed.raw"),
             monitorSocket = File("/app/vm/run/qmp.sock"),
             exchangeDirectory = workspace,
+            installedBacking = installed,
         ),
         settings = QemuVmSettings(),
     ).map { it.replace('\\', '/') }

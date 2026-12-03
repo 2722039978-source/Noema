@@ -158,13 +158,13 @@ internal class CredentialVault(private val context: Context) {
                     if (raw.size <= UUID_BYTES) return@keyOperation null
                     val acknowledgement = ByteBuffer.wrap(raw).let { UUID(it.long, it.long) }
                     val secret = raw.copyOfRange(UUID_BYTES, raw.size)
-                    if (validCredential(secret)) {
+                    if (validCredential(secret, binding.purpose)) {
                         VaultRead.Ready(KeyStorageChoice.DebugDegraded(acknowledgement.toString()), secret)
                     } else {
                         secret.fill(0)
                         null
                     }
-                } else if (validCredential(raw)) {
+                } else if (validCredential(raw, binding.purpose)) {
                     VaultRead.Ready(KeyStorageChoice.HardwareProtected(requireNotNull(protection.level)), raw.copyOf())
                 } else {
                     null

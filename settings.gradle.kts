@@ -27,5 +27,5 @@ dependencyResolutionManagement {
 rootProject.name = "Noema"
 include(
     ":core-skills", ":core-agent", ":core-storage", ":design-system", ":toolpack-workspace",
-    ":toolpack-device", ":toolpack-office", ":toolpack-mcp", ":toolpack-cua", ":toolpack-linux", ":app",
+    ":toolpack-device", ":toolpack-office", ":toolpack-mcp", ":toolpack-web", ":toolpack-cua", ":toolpack-linux", ":app",
 )

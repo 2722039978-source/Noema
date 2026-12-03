@@ -1,6 +1,6 @@
 # Noema · 原生 Android 架构
 
-**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。当前应用版本为 `0.1.7`，`versionCode=8`。签名 Release APK 的实测体积为 Full 29.36 MiB、Play 6.44 MiB。 [v0.1.7 发布说明](releases/v0.1.7.md)
+**Noema Android · 架构与运行时契约。** 下文描述模块依赖和运行时边界。已发布的 v0.1.8（`versionCode=9`）签名 APK 体积为 Full 30.42 MiB、Play 7.22 MiB。 [GitHub 预发布](https://github.com/2722039978-source/Noema/releases/tag/v0.1.8) · [v0.1.8 发布说明](releases/v0.1.8.md)
 
 | 施工问题 | 唯一规范来源 |
 |---|---|
@@ -30,10 +30,11 @@ Sol 从五阶段状态、运行事件与持久化端口开始接线。上层面�
 | `:toolpack-office` · Android library | `:core-skills` | OOXML 生成、兼容层、回读校验、预览索引，调用产物和打开文件端口。 |
 | `:toolpack-device` · Android library | `:core-skills` | CalendarContract、前台剪贴板、系统 Sharesheet 的带类型回执。 |
 | `:toolpack-mcp` · Kotlin/JVM | `:core-skills` | 远程 HTTP/SSE 协议、工具清单与本地结果适配。只持有绑定到该服务器的请求端口。 |
+| `:toolpack-web` · Kotlin/JVM | `:core-skills` | Full、Play 共享公共 HTTPS 搜索与抓取。OkHttp 校验实际连接使用的 DNS 答案。 |
 | `:design-system` · Android library | `:core-skills` | Token、无副作用卡片、可访问性语义。通过回调交还导航或用户动作。 |
 | `:toolpack-cua` · Android library | `:core-skills`、`:design-system`（视觉阶段接入） | 本地强制动作门、脱敏快照与悬浮窗状态。通过模块和 flavor 编译期隔离，与 app 同 UID、同进程。 |
 | `:toolpack-linux` · Android library | `:core-skills` | 内置 VM 生命周期、镜像核验、QMP、SSH/SFTP、Linux 参数契约和本地 stdio MCP。下载、工作区与凭据由 app 注入。 |
-| `:app` · Android application | `:core-agent`、`:core-skills`、`:core-storage`、`:design-system`、`:toolpack-workspace`、`:toolpack-office`、`:toolpack-device`、`:toolpack-mcp`，仅 Full 添加 `:toolpack-cua`、`:toolpack-linux` | 唯一主应用组装点、导航、运行宿主与凭据，Full 组装 CUA 和 Linux 能力，Play 保留共享卡片协议。 |
+| `:app` · Android application | `:core-agent`、`:core-skills`、`:core-storage`、`:design-system`、`:toolpack-workspace`、`:toolpack-office`、`:toolpack-device`、`:toolpack-mcp`、`:toolpack-web`，仅 Full 添加 `:toolpack-cua`、`:toolpack-linux` | 唯一主应用组装点、导航、运行宿主与凭据，Full 组装 CUA 和 Linux 能力，Play 保留共享卡片协议。 |
 
 两个 JVM 核心须在普通 JDK 上编译，禁止 Android 插件、android.jar、android.*、androidx.* 及传递平台 API。`fullImplementation` 是 CUA 和 Linux 的唯一依赖边。Play 的编译图、运行图、DEX、合并 Manifest 和 APK 内容排除 CUA 与 Linux 的运行实现。两版的 applicationId 相同，每次分发其一。CUA 与 app 同 UID，所有 Android 动作集中在最终门之后。Linux 二进制另计压缩 APK 体积，Office 的 25 MiB 预算独立核验。 [Gradle 构建变体](https://developer.android.com/build/build-variants)
 
@@ -89,7 +90,7 @@ flowchart LR
 
 临时对话可选择官方 HTTPS 档案。兼容档案在普通设置中逐项启用，初始关闭。授权绑定 profileId、配置版本、模型 ID、HTTPS origin、完整 endpoint 与协议。编辑、停用或撤权使既有授权失效。临时 Activity 重建时只读加载设置，当前选择驻 RAM。页面显示实际域名与服务端保留边界。临时轮可向所选模型发送文本或本轮显式添加的图片。技能、MCP、持久历史和后台重放保持禁用。
 
-**图片入口。** 系统 Photo Picker 逐项提供读取权限，每轮最多 4 张。普通对话保存待回传的应用私有 FileProvider URI 和相机回传状态。重建后在一小时内可复核并恢复待处理输出，完成转码后撤销 URI 权限并清理缓存。临时对话使用相机返回的内存预览。输入图片长边最多 2048 px，重编码去除原始元数据，每张上限 4 MiB。普通图片与所属轮次在 Room 同一事务保存，临时图片在重置和关闭时释放。 [Android Photo Picker](https://developer.android.com/training/data-storage/shared/photopicker) · [Activity Result Contracts](https://developer.android.com/reference/kotlin/androidx/activity/result/contract/ActivityResultContracts)
+**图片入口。** 系统 Photo Picker 逐项提供读取权限，每轮最多 4 张。普通对话保存待回传的应用私有 FileProvider URI 和相机回传状态。重建后在一小时内可复核并恢复待处理输出，完成转码后撤销 URI 权限并清理缓存。临时对话使用相机返回的内存预览。输入图片长边最多 2048 px，重编码去除原始元数据，每张上限 4 MiB。普通图片先写入私有 SHA-256 blob，引用与所属轮次在 Room 同一事务保存，临时图片在重置和关闭时释放。 [Android Photo Picker](https://developer.android.com/training/data-storage/shared/photopicker) · [Activity Result Contracts](https://developer.android.com/reference/kotlin/androidx/activity/result/contract/ActivityResultContracts)
 
 附件引用绑定输入轮与资料来源。`TurnAttachmentBuffer` 为读图与 token 估算提供同一轮次的字节。Full 最新一张 CUA JPEG 和脱敏工具回执共享来源检查。OkHttp 复算包含图片字节的请求摘要并消费当前轮许可。后续轮次保留已上传图片的数量提示与公开答复。
 
@@ -99,7 +100,7 @@ flowchart LR
 | DeepSeek 官方 Chat · `api.deepseek.com/chat/completions` | 对声明支持 low/high/max 的模型，发送 `thinking.type=enabled` 和顶层 `reasoning_effort`，四档对应 low / high / high / max。只有开关的档案仅使用开关，固定推理模型标注固定。 [DeepSeek Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/) |
 | 用户配置的标准 OpenAI 兼容 API | 选择 Chat 或 Responses 配置，分别按上行字段序列化。未知模型默认省略推理字段，显示“端点默认”。仅在本地已验证档案明确支持时开放映射。400 不得悄悄更换模型、发送给其他域名或按原档位显示成功。 |
 
-模型设置提供 DeepSeek、OpenAI (GPT) 和自定义兼容中转三个入口。官方档案使用固定模型清单和能力上限。
+模型设置提供 DeepSeek、OpenAI、Anthropic Claude、Google Gemini 和兼容端点入口。官方档案使用固定模型清单和能力上限。
 
 | 官方模型 | 上下文 | 输出上限 | 输入与工具 |
 |---|---:|---:|---|
@@ -110,11 +111,23 @@ flowchart LR
 | `gpt-6.2-sol` | 1,050,000 | 128,000 | 图文、函数调用、推理 |
 | `gpt-6.2-astra` | 1,050,000 | 128,000 | 图文、函数调用、推理 |
 
-官方档案默认使用 200,000 上下文和 32,768 输出 token。兼容中转默认使用 128,000 和 16,384，可填写服务实际支持的 ID，包括 `deepseek-chat` 和 `deepseek-reasoner`。已有 Anthropic 档案可从设置迁移或删除。 [DeepSeek 模型规格](https://api-docs.deepseek.com/quick_start/pricing/) · [OpenAI 模型目录](https://developers.openai.com/api/docs/models)
+官方档案默认使用 200,000 上下文和 32,768 输出 token。兼容中转默认使用 128,000 和 16,384，可填写服务实际支持的 ID，包括 `deepseek-chat` 和 `deepseek-reasoner`。DeepSeek 官方档案允许手填上述两个旧 ID，实际供应情况以连接测试为准。 [DeepSeek 模型规格](https://api-docs.deepseek.com/quick_start/pricing/) · [OpenAI 模型目录](https://developers.openai.com/api/docs/models)
 
 连接测试优先请求同源 `GET /models`，同时核对鉴权和所选 ID。中转不提供兼容的模型列表时，向配置的同一端点发送一次固定短请求。测试界面显示 HTTP 状态和本机网络错误类型。聊天正文和文件不参与探测。 [OpenAI Models API](https://developers.openai.com/api/reference/resources/models/methods/list)
 
 模型请求以带实际模型 ID 的 Noema 身份提示开头。DeepSeek 思考模式保留 assistant/tool 配对，最近一条 `User` 之后的工具组携带内存续传字段。CUA 截图作为工具文本回执之后的图像用户消息进入新子轮。OpenAI Responses 的函数输出保持纯文本。 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)
+
+模型连接超时 20 秒。协调器分别约束首个可见流事件和后续流事件间隔，普通档默认 120 秒和 90 秒，Ultra 档按三倍放宽。流持续有进度时可运行超过 120 秒。HTTP 429、500、502、503、529 等瞬时故障在没有公开输出且尚有请求预算时最多重试两次，使用指数退避与随机抖动。如果 Retry-After 超过本地等待上限，直接报告服务端错误。工具可以设置独立超时，已经分发的操作以未知效果入账。两次相同操作获得相同回执后，向模型附加纠偏提示。
+
+技能发现先执行会话、系统权限和资源可用性检查，再排名及扣减索引预算。每次调用 select_skills 可选最多四项；选择会刷新该技能在池中的顺序，增量保留最近选择的十二项，并在后续请求前复核安装与可用性。
+
+Claude Messages 根据所选档案使用 Adaptive 或 Manual，系统提示的最后一块设置缓存断点。OpenAI 官方持久轮用稳定档案散列提供缓存键。DeepSeek 与兼容 Chat 把连续用户资料合为一条消息并保留附件顺序。兼容端点可显式开启 OpenAI 推理强度映射，Azure 端点仅接受单一允许值的 `api-version`。本机 HTTP 推理仅在用户打开兼容档案的回环开关时允许 `127.0.0.1`，连接绕开系统代理。
+
+Gemini 原生请求固定发送到 `generativelanguage.googleapis.com`，绑定模型路径，使用 `x-goog-api-key`。Gemini 2.5 Flash/Pro 按当前输出上限与滑块计算 `thinkingBudget`，图片、PDF 和音频编码为 `inlineData`。流返回的调用与思考签名按当前协议会话配对。 [Google GenerateContent](https://ai.google.dev/api/generate-content)
+
+模型费用显示在轮次审计里。各请求使用厂商报告的 input、output、cache、reasoning token 数，保留缺项。2026-12-01 的参考价格覆盖 GPT-5.4 mini、Claude Sonnet/Opus 4.6、Haiku 4.5 与 DeepSeek Flash/V4 Pro。DeepSeek 按高峰价估算。其他模型保留原始计数。 [Claude 价格](https://platform.claude.com/docs/en/about-claude/pricing) · [DeepSeek 价格](https://api-docs.deepseek.com/quick_start/pricing/) · [OpenAI 价格](https://developers.openai.com/api/docs/models/gpt-5.4-mini)
+
+工作区自动授权、离线免确认和后续模型出站均在当前轮的来源账本复核。重开历史或从已验证回执续跑时，从本机卡片和工具回执恢复来源标记。普通正文与远程自述不能签发标记。从 Web、MCP 或 CUA 获得结果后，下一个动作和模型出站重新征求本机同意。运行中可从可见输入框追加纠偏文本，独立队列在下一次请求边界读取。进程中断后可用已匹配的成功回执继续汇总，每次披露回执要再确认。回执不全或存在未知效果时进入审计。
 
 普通轮从 Room 读取启用且非空的记忆区块，将有界快照标记为本地资料来源。快照经过 `ModelDisclosureScope` 的来源与目标检查。更改快照后，既有轮次的公开正文仍可用于该对话。临时轮只使用内存里的对话记录。
 
@@ -138,9 +151,11 @@ SSE 按 UTF-8 增量解码，支持 LF/CRLF/CR、BOM、多行 data 拼接、注�
 
 普通模型编辑窗口使用 `FLAG_SECURE`，正在填写的 Key 保留在编辑器内存中，允许切到其他应用复制再回来粘贴。同源编辑留空 Key 时复用已保存的绑定。写入新 Key 或迁移 HTTPS origin 时，先写入独立凭据绑定，再在 Room 事务提交配置与激活选择。事务未提交时保留原配置及其凭据，提交后清理旧绑定。模型列表提供删除入口，并清理该模型的凭据。硬件保护不可用时按现有可信确认流程选择存储方式。
 
+普通对话可以单独选择标题与摘要使用的快速模型。抽屉的生成操作展示最近八轮的文字摘录与目标模型，每条最多 1,024 字。含工具、图片、记忆或工作区的轮次只提供用户输入。可信确认绑定当前配置、摘录与请求摘要，配置或来源变化会终止发送。用户查看结果后可以采用标题或保存摘要。
+
 **前台宿主（D3）。** 从可见 Activity 的用户动作启动。API 26+ 建通知渠道并及时 startForeground。28+ 声明基础 FOREGROUND_SERVICE，34+ 声明实际服务类型和对应权限。用户启动的通用长任务使用有真实用途说明的 specialUse 与 FOREGROUND_SERVICE_SPECIAL_USE，Manifest 用 PROPERTY_SPECIAL_USE_FGS_SUBTYPE 描述用户可见的 Agent 任务和下载，按分发渠道声明及审核。仅 Full 在用户发起抓帧时单独取得 MediaProjection 同意并启用 mediaProjection FGS，退出捕获立即释放。应用启动时注册 Activity 生命周期回调，并用宿主窗口的实时生命周期状态兜底。宿主可见时继续执行。宿主不可见且前台服务不可用时，Agent 轮保存安全检查点，等待返回前台继续。Full 中的 Linux 对话操作核对轮次租约，确认后的 Alpine 镜像下载核对独立租约，服务就绪后可在后台继续。后台失去资格时取消活动操作。不循环拉活、不在开机广播中启动任务。结束即取消常驻通知。 [前台服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types) · [Linux 环境行为](LINUX_VM_SPEC.md)
 
-通知按阶段与已验证项显示进度，未知工作量显示不定进度。停止动作使用显式 immutable PendingIntent。RemoteInput 仅限普通轮，使用单用途显式 mutable PendingIntent（API 31+）、不可导出接收器、轮次/epoch/一次性 nonce，解锁后接受限长文本作为新输入排队。绝不解释成批准、恢复或改权限。临时轮通知只含通用状态和停止。13+ 请求 POST_NOTIFICATIONS。拒绝时 FGS 仍有系统通知义务，但通知栏快捷回复/停止可能不可见，CUA 启动条件另见安全规格。小米/HyperOS 的后台回收、悬浮窗授权、通知可见性纳入实机验收。 [通知权限](https://developer.android.com/develop/ui/compose/notifications/notification-permission) · [通知与快捷回复](https://developer.android.com/develop/ui/compose/notifications/create-notification)
+同一前台服务可托管多个可见输入发起的任务。每个任务或下载持有独立停止令牌，主通知与并发通知分别展示各自工作量。等待本机审批的任务可保留最多 30 秒的通用前台展示租约。通知按本轮已核验工具数与已知调用总数显示进度，未知工作量显示不定进度。停止动作使用显式 immutable PendingIntent。RemoteInput 仅限普通轮，使用单用途显式 mutable PendingIntent（API 31+）、不可导出接收器、轮次/epoch/一次性 nonce，解锁后接受限长文本作为新输入排队。绝不解释成批准、恢复或改权限。临时轮通知只含通用状态和停止。13+ 请求 POST_NOTIFICATIONS。拒绝时 FGS 仍有系统通知义务，但通知栏快捷回复/停止可能不可见，CUA 启动条件另见安全规格。小米/HyperOS 的后台回收、悬浮窗授权、通知可见性纳入实机验收。 [通知权限](https://developer.android.com/develop/ui/compose/notifications/notification-permission) · [通知与快捷回复](https://developer.android.com/develop/ui/compose/notifications/create-notification)
 
 ## 6. Office 兼容档案（D4）
 
@@ -182,3 +197,13 @@ Release 默认构建 unsigned APK。本机签名需同时提供以下四项。Gr
 | D5 · 凭据 | TEE/StrongBox + noBackupFilesDir 密文 + allowBackup=false。无可信硬件时明示风险，由用户选择仅内存或显式 Debug/降级。 |
 
 构建命令与验收纪律见根目录 [AGENTS.md](../AGENTS.md)。
+
+### 系统入口、语音与分支会话
+
+MainActivity 将分享和选中文字送入普通会话的输入草稿。发送、多选和 PROCESS_TEXT 均须由用户在聊天页检查后发送。附件限四个，只接收带读权限的外部 content URI，拒绝本应用提供方与嵌套 Intent。外部图片导入前限制到 16 MiB，缩放并移除元数据。文档和解码后的提交附件沿用 4 MiB 单件限制。新对话与临时对话使用静态 shortcuts，另两个相机和语音入口按启动器动态名额注册。打开入口后，只有用户触碰聊天页的采集操作才会启动传感器。[Android 分享接收](https://developer.android.com/training/sharing/receive-simple) [App Shortcuts](https://developer.android.com/develop/ui/views/launch/shortcuts/creating-shortcuts)
+
+听写使用 Android 12 起的端侧 SpeechRecognizer。设备无端侧服务时显示不可用。模型可接收 WAV 时，录音以 16 kHz 单声道 PCM 写入内存，满 120 秒自动结束，结果作为待发送附件。朗读选择已安装的本地系统声音，长消息按系统长度上限分段，停止或离开页面释放语音资源。临时输入和音频缓冲使用内存，普通文本草稿使用 rememberTextFieldState 恢复编辑状态。[SpeechRecognizer](https://developer.android.com/reference/android/speech/SpeechRecognizer) [Android TTS Voice](https://developer.android.com/reference/android/speech/tts/Voice)
+
+普通会话可以选取文字、复制、将历史输入放回编辑框后重发，也可以从选中轮次创建独立的文字分支。分支在一个 Room 事务内复制历史前缀。每条消息、轮次和运行都取得新 ID。涉及附件、记忆、工作区或工具的历史答案留在分支本地供查看，从该轮起的复制回答不进入后续模型上下文或轻量模型摘要。分支模型工具在用户发送新轮次时重新按当前设置判定权限。
+
+窗口可用宽度达 600 dp 时显示侧栏，达 720 dp 时产物、图片和差异预览显示在聊天旁。折叠或进入较窄的分屏后，已打开的预览转入普通导航栈。导航宿主和并列预览都支持系统预测返回，中途取消返回会保留当前预览。思考胶囊展开后显示本轮按请求累计的 token 和已知费率的估价。[Compose 预测返回](https://developer.android.com/develop/ui/compose/system/predictive-back)

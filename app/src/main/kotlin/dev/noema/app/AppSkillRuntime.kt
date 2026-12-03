@@ -46,6 +46,15 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
+/** Classify locally pinned skills, including local MCP servers under the mcp.local namespace. */
+internal fun untrustedToolSource(skillId: String, target: String, externalLinux: Boolean = true): String? = when (skillId.substringBefore('.')) {
+    "linux" -> if (externalLinux || skillId == "linux.packages") "untrusted-linux:$target" else null
+    "web" -> "untrusted-web:$target"
+    "mcp" -> "untrusted-mcp:$target"
+    "cua" -> "untrusted-cua:$target"
+    else -> null
+}
+
 internal data class AppToolPolicy(
     val action: String,
     val verifyTarget: (JsonObject, Set<String>, SessionScope) -> String?,
@@ -57,6 +66,8 @@ internal data class AppToolPolicy(
     val resultPermitsOtherDestinations: Boolean = true,
     val scopeAvailable: (SessionScope) -> Boolean = { true },
     val userBoundDeviceTask: Boolean = false,
+    /** Installed only by the Full runtime whose dispatch goes through CuaSafetyInterceptor. */
+    val usesCuaSafetyInterceptor: Boolean = false,
     val resultSourceCurrent: ((String, SessionScope) -> Boolean)? = null,
     val workspaceInput: ((JsonObject, Set<String>) -> String?)? = null,
     val sharesWithExternalDestination: (JsonObject, SessionScope) -> Boolean = { _, _ -> true },
@@ -64,6 +75,7 @@ internal data class AppToolPolicy(
     val showCompleteArguments: Boolean = false,
     val indexWhenAvailable: Boolean = false,
     val approvalTarget: (String) -> String = { it },
+    val timeoutMs: Long? = null,
     val completeArgumentsMaxBytes: Int = 8 * 1024,
 )
 
@@ -74,12 +86,14 @@ internal data class ExternalToolInvocation(
     val revalidate: suspend () -> Boolean = { true },
     val workspaceId: String? = null,
     val workspaceIsManaged: Boolean = false,
+    val runLifetime: kotlinx.coroutines.Job? = null,
     val isCurrent: () -> Boolean,
 )
 
 internal data class PackSkill(val registration: InstalledSkill<*>, val policy: AppToolPolicy)
 
-internal class AppSkillRuntime {
+internal class AppSkillRuntime(private val currentResources: () -> android.content.res.Resources? = { null }) {
+    internal val resources: android.content.res.Resources? get() = currentResources()
     private val registry = SkillRegistry()
     private val policies = ConcurrentHashMap<SkillKey, AppToolPolicy>()
 
@@ -105,7 +119,7 @@ internal class AppSkillRuntime {
         visionOcr: VisionOcrTurn? = null,
         activeEpoch: () -> Long?,
     ) = AppSkillSession(registry, policies, owner, task, disclosure, roots, access, currentModel, verifyWorkspaceSource,
-        workspaceIsManaged, workspaceUsesAutomaticApproval, workspacePermissionCurrent, memoryEnabled, visionOcr, activeEpoch)
+        workspaceIsManaged, workspaceUsesAutomaticApproval, workspacePermissionCurrent, memoryEnabled, visionOcr, resources, activeEpoch)
 }
 
 internal class AppSkillSession(
@@ -123,8 +137,21 @@ internal class AppSkillSession(
     private val workspacePermissionCurrent: () -> Boolean,
     private val memoryEnabled: Boolean,
     private val visionOcr: VisionOcrTurn?,
+    private val resources: android.content.res.Resources?,
     private val activeEpoch: () -> Long?,
 ) {
+    @Volatile private var runLifetime: kotlinx.coroutines.CompletableJob? = null
+    private var ended = false
+
+    @Synchronized fun bindRun(worker: kotlinx.coroutines.Job) {
+        if (!ended && runLifetime == null) runLifetime = kotlinx.coroutines.SupervisorJob(worker)
+    }
+
+    @Synchronized fun close() {
+        ended = true
+        runLifetime?.cancel()
+        runLifetime = null
+    }
     private data class Bound(
         val request: PermissionRequest, val args: JsonObject, val policy: AppToolPolicy,
         val manifest: SkillManifest, val sourceRefs: Set<String>,
@@ -139,7 +166,7 @@ internal class AppSkillSession(
                 (key.skillId == VisionOcrSkillId && visionOcr != null) ||
                 policies[key]?.let { (it.userBoundDeviceTask || it.indexWhenAvailable) && it.scopeAvailable(owner) } == true
         }.mapTo(mutableSetOf()) { it.skillId }
-    private val discovered = registry.discover(mode, task, explicitlyScoped).filter {
+    private val discovered = registry.discover(mode, task, explicitlyScoped) {
         workspaceToolAvailable(it.key.skillId) && visionToolAvailable(it.key) &&
             policies[it.key]?.let { policy -> policy.osAvailable() && policy.scopeAvailable(owner) } == true
     }
@@ -151,6 +178,7 @@ internal class AppSkillSession(
     private val indexSource = "local-index:${owner.turn.runId}"
     private val rootSources = roots.mapTo(mutableSetOf(), ::workspaceRootSource)
     private val fileSources = ConcurrentHashMap<String, WorkspaceContentSource>()
+    private val artifactSources = ConcurrentHashMap<String, Set<String>>()
     private val liveResultSources = ConcurrentHashMap<String, (String, SessionScope) -> Boolean>()
     private val indexText = JsonArray(discovered.map { entry ->
         buildJsonObject {
@@ -214,31 +242,31 @@ internal class AppSkillSession(
     }
 
     suspend fun resolve(call: ProviderCall, tool: ProviderTool, scope: SessionScope, epoch: Long): ToolPreparation {
-        if (scope != owner || call.wireName != tool.wireName) return invalid("调用范围已失效")
+        if (scope != owner || call.wireName != tool.wireName) return invalid(R.string.skill_runtime_scope_expired)
         if (call.wireName == controlName && tool.key == controlKey) return select(call.arguments)
         val selection = (defaults[call.wireName] ?: selected[call.wireName])?.takeIf { it.detail.key == tool.key }
-            ?: return invalid("技能别名已失效")
-        val installation = registry.active(tool.key, mode) ?: return invalid("技能已停用")
-        val policy = policies[tool.key] ?: return invalid("工具缺少本机执行策略")
-        if (!workspaceToolAvailable(tool.key.skillId)) return invalid("工作区授权已失效")
-        if (!LocalJsonSchema.accepts(selection.detail.inputSchema, call.arguments)) return invalid("参数不符合已披露的 Schema")
+            ?: return invalid(R.string.skill_runtime_alias_expired)
+        val installation = registry.active(tool.key, mode) ?: return invalid(R.string.skill_runtime_disabled)
+        val policy = policies[tool.key] ?: return invalid(R.string.skill_runtime_no_policy)
+        if (!workspaceToolAvailable(tool.key.skillId)) return invalid(R.string.skill_runtime_workspace_revoked)
+        if (!LocalJsonSchema.accepts(selection.detail.inputSchema, call.arguments)) return invalid(R.string.skill_runtime_schema)
         if (policy.externalDispatch != null && !policy.showCompleteArguments && call.arguments.toString().length > 4_096) {
-            return invalid("远程参数超过可完整审阅的长度")
+            return invalid(R.string.skill_runtime_remote_arguments_too_long)
         }
         if (policy.showCompleteArguments && call.arguments.toString().encodeToByteArray().size > policy.completeArgumentsMaxBytes) {
-            return invalid("参数超过可完整审阅的长度")
+            return invalid(R.string.skill_runtime_arguments_too_long)
         }
         val workspaceId = if (tool.key.skillId.isWorkspaceSkill()) call.arguments.string("workspaceId")?.takeIf(roots::contains)
             else policy.workspaceInput?.invoke(call.arguments, roots)?.takeIf(roots::contains)
         val workspaceRoot = workspaceId?.let(::workspaceRootSource)
         val external = policy.externalDispatch != null && policy.sharesWithExternalDestination(call.arguments, scope)
-        val target = policy.verifyTarget(call.arguments, roots, scope) ?: return invalid("无法确认工具目标")
+        val target = policy.verifyTarget(call.arguments, roots, scope) ?: return invalid(R.string.skill_runtime_unknown_target)
         val typed = try { installation.plan(call.arguments) } catch (_: IllegalArgumentException) {
-            return invalid("工具参数无法按类型读取")
+            return invalid(R.string.skill_runtime_argument_type)
         }
         val upload = if (tool.key.skillId == VisionOcrSkillId) {
-            val args = VisionOcrArgs.read(call.arguments) ?: return invalid("OCR 参数无效")
-            visionOcr?.prepare(args) ?: return invalid("OCR 来源不可用，请选择本轮图片或工作区中的适用文件")
+            val args = VisionOcrArgs.read(call.arguments) ?: return invalid(R.string.skill_runtime_ocr_invalid)
+            visionOcr?.prepare(args) ?: return invalid(R.string.skill_runtime_ocr_source)
         } else null
         val uploadSources = when {
             upload?.workspaceParent != null -> {
@@ -256,13 +284,21 @@ internal class AppSkillSession(
         val digest = canonicalCallArguments(call.arguments).sha256
         val request = PermissionRequest(scope, PermissionSubject.Tool(call.callId, tool.key, policy.action),
             digest, upload?.fingerprint(requireNotNull(visionOcr).modelOrigin) ?: target, epoch, PermissionGate.Tool)
-        val sourceRefs = call.sourceRefs.toSet()
+        val readParents = if (tool.key.skillId == "artifact.read") {
+            call.arguments.string("artifactId")?.let(artifactSources::get)
+                ?: return invalid(R.string.skill_runtime_artifact_source)
+        } else emptySet()
+        val sourceRefs = call.sourceRefs.toSet() + readParents
         val dispatchSources = if (workspaceRoot == null) sourceRefs else sourceRefs + workspaceRoot
         requests[call.callId] = Bound(request, call.arguments, policy, selection.manifest, dispatchSources, target, upload,
             workspaceRoot, external)
         val repeatIntent = if (policy.userBoundDeviceTask) canonicalCallArguments(JsonObject(call.arguments - "snapshotId")).sha256
         else null
-        return ToolPreparation.Valid(request, repeatIntent = repeatIntent) { grant ->
+        val parallelRead = selection.manifest.index.effectClass == SkillEffect.Read && policy.externalDispatch == null &&
+            !policy.userBoundDeviceTask && upload == null
+        val untrustedSource = untrustedToolSource(tool.key.skillId, target, external)
+        return ToolPreparation.Valid(request, untrustedResult = untrustedSource != null, repeatIntent = repeatIntent, timeoutMs = policy.timeoutMs,
+            readResource = target.takeIf { parallelRead }) { grant ->
             fun isCurrent() = activeEpoch() == epoch && registry.active(tool.key, mode) != null &&
                 workspaceToolAvailable(tool.key.skillId) &&
                 policy.verifyTarget(call.arguments, roots, scope) == target && policy.osAvailable() && policy.scopeAvailable(scope) &&
@@ -271,11 +307,12 @@ internal class AppSkillSession(
                 (policy.externalDispatch == null || policy.sharesWithExternalDestination(call.arguments, scope) == external) &&
                 (!external || disclosure.canRequestExternalDisclosure(dispatchSources))
             if (!isCurrent() ||
+                (readParents.isNotEmpty() && !disclosure.revalidateSources(readParents)) ||
                 (policy.userBoundDeviceTask && (!currentModel() || !disclosure.revalidateSources(sourceRefs))) ||
                 (workspaceRoot != null && !disclosure.revalidateSources(sourceRefs + workspaceRoot)) ||
                 !isCurrent()
             ) {
-                return@Valid SkillResult.Failure(SkillFailureCode.Denied, "工具执行边界已失去授权", ToolEffectState.NotDispatched,
+                return@Valid SkillResult.Failure(SkillFailureCode.Denied, resources?.getString(R.string.skill_runtime_grant_lost) ?: "[TOOL-AUTH]", ToolEffectState.NotDispatched,
                     modelSafe = true)
             }
             val context = ToolExecutionContext(scope, call.callId, tool.key, grant, epoch, scopedAccess(scope), sourceRefs + uploadSources)
@@ -286,15 +323,16 @@ internal class AppSkillSession(
                 }
             } else policy.externalDispatch?.invoke(ExternalToolInvocation(context, call.arguments, dispatchSources,
                 revalidate = { disclosure.revalidateSources(dispatchSources) && currentModel() }, isCurrent = ::isCurrent,
-                workspaceId = workspaceId, workspaceIsManaged = workspaceIsManaged)) {
+                workspaceId = workspaceId, workspaceIsManaged = workspaceIsManaged, runLifetime = runLifetime)) {
                 typed(context)
             } ?: typed(context)
+            untrustedSource?.let { disclosure.rememberUntrusted(it, currentTurn = !policy.usesCuaSafetyInterceptor) }
             if (result is SkillResult.Success) {
                 val bytes = result.modelResult.facts.toByteArray(Charsets.UTF_8).size
                 if (bytes > selection.detail.maxResultBytes ||
                     result.cards.any { it.kind !in selection.manifest.resultKinds } ||
                     result.modelResult.sourceRefs.any { it.isBlank() }
-                ) return@Valid SkillResult.Failure(SkillFailureCode.VerificationFailed, "工具结果与声明的本机协议不符", ToolEffectState.EffectUnknown)
+                ) return@Valid SkillResult.Failure(SkillFailureCode.VerificationFailed, resources?.getString(R.string.skill_runtime_result_invalid) ?: "[TOOL-RESULT]", ToolEffectState.EffectUnknown)
                 val disclosures = try {
                     val parents = (sourceRefs + uploadSources).toMutableSet()
                     if (workspaceRoot != null) parents.add(workspaceRoot)
@@ -324,7 +362,26 @@ internal class AppSkillSession(
                     false
                 }
                 if (!disclosures) return@Valid SkillResult.Failure(SkillFailureCode.VerificationFailed,
-                    "工具结果缺少可核验的父源", ToolEffectState.EffectUnknown)
+                    resources?.getString(R.string.skill_runtime_result_source) ?: "[TOOL-RESULT]", ToolEffectState.EffectUnknown)
+                if (tool.key.skillId != "artifact.read" && result.modelResult.sourceRefs.isNotEmpty()) {
+                    result.cards.mapNotNull { it.payload as? dev.noema.skills.SkillUiPayload.DeliverableFile }
+                        .filter { it.verification == dev.noema.skills.Verification.Verified }
+                        .forEach { artifactSources[it.artifactId] = result.modelResult.sourceRefs.toSet() }
+                    val ids = result.cards.mapNotNull { it.payload as? dev.noema.skills.SkillUiPayload.DeliverableFile }
+                        .filter { it.previewKind == dev.noema.skills.PreviewKind.Text && it.byteCount > 1600 &&
+                            artifactSources.containsKey(it.artifactId) }
+                        .map { it.artifactId }.distinct().filterNot(result.modelResult.facts::contains)
+                    if (ids.isNotEmpty()) {
+                        val suffix = "\nartifactId=" + ids.joinToString(",")
+                        val room = selection.detail.maxResultBytes - suffix.encodeToByteArray().size
+                        if (room >= 0) {
+                            val facts = result.modelResult.facts.encodeToByteArray()
+                            var end = minOf(facts.size, room)
+                            while (end in 1 until facts.size && facts[end].toInt() and 0xc0 == 0x80) end--
+                            return@Valid result.copy(modelResult = result.modelResult.copy(facts = facts.decodeToString(0, end) + suffix))
+                        }
+                    }
+                }
             }
             if (result is SkillResult.Failure) result.copy(modelSafe = policy.externalDispatch == null) else result
         }
@@ -336,7 +393,7 @@ internal class AppSkillSession(
         val currentEpoch = activeEpoch() ?: return null
         val policy = record.policy
         val effect = record.manifest.index.effectClass
-        val workspaceCall = call.key.skillId.isWorkspaceSkill()
+        val workspaceCall = call.key.skillId.isWorkspaceSkill() || record.workspaceRoot != null
         val automatic = automaticWorkspaceApproval(call.key.skillId, policy)
         val normalLowRisk = effect in setOf(SkillEffect.Read, SkillEffect.PrivateDraft)
         val autoManagedWrite = automatic && call.key.skillId == "workspace.write" && effect == SkillEffect.Publish &&
@@ -345,9 +402,13 @@ internal class AppSkillSession(
             effect == SkillEffect.DeviceWrite && policy.scopeAvailable(owner)
         val workspaceAllowsAutomatic = record.workspaceRoot == null ||
             (workspaceIsManaged && workspaceUsesAutomaticApproval && workspacePermissionCurrent())
-        val explicitlyAllowed = !record.external && workspaceAllowsAutomatic && policy.allowsWithoutConfirmation(record.args, owner)
+        val explicitlyAllowed = !disclosure.hasUntrustedInput() && !record.external && workspaceAllowsAutomatic && policy.allowsWithoutConfirmation(record.args, owner)
         val lowRisk = normalLowRisk || autoManagedWrite || autoDeviceTask || explicitlyAllowed
-        val requiresConfirmation = record.external || policy.confirm || (workspaceCall && !automatic) || !lowRisk
+        val taintedDisclosure = disclosure.hasUntrustedInput() && !policy.userBoundDeviceTask &&
+            (call.key.skillId == "artifact.read" || record.visionUpload != null)
+        val taintedDeviceWrite = disclosure.hasUntrustedInput() && effect == SkillEffect.DeviceWrite &&
+            !(autoDeviceTask && policy.usesCuaSafetyInterceptor)
+        val requiresConfirmation = taintedDeviceWrite || taintedDisclosure || record.external || policy.confirm || (workspaceCall && !automatic && !explicitlyAllowed) || !lowRisk
         return PermissionFacts(
             epoch = currentEpoch,
             available = registry.active(call.key, mode) != null && visionToolAvailable(call.key),
@@ -361,32 +422,87 @@ internal class AppSkillSession(
             durableEffect = effect in setOf(SkillEffect.Publish, SkillEffect.Delete, SkillEffect.DeviceWrite, SkillEffect.Unknown),
             requiresConfirmation = requiresConfirmation,
             lowRisk = !requiresConfirmation && lowRisk,
-            humanSummary = record.manifest.index.shortTitle + " · " + policy.approvalTarget(request.targetFingerprint) +
-                if (record.visionUpload != null) "\n识别模式 " + record.visionUpload.purpose.wireValue
-                else if (policy.showCompleteArguments) "\n本次调用完整参数\n" + record.args.toString().visibleControls()
-                else if (policy.externalDispatch != null) "\n将发送以下完整参数\n" + record.args.toString()
-                else if (call.key.skillId == "memory.upsert") "\n标题 ${record.args.string("title")}\n${record.args.string("content")}"
-                else "\n参数 " + record.args.toString().take(600),
+            humanSummary = approvalTitle(call.key.skillId, record.manifest.index.shortTitle) + " · " + (record.visionUpload?.approvalTarget(requireNotNull(visionOcr).modelOrigin)
+                    ?: policy.approvalTarget(request.targetFingerprint).visibleControls()) +
+                when {
+                    record.visionUpload != null -> approvalLine(R.string.tool_ocr_mode, record.visionUpload.purpose.wireValue)
+                    policy.showCompleteArguments -> approvalLine(R.string.tool_complete_args, record.args.toString())
+                    policy.externalDispatch != null -> approvalLine(R.string.tool_outbound_args, record.args.toString())
+                    call.key.skillId == "memory.upsert" -> approvalLine(R.string.tool_memory_title, record.args.string("title").orEmpty()) +
+                        "\n" + record.args.string("content").orEmpty().visibleControls()
+                    else -> approvalLine(R.string.tool_args, record.args.toString().take(600))
+                },
         )
     }
+
+    private fun approvalTitle(id: String, fallback: String): String {
+        val label = when (id) {
+            "artifact.read" -> R.string.skill_artifact_read
+            "workspace.list" -> R.string.skill_workspace_list
+            "workspace.read" -> R.string.skill_workspace_read
+            "workspace.search" -> R.string.skill_workspace_search
+            "workspace.stat" -> R.string.skill_workspace_stat
+            "workspace.edit" -> R.string.skill_workspace_edit
+            "workspace.draft" -> R.string.skill_workspace_draft
+            "workspace.write" -> R.string.skill_workspace_write
+            "workspace.rename" -> R.string.skill_workspace_rename
+            "workspace.mkdir" -> R.string.skill_workspace_mkdir
+            "workspace.delete" -> R.string.skill_workspace_delete
+            "memory.list" -> R.string.skill_memory_list
+            "memory.search" -> R.string.skill_memory_search
+            "memory.upsert" -> R.string.skill_memory_upsert
+            "memory.delete" -> R.string.skill_memory_delete
+            "web.search" -> R.string.skill_web_search
+            "web.fetch" -> R.string.skill_web_fetch
+            "pdf.generate" -> R.string.skill_pdf_generate
+            "pdf.render_pages" -> R.string.skill_pdf_render_pages
+            "office.read" -> R.string.skill_office_read
+            "office.edit" -> R.string.skill_office_edit
+            "office.generate" -> R.string.skill_office_generate
+            "vision.ocr" -> R.string.skill_vision_ocr
+            "device.calendar_query" -> R.string.skill_device_calendar_query
+            "device.calendar_create" -> R.string.skill_device_calendar_create
+            "device.calendar_update" -> R.string.skill_device_calendar_update
+            "device.calendar_delete" -> R.string.skill_device_calendar_delete
+            "device.clipboard_read" -> R.string.skill_device_clipboard_read
+            "device.clipboard_write" -> R.string.skill_device_clipboard_write
+            "device.share_text" -> R.string.skill_device_share_text
+            "device.share_file" -> R.string.skill_device_share_file
+            "device.contacts_search" -> R.string.skill_device_contacts_search
+            "device.dial_draft" -> R.string.skill_device_dial_draft
+            "device.compose_sms" -> R.string.skill_device_compose_sms
+            "device.compose_email" -> R.string.skill_device_compose_email
+            "device.alarm_timer" -> R.string.skill_device_alarm_timer
+            "device.open_url" -> R.string.skill_device_open_url
+            "device.system_status" -> R.string.skill_device_system_status
+            else -> return fallback.visibleControls()
+        }
+        return resources?.getString(label) ?: fallback
+    }
+
+    private fun approvalLine(label: Int, value: String): String =
+        "\n" + listOfNotNull(resources?.getString(label), value.visibleControls()).joinToString("\n")
 
     private fun String.isWorkspaceSkill() = startsWith("workspace.")
 
     private fun workspaceToolAvailable(skillId: String): Boolean = !skillId.isWorkspaceSkill() ||
-        (roots.isNotEmpty() && workspacePermissionCurrent() && (skillId != "workspace.write" || workspaceIsManaged))
+        (roots.isNotEmpty() && workspacePermissionCurrent() && (skillId !in setOf("workspace.write", "workspace.delete", "workspace.rename", "workspace.mkdir") || workspaceIsManaged))
 
     private fun automaticWorkspaceApproval(skillId: String, policy: AppToolPolicy): Boolean =
-        workspaceIsManaged && workspaceUsesAutomaticApproval && workspacePermissionCurrent() &&
+        !disclosure.hasUntrustedInput() && workspaceIsManaged && workspaceUsesAutomaticApproval && workspacePermissionCurrent() &&
             skillId in automaticWorkspaceSkills && policy.externalDispatch == null && !policy.confirm
 
     private suspend fun select(args: JsonObject): ToolPreparation {
-        if (!LocalJsonSchema.accepts(selectSchema, args)) return invalid("技能选择参数无效")
+        if (!LocalJsonSchema.accepts(selectSchema, args)) return invalid(R.string.skill_runtime_selection_invalid)
         val ids = (args["ids"] as JsonArray).map { (it as JsonPrimitive).content }
-        if (ids.any { it !in indexIds }) return invalid("技能不在本轮已披露索引中")
+        if (ids.any { it !in indexIds }) return invalid(R.string.skill_runtime_selection_outside_index)
         val values = selection.select(ids)
-        if (values.size != ids.size) return invalid("部分技能已失效或不兼容")
-        selected.clear()
-        values.forEach { selected[it.wireName] = it }
+        if (values.size != ids.size) return invalid(R.string.skill_runtime_selection_unavailable)
+        for (value in values) {
+            selected.remove(value.wireName)
+            selected[value.wireName] = value
+        }
+        while (selected.size > 12) selected.remove(selected.keys.first())
         val reply = JsonArray(values.map { bound ->
             buildJsonObject { put("id", bound.detail.key.skillId); put("function", bound.wireName) }
         }).toString()
@@ -396,8 +512,8 @@ internal class AppSkillSession(
     private fun scopedAccess(scope: SessionScope): ToolWorkspaceAccess<SessionScope>? =
         access?.takeIf { it.scope == scope }
 
-    private fun invalid(message: String) = ToolPreparation.Invalid(
-        SkillResult.Failure(SkillFailureCode.InvalidArguments, message, ToolEffectState.NotDispatched, modelSafe = true),
+    private fun invalid(@androidx.annotation.StringRes message: Int) = ToolPreparation.Invalid(
+        SkillResult.Failure(SkillFailureCode.InvalidArguments, resources?.getString(message) ?: "[TOOL-PREPARE]", ToolEffectState.NotDispatched, modelSafe = true),
     )
 
     private companion object {
@@ -431,7 +547,7 @@ internal fun JsonObject.string(name: String): String? =
 
 internal fun String.visibleControls(): String = buildString(length) {
     for (char in this@visibleControls) {
-        if (char.isISOControl() || char in '\u202A'..'\u202E' || char in '\u2066'..'\u2069') {
+        if (char.isISOControl() || char in '\u200e'..'\u200f' || char == '\u061c' || char in '\u202A'..'\u202E' || char in '\u2066'..'\u2069') {
             append("\\u" + char.code.toString(16).padStart(4, '0'))
         } else append(char)
     }

@@ -17,7 +17,7 @@ class LinuxOperationsTest {
         val other = SessionScope.Persistent(owner.turn.copy(runId = "previous"))
         var visible = true
         var runningService: TaskServiceLease? = TaskServiceLease(owner)
-        val operations = LinuxOperations({ visible }, { runningService })
+        val operations = LinuxOperations({ visible }, { setOfNotNull(runningService) })
         val protected = launch(start = CoroutineStart.UNDISPATCHED) {
             operations.track({ operations.allows(owner = owner) }) { awaitCancellation() }
         }
@@ -38,11 +38,25 @@ class LinuxOperationsTest {
         assertTrue(protected.isCancelled)
     }
 
+    @Test fun removingOneLeaseDoesNotChangeAnotherTasksAuthority() {
+        val owner = SessionScope.Persistent(TurnRef("c", "t", "r"))
+        val download = TaskServiceLease(null)
+        val turn = TaskServiceLease(owner)
+        var leases = setOf(download, turn)
+        val operations = LinuxOperations({ false }) { leases }
+        assertTrue(operations.allows(standalone = download))
+        assertTrue(operations.allows(owner))
+        assertFalse(operations.allows(SessionScope.Persistent(owner.turn.copy(runId = "other"))))
+        leases = setOf(download)
+        assertFalse(operations.allows(owner))
+        assertTrue(operations.allows(standalone = download))
+    }
+
     @Test fun downloadSurvivesOnlyWithItsOwnAdmittedForegroundService() = runBlocking {
         val lease = TaskServiceLease(null)
         var visible = true
         var runningService: TaskServiceLease? = null
-        val operations = LinuxOperations({ visible }, { runningService })
+        val operations = LinuxOperations({ visible }, { setOfNotNull(runningService) })
         val download = launch(start = CoroutineStart.UNDISPATCHED) {
             operations.track({ operations.allows(standalone = lease) }) { awaitCancellation() }
         }

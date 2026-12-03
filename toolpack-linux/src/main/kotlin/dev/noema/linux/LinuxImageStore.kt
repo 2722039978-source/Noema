@@ -25,12 +25,15 @@ data class LinuxInstalledImage internal constructor(
     val version: String,
     internal val directory: File,
 ) {
+    val hasRetiredSystemDisk = Files.isRegularFile(directory.resolve("guest/overlay.qcow2").toPath(), LinkOption.NOFOLLOW_LINKS)
     val architecture: String get() = "aarch64"
     val distribution: String get() = "alpine"
     val sha256: String get() = id
 }
 
 internal class LinuxImageStore(private val root: File) {
+    private data class Verification(val imageId: String, val files: Map<String, Map<String, Any>>)
+    private var verified: Verification? = null
     private val images get() = root.resolve("images")
     private val pointer get() = root.resolve("active-image")
 
@@ -72,12 +75,29 @@ internal class LinuxImageStore(private val root: File) {
         }
     }
 
-    fun verify(image: LinuxInstalledImage, checkActive: () -> Unit) {
+    @Synchronized fun verify(image: LinuxInstalledImage, checkActive: () -> Unit) {
+        checkActive()
         val manifest = readManifest(image.directory)
         if (manifest.version != image.version) throw IOException("Linux image manifest changed")
+        val files = manifest.files.keys + MANIFEST
+        val before = imageMetadata(image, files)
+        if (before != null && before == verified) return
+        verified = null
         validateFiles(image.directory, manifest, checkActive)
         Qcow2BaseImage.validate(image.directory.resolve(BASE_DISK))
+        val after = imageMetadata(image, files)
+        if (before != after) throw IOException("Linux image changed during verification")
+        verified = after
     }
+
+    /** ctime and device/inode identify replacement or same-size rewrites even when mtime was restored. */
+    private fun imageMetadata(image: LinuxInstalledImage, files: Set<String>): Verification? = try {
+        Verification(image.id, files.associateWith { name ->
+            val path = image.directory.resolve(name).toPath()
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw IOException("Linux image entry is not a file")
+            Files.readAttributes(path, "unix:dev,ino,ctime,size", LinkOption.NOFOLLOW_LINKS)
+        })
+    } catch (_: UnsupportedOperationException) { null } catch (_: IllegalArgumentException) { null }
 
     private fun find(sha: String): LinuxInstalledImage? {
         if (!SHA256.matches(sha)) return null

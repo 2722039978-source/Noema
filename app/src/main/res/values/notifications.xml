@@ -1,0 +1,19 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="notice_temp_title">Noema task running</string>
+    <string name="notice_temp_body">Task in progress</string>
+    <string name="notice_prepare">Preparing task</string>
+    <string name="notice_model">Waiting for model</string>
+    <string name="notice_tools">Checking tools and permissions</string>
+    <string name="notice_execution">Executing and verifying</string>
+    <string name="notice_approval">Awaiting local confirmation</string>
+    <string name="notice_download">Downloading and verifying files</string>
+    <string name="notice_title">Noema task in progress</string>
+    <string name="notice_channel">Task progress</string>
+    <string name="notice_description">Progress, stop actions and approval alerts for tasks you start</string>
+    <string name="notice_stop">Stop</string>
+    <string name="notice_steer">Add a message</string>
+    <string name="notice_message">Enter a new task message</string>
+    <string name="notice_pending">Noema needs confirmation</string>
+    <string name="notice_verified">%1$s · Verified %2$d</string>
+</resources>

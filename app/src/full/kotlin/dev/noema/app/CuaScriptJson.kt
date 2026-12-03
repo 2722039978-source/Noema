@@ -52,6 +52,7 @@ internal object CuaScriptJson {
                         "endX":{"type":"integer","minimum":0,"maximum":1000},
                         "endY":{"type":"integer","minimum":0,"maximum":1000},
                         "text":{"type":"string","minLength":1,"maxLength":1000},
+                        "retries":{"type":"integer","minimum":0,"maximum":2},
                         "durationMs":{"type":"integer","minimum":120,"maximum":5000},
                         "timeoutMs":{"type":"integer","minimum":120,"maximum":10000}
                     }
@@ -66,7 +67,10 @@ internal object CuaScriptJson {
             val parsed = runCatching { decodeCommand(step.jsonObject) }.getOrNull()
             parsed ?: return null
         }
-        return CuaScript(steps)
+        val retries = (args["steps"] as JsonArray).mapIndexedNotNull { index, obj ->
+            obj.jsonObject.int("retries")?.takeIf { it > 0 }?.let { index to it }
+        }.toMap()
+        return runCatching { CuaScript(steps, retries) }.getOrNull()
     }
 
     private fun decodeCommand(args: JsonObject): CuaScriptCommand? {
@@ -80,7 +84,7 @@ internal object CuaScriptJson {
             "back", "home" -> emptySet()
             else -> return null
         }
-        if (args.keys.any { it != "action" && it !in allowed }) return null
+        if (args.keys.any { it != "action" && it != "retries" && it !in allowed }) return null
         val selector = args["selector"] as? JsonObject
         val node = args.string("nodeId")?.let(CuaScriptTarget::Node)
         val point = if ("x" in args || "y" in args) {
@@ -118,9 +122,10 @@ internal object CuaScriptJson {
     }
 
     fun encode(script: CuaScript) = buildJsonObject {
-        put("steps", JsonArray(script.steps.map { step ->
+        put("steps", JsonArray(script.steps.mapIndexed { index, step ->
             buildJsonObject {
                 put("action", step.action)
+                script.retries[index]?.let { put("retries", it) }
                 when (val target = step.target) {
                     is CuaScriptTarget.Element -> put("selector", buildJsonObject {
                         val selector = target.selector

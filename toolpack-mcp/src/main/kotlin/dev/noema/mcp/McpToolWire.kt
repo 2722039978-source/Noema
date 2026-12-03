@@ -35,8 +35,10 @@ private fun parseDefinition(server: McpServerEndpoint, tool: JsonObject): McpToo
     require(output == null || LocalJsonSchema.acceptsDefinition(output))
     val digest = mcpSha256("${server.endpoint.toASCIIString()}\n${server.revision}\n${canonical(tool)}")
     val key = SkillKey("mcp.${server.serverId}.${mcpSha256(name).take(24)}", "${server.revision}-${digest.take(16)}", digest)
+    val annotations = tool["annotations"] as? JsonObject
+    fun hint(field: String) = (annotations?.get(field) as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
     return McpToolDefinition(name, title, description, freeze(stripped) as JsonObject, output?.let { freeze(it) as JsonObject }, key,
-        Collections.unmodifiableList(headers.toList()))
+        Collections.unmodifiableList(headers.toList()), hint("readOnlyHint"), hint("destructiveHint"))
 }
 
 internal fun toolRequestHeaders(tool: McpToolDefinition, arguments: JsonObject): Map<String, String> = buildMap {
@@ -78,7 +80,7 @@ internal fun encodeHeaderValue(value: String): String {
 internal fun callResult(tool: McpToolDefinition, result: JsonObject): McpCallResult.Complete {
     if ((result["isError"] as? JsonPrimitive)?.booleanOrNull == true) throw McpException(McpFailureCode.Server)
     val structured = result["structuredContent"]?.let { it as? JsonObject ?: invalidMcp() }
-    if (tool.outputSchema != null && (structured == null || !LocalJsonSchema.accepts(tool.outputSchema, structured))) {
+    if (tool.outputSchema != null && structured != null && !LocalJsonSchema.accepts(tool.outputSchema, structured)) {
         throw McpException(McpFailureCode.UnsupportedOutput)
     }
     val jsonContent = result["content"]?.let { it as? JsonArray ?: invalidMcp() }.orEmpty()

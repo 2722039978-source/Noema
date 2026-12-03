@@ -1,0 +1,10 @@
+<resources>
+    <string name="office_temporary_denied">Office delivery is unavailable in temporary chats</string>
+    <string name="office_revision_changed">The Office skill revision has changed</string>
+    <string name="office_invalid_arguments">Invalid Office document arguments</string>
+    <string name="office_runtime_unavailable">The Office components could not be loaded</string>
+    <string name="office_generation_failed">Could not generate or verify the Office document</string>
+    <string name="office_readback_failed">Could not read back the saved Office draft</string>
+    <string name="office_readback_mismatch">The saved Office draft differs from the verified content</string>
+    <string name="office_sections_verified">Reopened and verified %1$s. Sections: %2$d.</string>
+</resources>

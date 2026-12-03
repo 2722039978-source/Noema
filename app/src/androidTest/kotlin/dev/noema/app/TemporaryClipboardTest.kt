@@ -41,6 +41,18 @@ import org.junit.Test
 class TemporaryClipboardTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
+    @Test fun temporaryComposerCannotOfferSystemDictation() {
+        val temporary = androidx.compose.runtime.mutableStateOf(true)
+        val draft = TextFieldState()
+        val photos = DraftPhotos()
+        compose.setContent {
+            NoemaTheme { VoiceComposerAction(draft, photos, null, temporary.value, true, false, {}) }
+        }
+        compose.onNodeWithContentDescription(testLabel(R.string.sys_mic_menu)).assertDoesNotExist()
+        compose.runOnIdle { temporary.value = false }
+        compose.onNodeWithContentDescription(testLabel(R.string.sys_mic_menu)).assertExists()
+    }
+
     @Test fun temporaryInputNeverReadsOrWritesTheSystemClipboard() {
         val marker = "temporary-draft-${UUID.randomUUID()}"
         val sentinel = "existing-clipboard-${UUID.randomUUID()}"
@@ -57,7 +69,7 @@ class TemporaryClipboardTest {
         val counter = CountingClipboard(platform)
         try {
             showComposer(draft, counter, temporary = true)
-            val input = compose.onNodeWithContentDescription("输入临时任务")
+            val input = compose.onNodeWithContentDescription(testLabel(R.string.label_temporary_task_input))
             input.performTextInput(marker)
             input.performTouchInput { longClick() }
             input.performSemanticsAction(SemanticsActions.SetSelection) { it(0, marker.length, false) }
@@ -109,7 +121,7 @@ class TemporaryClipboardTest {
         val counter = CountingClipboard(platform)
         try {
             showComposer(draft, counter, temporary = false)
-            val input = compose.onNodeWithContentDescription("输入任务")
+            val input = compose.onNodeWithContentDescription(testLabel(R.string.label_task_input))
             input.performTextInput(marker)
             input.performSemanticsAction(SemanticsActions.SetSelection) { it(0, marker.length, false) }
             input.performSemanticsAction(SemanticsActions.CopyText)
@@ -175,7 +187,7 @@ class TemporaryDraftLifecycleTest {
     @Test fun temporaryDraftLeavesNoSavedStateOrLocalMarkerAfterRecreationAndExit() {
         val marker = "private-draft-${UUID.randomUUID()}"
         val appData = compose.activity.dataDir
-        val input = compose.onNodeWithContentDescription("输入临时任务")
+        val input = compose.onNodeWithContentDescription(testLabel(R.string.label_temporary_task_input))
         input.performTextInput(marker)
         assertEquals(marker, input.fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
         val savedState = Bundle()
@@ -186,7 +198,7 @@ class TemporaryDraftLifecycleTest {
         compose.activityRule.scenario.recreate()
         assertEquals("", input.fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
         input.performTextInput("新的输入")
-        compose.onNodeWithContentDescription("临时对话").performClick()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_temporary_chat)).performClick()
         compose.waitForIdle()
 
         val utf16Marker = marker.toByteArray(Charsets.UTF_16LE).toString(Charsets.ISO_8859_1)

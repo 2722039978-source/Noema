@@ -19,7 +19,9 @@ import dev.noema.skills.CardReadResult
 import dev.noema.skills.DeepLinkTarget
 import dev.noema.skills.PreviewKind
 import dev.noema.skills.SkillUiPayload
-import dev.noema.storage.StoredConversation
+import dev.noema.skills.PayloadKind
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import dev.noema.storage.fileCard
 import dev.noema.workspace.WorkspaceDiff
 import kotlinx.coroutines.CancellationException
@@ -37,50 +39,46 @@ internal fun NoemaApplication.artifactImages(): ArtifactImageLoader = { gallery,
 
 @Composable
 internal fun LibraryRoute(app: NoemaApplication, onBack: () -> Unit, onOpen: (DeepLinkTarget) -> Unit) {
-    val liveFiles by remember(app) { app.artifacts.recentFiles() }.collectAsStateWithLifecycle(emptyList())
-    var history by remember { mutableStateOf<List<StoredConversation>>(emptyList()) }
-    LaunchedEffect(liveFiles) {
-        history = artifactAttempt { app.persistentSessions.history() }.getOrDefault(emptyList())
-    }
+    val files by remember(app) { app.artifacts.libraryFiles() }.collectAsStateWithLifecycle(emptyList())
+    val cards by remember(app) { app.persistentSessions.cardsOfKinds(PayloadKind.ImageGallery, PayloadKind.VectorChart).flowOn(Dispatchers.Default) }.collectAsStateWithLifecycle(emptyList())
     val images = remember(app) { app.artifactImages() }
-    val items = remember(history, liveFiles) {
-        val titles = history.flatMap { chat -> chat.turns.map { it.scope.turn.turnId to chat.title } }.toMap()
-        val projected = history.flatMap { chat ->
-            chat.turns.flatMap { turn ->
-                turn.cards.filterIsInstance<CardReadResult.Available>().mapNotNull { record ->
-                    val card = record.card
-                    when (val payload = card.payload) {
-                        is SkillUiPayload.ImageGallery -> LibraryCardItem(payload.galleryId, payload.items.first().alt, chat.title, payload)
-                        is SkillUiPayload.VectorChart -> LibraryCardItem(payload.artifactId, payload.title, chat.title, payload)
-                        is SkillUiPayload.CodeDiffSummary -> LibraryCardItem(card.cardId, "工作区改动", chat.title, payload)
-                        else -> null
-                    }
+    val items = remember(files, cards) {
+        files.map { (record, title) -> LibraryCardItem(record.artifactId, record.name, title, record.fileCard()) } +
+            cards.mapNotNull { (title, record) ->
+                when (val payload = record.card.payload) {
+                    is SkillUiPayload.ImageGallery -> LibraryCardItem(payload.galleryId, payload.items.first().alt, title, payload)
+                    is SkillUiPayload.VectorChart -> LibraryCardItem(payload.artifactId, payload.title, title, payload)
+                    else -> null
                 }
             }
-        }
-        liveFiles.map { record -> LibraryCardItem(record.artifactId, record.name, titles[record.turnId], record.fileCard()) } + projected
     }
-    ArtifactLibraryScreen(items, onBack, onOpen, images)
+    ArtifactLibraryScreen(items, onBack, onOpen, images) { query ->
+        app.database.searchDao().artifacts(query, Int.MAX_VALUE, 0).mapTo(hashSetOf()) { it.artifactId }
+    }
 }
 
 @Composable
 internal fun ArtifactRoute(
     destination: DeepLinkTarget.ArtifactPreview, app: NoemaApplication, onBack: () -> Unit, onOpen: (DeepLinkTarget) -> Unit,
 ) {
+    val labelContext = LocalContext.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val images = remember(app) { app.artifactImages() }
+    var loaded by remember(destination) { mutableStateOf(false) }
     var model by remember(destination) { mutableStateOf<ArtifactPreviewModel?>(null) }
     var feedback by remember(destination) { mutableStateOf<String?>(null) }
     LaunchedEffect(destination) {
         model = artifactAttempt { loadArtifact(app, destination.artifactId) }.getOrNull()
+        loaded = true
     }
+    if (!loaded) { RouteLoading(onBack); return }
     ArtifactPreviewScreen(
         model, onBack, onOpen, onExternalOpen = {
             scope.launch {
                 feedback = artifactAttempt {
                     val (file, mime) = app.artifacts.exportVerified(destination.artifactId)
-                        ?: return@artifactAttempt "文件回读校验失败"
+                        ?: return@artifactAttempt labelContext.getString(R.string.label_file_read_back_verification_failed)
                     val uri = context.verifiedFileUri(file)
                     val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -89,17 +87,20 @@ internal fun ArtifactRoute(
                         context.startActivity(intent)
                         null
                     } catch (_: ActivityNotFoundException) {
-                        "本机没有能打开此格式的应用"
+                        labelContext.getString(R.string.label_no_installed_app_can_open_this_format)
                     }
-                }.getOrElse { "文件暂时无法打开" }
+                }.getOrElse { labelContext.getString(R.string.label_file_could_not_be_opened) }
             }
-        }, onImage = images, feedback = feedback,
+        }, onImage = images, feedback = feedback, fileActions = {
+            model?.file?.let { file -> PrivateFileActions(app, file, onBack) { feedback = it } }
+        },
     )
 }
 
 @Composable
 internal fun LightboxRoute(destination: DeepLinkTarget.Lightbox, app: NoemaApplication, onBack: () -> Unit) {
     val images = remember(app) { app.artifactImages() }
+    var loaded by remember(destination) { mutableStateOf(false) }
     var model by remember(destination) { mutableStateOf<LightboxModel?>(null) }
     LaunchedEffect(destination) {
         model = artifactAttempt {
@@ -107,16 +108,30 @@ internal fun LightboxRoute(destination: DeepLinkTarget.Lightbox, app: NoemaAppli
                 .firstOrNull { it.galleryId == destination.galleryId && it.items.any { image -> image.assetId == destination.assetId } }
             gallery?.let { LightboxModel(it.galleryId, it.items, destination.assetId) }
         }.getOrNull()
+        loaded = true
     }
+    if (!loaded) { RouteLoading(onBack); return }
     ArtifactLightboxScreen(model, onBack, images)
 }
 
 private suspend fun loadArtifact(app: NoemaApplication, id: String): ArtifactPreviewModel? {
+    if (id.startsWith("memory-receipt-")) {
+        val card = (app.persistentSessions.latestCard(id) as? CardReadResult.Available)?.card ?: return null
+        val file = card.payload as? SkillUiPayload.DeliverableFile ?: return null
+        if (!card.skillId.startsWith("memory.") || file.artifactId != id) return null
+        val text = memoryReceiptText(card.skillId, card.callId)
+        val bytes = text.encodeToByteArray()
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        if (file.sha256 != hash || file.byteCount != bytes.size.toLong()) return null
+        return ArtifactPreviewModel(file.displayName, ArtifactPreviewContent.Text(text), file, DeepLinkTarget.TurnAudit(card.turnId, card.callId))
+    }
     val artifact = app.artifacts.open(id)
     if (artifact != null) {
         val file = artifact.entry.fileCard()
         val html = isHtmlPreview(file.displayName, file.mime)
-        val preview = officePreview(file.mime, artifact.bytes) ?: when {
+        val preview = if (file.mime == SearchResultsMime) {
+            decodeSearchResults(artifact.bytes)?.let(ArtifactPreviewContent::SearchResults) ?: ArtifactPreviewContent.Binary
+        } else officePreview(file.mime, artifact.bytes) ?: when {
             file.previewKind == PreviewKind.Image ->
                 artifact.entry.galleryId?.let { ArtifactPreviewContent.Image(it, id) } ?: ArtifactPreviewContent.Binary
             else -> withContext(Dispatchers.Default) {
@@ -138,7 +153,7 @@ private suspend fun loadArtifact(app: NoemaApplication, id: String): ArtifactPre
 }
 
 private suspend fun NoemaApplication.storedCards(): List<CardReadResult.Available> =
-    persistentSessions.history().flatMap { c -> c.turns.flatMap { t -> t.cards.filterIsInstance<CardReadResult.Available>() } }
+    persistentSessions.cardsOfKinds(PayloadKind.ImageGallery, PayloadKind.VectorChart).first().map { it.second }
 
 private suspend fun <T> artifactAttempt(operation: suspend () -> T): Result<T> = try {
     Result.success(operation())

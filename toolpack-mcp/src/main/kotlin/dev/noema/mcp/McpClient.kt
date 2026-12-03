@@ -26,7 +26,8 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-class McpClient(private val server: McpServerEndpoint, transport: McpHttpPort) {
+class McpClient(private val server: McpServerEndpoint, transport: McpHttpPort, onProgress: (McpProgress) -> Unit) {
+    constructor(server: McpServerEndpoint, transport: McpHttpPort) : this(server, transport, {})
     private sealed interface Link {
         val protocol: McpProtocol
         val supportsUpdates: Boolean
@@ -48,12 +49,14 @@ class McpClient(private val server: McpServerEndpoint, transport: McpHttpPort) {
     private data class Invocation(val scope: SessionScope, val callId: String, val epoch: Long)
 
     private val gate = Mutex()
-    private val wire = McpHttpWire(server, transport)
+    private val wire = McpHttpWire(server, transport, onProgress)
     private val closed = AtomicBoolean(false)
     private val operations = ConcurrentHashMap.newKeySet<Job>()
     private val invoked = mutableSetOf<Invocation>()
     private var link: Link? = null
     private var definitions = emptyMap<String, McpToolDefinition>()
+    private var catalogs: Set<String> = emptySet()
+    private var toolsAvailable = true
 
     suspend fun discover(): McpDiscovery = tracked {
         gate.withLock {
@@ -113,13 +116,14 @@ class McpClient(private val server: McpServerEndpoint, transport: McpHttpPort) {
             catch (_: IllegalArgumentException) { return@withLock refused(McpFailureCode.UnsupportedInput) }
             catch (_: McpException) { return@withLock refused(McpFailureCode.UnsupportedInput) }
             val authority = McpCallAuthority(context.scope, context.callId, context.key, context.epoch, context.grant, sourceRefs, effect)
-            val params = buildJsonObject { put("name", live.name); put("arguments", snapshot) }
-            val request = try { request(current, "tools/call", params, authority, headers) }
+            val params = if (live.rpcMethod == "tools/call") buildJsonObject { put("name", live.name); put("arguments", snapshot) } else snapshot
+            val request = try { request(current, live.rpcMethod, params, authority, headers) }
             catch (failure: McpException) { return@withLock refused(failure.code) }
             val invocation = Invocation(context.scope, context.callId, context.epoch)
             if (!invoked.add(invocation)) return@withLock refused(McpFailureCode.StaleTool)
             try {
-                callResult(live, rpc(current, request, allowReadResumption = effect == SkillEffect.Read))
+                val result = rpc(current, request, allowReadResumption = effect == SkillEffect.Read)
+                if (live.rpcMethod == "tools/call") callResult(live, result) else catalogResult(live.rpcMethod, result)
             } catch (rejection: McpTransportRefused) {
                 if (rejection.reason == McpFailureCode.SessionExpired) invalidateLink()
                 refused(rejection.reason)
@@ -184,6 +188,12 @@ class McpClient(private val server: McpServerEndpoint, transport: McpHttpPort) {
         val modern = McpProtocol.RequestScoped20260728
         val page = try {
             wire.reply(wire.post("tools/list", McpHttpWire.emptyObject, modern), modern).result
+        } catch (failure: McpException) {
+            if (failure.rpcCode != -32601) throw failure
+            val capabilities = wire.reply(wire.post("server/discover", McpHttpWire.emptyObject, modern), modern).result
+            val supported = toolsCapabilities(capabilities) ?: throw failure
+            if (toolsAvailable || catalogs.isEmpty()) throw failure
+            return Negotiated(Link.Modern(supported.updates))
         } catch (failure: McpHttpRejected) {
             if (failure.status == 400 && failure.rpcCode == -32022) {
                 val supported = ((failure.error?.get("data") as? JsonObject)?.get("supported") as? JsonArray).orEmpty()
@@ -260,7 +270,7 @@ class McpClient(private val server: McpServerEndpoint, transport: McpHttpPort) {
         val cursors = mutableSetOf<String>()
         var total = 0
         var rejected = 0
-        var page = current.firstPage
+        var page = current.firstPage ?: if (toolsAvailable) null else buildJsonObject { put("tools", JsonArray(emptyList())) }
         var cursor: String? = null
         repeat(16) {
             val result = page ?: rpc(current.link, request(current.link, "tools/list", buildJsonObject {
@@ -280,6 +290,10 @@ class McpClient(private val server: McpServerEndpoint, transport: McpHttpPort) {
             }
             val next = result["nextCursor"]
             if (next == null) {
+                for (method in catalogMethods(server, catalogs)) {
+                    if (tools.containsKey(method.name)) continue
+                    tools[method.name] = method
+                }
                 definitions = tools.toMap()
                 return McpDiscovery(current.link.protocol, Collections.unmodifiableList(tools.values.toList()), current.link.supportsUpdates, rejected)
             }
@@ -367,6 +381,8 @@ class McpClient(private val server: McpServerEndpoint, transport: McpHttpPort) {
         (link as? Link.Legacy)?.stream?.close()
         link = null
         definitions = emptyMap()
+        catalogs = emptySet()
+        toolsAvailable = true
     }
 
     private suspend fun <T> tracked(operation: suspend () -> T): T = coroutineScope {
@@ -394,7 +410,10 @@ class McpClient(private val server: McpServerEndpoint, transport: McpHttpPort) {
 
     private fun toolsCapabilities(result: JsonObject): ToolCapabilities? {
         val capabilities = result["capabilities"] as? JsonObject ?: return null
-        val tools = capabilities["tools"] as? JsonObject ?: return null
-        return ToolCapabilities((tools["listChanged"] as? JsonPrimitive)?.booleanOrNull == true)
+        catalogs = setOf("resources", "prompts").filterTo(mutableSetOf()) { capabilities[it] is JsonObject }
+        val tools = capabilities["tools"] as? JsonObject
+        toolsAvailable = tools != null
+        if (!toolsAvailable && catalogs.isEmpty()) return null
+        return ToolCapabilities((tools?.get("listChanged") as? JsonPrimitive)?.booleanOrNull == true)
     }
 }

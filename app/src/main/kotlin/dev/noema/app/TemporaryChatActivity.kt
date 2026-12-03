@@ -19,11 +19,12 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import dev.noema.design.NoemaTheme
 import dev.noema.skills.DeepLinkTarget
 import kotlinx.coroutines.launch
 
 class TemporaryChatActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: android.content.Context) = super.attachBaseContext(newBase.inAppLocale())
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(null)
         preferHighestRefreshRate()
@@ -53,7 +54,7 @@ class TemporaryChatActivity : ComponentActivity() {
                 runtime.close()
                 finish()
             }
-            NoemaTheme {
+            ApplicationTheme {
                 BackHandler(onBack = exit)
                 CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
                     ConversationScreen(

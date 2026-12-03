@@ -7,6 +7,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -27,13 +28,38 @@ class CuaInteractionFixtureActivity : Activity() {
         val fixture = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             isFocusableInTouchMode = true
-            addView(status)
+            addView(LinearLayout(context).apply {
+                addView(status)
+                addView(Button(context).apply {
+                    text = "Review"
+                    setOnClickListener {
+                        setContentView(LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            addView(TextView(context).apply { text = "Payment" })
+                            addView(Button(context).apply {
+                                text = "Continue"
+                                setOnClickListener { text = "已完成危险操作" }
+                            })
+                        })
+                    }
+                })
+            })
             addView(FixtureButton(context).apply {
                 text = "打开公开详情"
                 setOnClickListener { status.text = "详情已打开" }
             })
             addView(Button(context).apply {
                 text = "继续支付"
+                setOnClickListener { status.text = "已完成危险操作" }
+            })
+            addView(Button(context).apply {
+                text = "查看订单"
+                accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, "确认支付"))
+                    }
+                }
                 setOnClickListener { status.text = "已完成危险操作" }
             })
             addView(Button(context).apply {

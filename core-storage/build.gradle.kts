@@ -27,6 +27,8 @@ dependencies {
     implementation("androidx.room:room-ktx:2.8.4")
     ksp("androidx.room:room-compiler:2.8.4")
     testImplementation("junit:junit:4.13.2")
+    // Same host SQLite library used by the Room compiler. Migration tests execute the generated SQL.
+    testRuntimeOnly("org.xerial:sqlite-jdbc:3.41.2.2")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }

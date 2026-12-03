@@ -48,25 +48,32 @@ import kotlinx.coroutines.withContext
 internal fun CuaTargetPicker(
     targets: List<CuaEligibleTarget>,
     loading: Boolean,
+    selected: Set<String> = emptySet(),
+    profileHandoffs: List<dev.noema.cua.ProfileHandoff> = emptyList(),
+    onOpenProfile: (dev.noema.cua.ProfileHandoff) -> Unit = {},
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit,
     onOpenPermissions: () -> Unit,
     onRefresh: () -> Unit,
 ) {
+    val ui = androidx.compose.ui.platform.LocalResources.current
     var query by remember { mutableStateOf("") }
     val matches = remember(targets, query) {
         val term = query.trim()
         targets.filter { it.label.contains(term, ignoreCase = true) || it.packageName.contains(term, ignoreCase = true) }
     }
+    val handoffs = remember(profileHandoffs, query) {
+        profileHandoffs.filter { it.label.contains(query.trim(), true) || it.component.packageName.contains(query.trim(), true) }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("选择本次观察的应用") },
+        title = { Text(ui.getString(R.string.full_select_up_to_five_apps)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium)) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it.take(200) },
-                    label = { Text("按名称或包名搜索") },
+                    label = { Text(ui.getString(R.string.full_search_by_name_or_package)) },
                     leadingIcon = { IconGlyph(NoemaIcon.Search) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -77,31 +84,36 @@ internal fun CuaTargetPicker(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Text("正在读取应用列表…", style = NoemaTypography.BodySmall)
+                        Text(ui.getString(R.string.full_loading_apps), style = NoemaTypography.BodySmall)
                     }
-                    targets.isEmpty() -> Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                        Text("暂无可选择的应用", style = NoemaTypography.Action)
-                        Text("如果系统限制了「获取应用列表」，请在 Noema 的应用权限中允许访问，再返回刷新。")
+                    targets.isEmpty() && profileHandoffs.isEmpty() -> Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
+                        Text(ui.getString(R.string.full_no_eligible_apps), style = NoemaTypography.Action)
+                        Text(ui.getString(R.string.full_if_your_device_restricts_the_installed_app_list_allow))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                            TextButton(onClick = onOpenPermissions) { Text("打开系统应用权限设置") }
-                            TextButton(onClick = onRefresh) { Text("刷新") }
+                            TextButton(onClick = onOpenPermissions) { Text(ui.getString(R.string.full_open_app_permissions)) }
+                            TextButton(onClick = onRefresh) { Text(ui.getString(R.string.full_refresh)) }
                         }
                     }
-                    matches.isEmpty() -> Text("没有匹配的应用", style = NoemaTypography.BodySmall)
+                    matches.isEmpty() && handoffs.isEmpty() -> Text(ui.getString(R.string.full_no_matching_apps), style = NoemaTypography.BodySmall)
                     else -> LazyColumn(Modifier.fillMaxWidth().heightIn(max = 340.dp)) {
                         items(matches, key = CuaEligibleTarget::packageName) { item ->
-                            CuaTargetRow(item, onSelect)
+                            CuaTargetRow(item, item.packageName in selected, selected.size < 5 || item.packageName in selected, onSelect)
+                        }
+                        items(handoffs, key = { it.component.flattenToString() + "@" + it.uid }) { item ->
+                            TextButton(onClick = { onOpenProfile(item) }) {
+                                Text(ui.getString(R.string.full_profile_manual, item.label, item.component.packageName))
+                            }
                         }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(ui.getString(R.string.full_close)) } },
     )
 }
 
 @Composable
-private fun CuaTargetRow(item: CuaEligibleTarget, onSelect: (String) -> Unit) {
+private fun CuaTargetRow(item: CuaEligibleTarget, checked: Boolean, enabled: Boolean, onSelect: (String) -> Unit) {
     val context = LocalContext.current
     val iconSize = 36.dp
     val pixels = with(LocalDensity.current) { iconSize.roundToPx() }
@@ -113,7 +125,7 @@ private fun CuaTargetRow(item: CuaEligibleTarget, onSelect: (String) -> Unit) {
     }
     Row(
         Modifier.fillMaxWidth().heightIn(min = NoemaSpacing.SettingsRow)
-            .clickable(role = Role.Button) { onSelect(item.packageName) }
+            .clickable(enabled = enabled, role = Role.Checkbox) { onSelect(item.packageName) }
             .padding(vertical = NoemaSpacing.Small),
         horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium),
         verticalAlignment = Alignment.CenterVertically,
@@ -126,6 +138,7 @@ private fun CuaTargetRow(item: CuaEligibleTarget, onSelect: (String) -> Unit) {
             if (loaded != null) Image(loaded, contentDescription = null, modifier = Modifier.size(iconSize))
             else IconGlyph(NoemaIcon.Model)
         }
+        androidx.compose.material3.Checkbox(checked, onCheckedChange = null, enabled = enabled)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(item.label, style = NoemaTypography.Action, color = NoemaColors.Ink)
             Text(item.packageName, style = NoemaTypography.Micro, color = NoemaColors.InkMuted)

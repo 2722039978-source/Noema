@@ -31,8 +31,12 @@ class CuaAuditHistoryTest {
         }
         compose.setContent { NoemaTheme { CuaAuditRoute(id, app) {} } }
         compose.waitUntil(5_000) {
-            compose.onNodeWithText("已裁剪 1 个分支").isDisplayed()
+            compose.onNodeWithText(testLabel(R.string.audit_redactions, 1)).isDisplayed()
         }
+        compose.onNodeWithText(testLabel(R.string.audit_role_container)).assertExists()
+        compose.onNodeWithText(testLabel(R.string.audit_role_redacted)).assertExists()
+        compose.onNodeWithText(testLabel(dev.noema.design.R.string.card_observe) + " · " +
+            testLabel(R.string.audit_redacted)).assertExists()
         compose.onNodeWithText("开启悬浮窗").assertDoesNotExist()
         compose.onNodeWithText("查看本机确认").assertDoesNotExist()
     }

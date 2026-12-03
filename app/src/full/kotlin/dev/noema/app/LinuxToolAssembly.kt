@@ -63,24 +63,25 @@ private class LinuxInvocation(val boundary: ExternalToolInvocation, val config: 
 
 internal fun AppSkillRuntime.installLinux(environment: LinuxEnvironment, artifacts: PersistentArtifactRepository) {
     installLinux({ environment.settings.value }, environment::target, environment::usable,
-        LinuxToolRunner(environment, artifacts)::run)
+        environment.strings, LinuxToolRunner(environment, artifacts)::run)
 }
 
 internal fun AppSkillRuntime.installLinux(
     settings: () -> LinuxSettings,
     target: (LinuxSettings) -> LinuxTarget,
     usable: (SessionScope.Persistent) -> Boolean,
+    strings: FullStrings,
     run: suspend (LinuxJob, ToolExecutionContext<*>) -> SkillResult,
 ) {
     fun policy(packages: Boolean): AppToolPolicy {
-        fun network(args: JsonObject) = if (packages) args.string("action") == "install"
+        fun network(args: JsonObject) = if (packages) args.string("action") in setOf("install", "update")
             else (args["network"] as? JsonPrimitive)?.booleanOrNull == true
         fun workspace(args: JsonObject, roots: Set<String>) =
-            roots.singleOrNull()?.takeUnless { packages || (args["syncWorkspace"] as? JsonPrimitive)?.booleanOrNull == false }
+            roots.singleOrNull()?.takeUnless { (packages && args.string("requirementsFile") == null) || (args["syncWorkspace"] as? JsonPrimitive)?.booleanOrNull == false }
         fun decision(args: JsonObject): LinuxActionPolicy {
             val current = settings()
-            return linuxActionPolicy(current.ssh == null, network(args), packages && network(args),
-                current.allowOfflineExecution)
+            return linuxActionPolicy(current.ssh == null, network(args), packages && args.string("action") != "list",
+                current.allowOfflineExecution && (args["deletePaths"] as? kotlinx.serialization.json.JsonArray).isNullOrEmpty())
         }
         return AppToolPolicy(
             action = "LinuxExecute",
@@ -88,7 +89,7 @@ internal fun AppSkillRuntime.installLinux(
                 val config = settings()
                 val needsNetwork = network(args)
                 if (owner !is SessionScope.Persistent || !config.permitsNetwork(needsNetwork)) null
-                else linuxTargetSummary(target(config), needsNetwork, workspace(args, roots)) + "\n配置 ${config.revision}"
+                else linuxTargetSummary(strings, target(config), needsNetwork, workspace(args, roots)) + "\n#revision=${config.revision}"
             },
             scopeAvailable = { it is SessionScope.Persistent && usable(it) },
             workspaceInput = ::workspace,
@@ -98,10 +99,10 @@ internal fun AppSkillRuntime.installLinux(
             resultPermitsOtherDestinations = true,
             showCompleteArguments = true,
             indexWhenAvailable = true,
-            approvalTarget = { it.substringBeforeLast("\n配置 ") },
+            approvalTarget = { it.substringBeforeLast("\n#revision=") },
             externalDispatch = { invocation, operation ->
                 val config = settings()
-                if (!invocation.isCurrent() || !invocation.revalidate()) linuxDenied()
+                if (!invocation.isCurrent() || !invocation.revalidate()) linuxDenied(strings)
                 else withContext(LinuxInvocation(invocation, config)) { operation() }
             },
         )
@@ -109,34 +110,34 @@ internal fun AppSkillRuntime.installLinux(
     val jobPolicy = policy(packages = false)
     val kinds = setOf(PayloadKind.DeliverableFile, PayloadKind.CodeDiffSummary, PayloadKind.ImageGallery)
     install("linux", listOf(
-        packSkill("linux", "linux.exec", "运行 Linux 命令", "执行 Bash、Git、curl、jq、SQLite 或编译命令",
+        packSkill("linux", "linux.exec", strings.text(R.string.lin_exec), strings.text(R.string.lin_exec_desc),
             setOf("Linux", "终端", "bash", "git", "curl", "jq", "sqlite3", "gcc"), SkillEffect.Unknown, kinds, execSchema,
             "命令在当前 Linux 环境的工作目录执行。默认离线，联网需 network=true 和本机确认。" +
-                "默认同步已选工作区，相对路径导出用 exportPaths。读取实际退出码与输出，只有本机核验的文件和回写进入结果卡片。",
+                "默认同步已选工作区，相对路径导出用 exportPaths。仅显式列入 deletePaths 的自管文件可在本机确认后按 SHA 和版本核对删除。读取实际退出码与输出，只有本机核验的文件和回写进入结果卡片。",
             jobPolicy) { LinuxSkill(it, LinuxExecArgs.serializer(), run) },
-        packSkill("linux", "linux.python", "运行 Linux Python", "执行 Python 脚本、处理数据并导出图表",
+        packSkill("linux", "linux.python", strings.text(R.string.lin_python), strings.text(R.string.lin_python_desc),
             setOf("Linux", "Python", "数据处理", "绘图", "CSV"), SkillEffect.Unknown, kinds, pythonSchema,
             "提交完整 Python 代码及可选 arguments 数组。代码通过临时文件执行。将输出写到相对路径后在 exportPaths 指定。",
             jobPolicy.copy(completeArgumentsMaxBytes = 36 * 1024)) { LinuxSkill(it, LinuxPythonArgs.serializer(), run) },
-        packSkill("linux", "linux.packages", "管理 Linux 软件包", "列出或安装 Linux 系统包和 Python 包",
+        packSkill("linux", "linux.packages", strings.text(R.string.lin_packages), strings.text(R.string.lin_packages_desc),
             setOf("Linux", "apk", "apt", "pip", "安装", "依赖"), SkillEffect.Unknown, setOf(PayloadKind.DeliverableFile),
             packageSchema, "manager=auto 检测 apk 或 apt。Python 包使用 manager=pip。" +
-                "install 只接收明确的软件包名，开启联网并逐次确认。list 使用本机软件包数据库。",
+                "安装、更新和卸载均逐次确认。pip 支持 extras、==、>= 和绑定 SHA 的 requirements.txt；仅解析经过校验的包名与版本。",
             policy(packages = true)) { LinuxSkill(it, LinuxPackagesArgs.serializer(), run) },
     ))
 }
 
-internal fun linuxTargetSummary(target: LinuxTarget, network: Boolean, workspaceId: String?): String = buildString {
+internal fun linuxTargetSummary(strings: FullStrings, target: LinuxTarget, network: Boolean, workspaceId: String?): String = buildString {
     append(target.label).append(" · ").append(target.endpoint)
     appendLine()
     append(when {
-        !target.builtIn -> "命令将发送到此 SSH 主机。该主机可按自身网络策略出站。"
-        network -> "本次启用虚拟机 NAT。程序可以向网络发出请求，并读取来宾磁盘中已有的数据。"
-        else -> "本次内置虚拟机保持离线。"
+        !target.builtIn -> strings.text(R.string.lin_ssh_egress)
+        network -> strings.text(R.string.lin_nat_egress)
+        else -> strings.text(R.string.lin_offline)
     })
     appendLine()
-    if (workspaceId != null) append("同步工作区 $workspaceId 的文件到执行环境。")
-    else append("使用会话独立的执行目录。")
+    if (workspaceId != null) append(strings.text(R.string.lin_sync, workspaceId))
+    else append(strings.text(R.string.lin_isolated))
 }
 
 private class LinuxSkill<A : LinuxJob>(
@@ -149,39 +150,56 @@ private class LinuxSkill<A : LinuxJob>(
 private class LinuxToolRunner(
     private val environment: LinuxEnvironment, private val artifacts: PersistentArtifactRepository,
 ) {
-    private val bridge = LinuxWorkspaceBridge()
+    private val strings get() = environment.strings
+    private val bridge = LinuxWorkspaceBridge(strings)
 
     suspend fun run(job: LinuxJob, context: ToolExecutionContext<*>): SkillResult = withContext(Dispatchers.IO) {
-        val owner = context.scope as? SessionScope.Persistent ?: return@withContext linuxDenied()
-        val invocation = currentCoroutineContext()[LinuxInvocation] ?: return@withContext linuxDenied()
+        val owner = context.scope as? SessionScope.Persistent ?: return@withContext linuxDenied(strings)
+        val invocation = currentCoroutineContext()[LinuxInvocation] ?: return@withContext linuxDenied(strings)
         val boundary = invocation.boundary
-        if (boundary.context != context || !boundary.isCurrent()) return@withContext linuxDenied()
+        if (boundary.context != context || !boundary.isCurrent()) return@withContext linuxDenied(strings)
         var executed = false
         var result: LinuxExecResult? = null
         val started = TimeSource.Monotonic.markNow()
         try {
             val workspaceId = boundary.workspaceId
             val access = context.workspace
-            if (workspaceId != null && access == null) return@withContext linuxDenied()
+            if (workspaceId != null && access == null) return@withContext linuxDenied(strings)
             suspend fun authorize() {
                 currentCoroutineContext().ensureActive()
-                if (!boundary.isCurrent() || !boundary.revalidate()) throw SecurityException("Linux 执行授权已失效")
+                if (!boundary.isCurrent() || !boundary.revalidate()) throw SecurityException(strings.text(R.string.lin_lease))
             }
             authorize()
-            val baseline = if (workspaceId != null) bridge.capture(requireNotNull(access), workspaceId) else LinuxWorkspaceSnapshot.Empty
-            val guestWorkspaceId = "w-" + (workspaceId ?: owner.turn.conversationId)
+            val captured = if (workspaceId != null) bridge.capture(requireNotNull(access), workspaceId, job.deletePaths.toSet()) else LinuxWorkspaceSnapshot.Empty
+            val requirements = (job as? LinuxPackagesArgs)?.requirementsFile
+            val requirementInput = requirements?.let(captured.files::get)
+            val baseline = if (requirements != null) {
+                if (requirementInput == null || requirementInput.sha256 != (job as LinuxPackagesArgs).requirementsSha256)
+                    return@withContext linuxDenied(strings)
+                LinuxWorkspaceSnapshot(emptyList(), mapOf(requirements to requirementInput))
+            } else captured
+            val resolved = if (job is LinuxPackagesArgs && requirementInput != null) job.readRequirements(requirementInput.bytes) else null
+            if (job.deletePaths.isNotEmpty() && (!boundary.workspaceIsManaged ||
+                    job.deletePaths.any { baseline.files[it]?.revision == null })) return@withContext linuxDenied(strings)
+            // Only validated package names are needed by the installer. Keep comments and
+            // other requirements-file bytes out of the persistent system disk.
+            val transfer = if (requirements != null) LinuxWorkspaceSnapshot.Empty else baseline
+            val guestWorkspaceId = "w-" + (owner.turn.conversationId + "\u0000" + (workspaceId ?: ""))
                 .encodeToByteArray().linuxSha256().take(32)
-            val directory = if (workspaceId == null) "" else "run-${linuxConfigurationId()}"
+            val scratch = "run-"+linuxConfigurationId()
             val pythonFile = (job as? LinuxPythonArgs)?.let { LinuxWorkspaceBridge.PythonPrefix + linuxConfigurationId() + ".py" }
-            var cleaned = true
-            val (process, changes) = environment.withGuest(invocation.config, job.network, boundary.isCurrent, owner) { guest ->
-                guest.withSftp(guestWorkspaceId) { remote ->
+            val (process, changes) = environment.withGuest(invocation.config, job.network, boundary.isCurrent, owner,
+                disposableDisk = workspaceId != null && job !is LinuxPackagesArgs) { guest ->
+                val persistent = guest.hasDiskWorkspace && invocation.config.ssh == null
+                val directory = if (persistent) "selected" else scratch
+                val execute: suspend (dev.noema.linux.LinuxSftpWorkspace) -> Pair<LinuxExecResult, LinuxWorkspaceChanges> = { remote ->
                     val workdir = LinuxWorkspaceBridge.under(remote.rootPath, directory).trimEnd('/')
                     try {
-                        bridge.materialize(remote, directory, baseline, guest.sharedWorkspaceRoot, ::authorize)
+                        if (persistent && workspaceId != null) bridge.synchronize(remote, directory, transfer, ::authorize)
+                        else bridge.materialize(remote, directory, transfer, guest.sharedWorkspaceRoot, ::authorize)
                         val script = when (job) {
                             is LinuxExecArgs -> linuxShellCommand(job.command, builtIn = invocation.config.ssh == null)
-                            is LinuxPackagesArgs -> job.command()
+                            is LinuxPackagesArgs -> job.command(resolved ?: job.packages)
                             is LinuxPythonArgs -> {
                                 val file = requireNotNull(pythonFile)
                                 remote.put(LinuxWorkspaceBridge.under(directory, file), job.code.encodeToByteArray())
@@ -193,62 +211,68 @@ private class LinuxToolRunner(
                         executed = true
                         result = completed
                         authorize()
-                        completed to bridge.collect(remote, directory, baseline, access, workspaceId,
-                            boundary.workspaceIsManaged, context.callId, job.exportPaths, completed.exitCode == 0, ::authorize)
+                        val collected = bridge.collect(
+                            remote, directory, transfer, access, workspaceId.takeIf { requirements == null },
+                            boundary.workspaceIsManaged, context.callId, job.exportPaths, completed.exitCode == 0,
+                            job.deletePaths.toSet(), ::authorize,
+                        )
+                        completed to collected
                     } finally {
-                        cleaned = withContext(NonCancellable) {
-                            val complete = withTimeoutOrNull(5_000) {
+                        val cleaned = withContext(NonCancellable) {
+                            withTimeoutOrNull(30_000) {
                                 try {
-                                    if (directory.isNotEmpty()) {
+                                    if (invocation.config.ssh != null) {
+                                        bridge.cleanExternal(remote, guestWorkspaceId, directory) { command -> guest.exec(command, 25).exitCode }
+                                    } else if (!persistent) {
                                         if (guest.sharedWorkspaceRoot?.let { bridge.detach9p(it, remote, directory) } != true) {
                                             bridge.clean(remote, directory)
                                         }
                                     }
-                                    else if (pythonFile != null) remote.remove(pythonFile)
+                                    // The VM lease retires and verifies the entire built-in tmpfs.
                                     true
                                 } catch (_: Exception) {
                                     false
                                 }
                             } ?: false
-                            if (!complete && invocation.config.ssh == null) environment.vm.markWorkspaceCleanupPending()
-                            complete
                         }
+                        if (!cleaned) throw LinuxTransportException(LinuxTransportFailure.SftpRejected, effectUnknown = true)
                     }
                 }
+                if (persistent) guest.withDiskWorkspace(guestWorkspaceId, execute) else guest.withSftp(guestWorkspaceId, execute)
             }
             authorize()
-            val notes = if (cleaned) changes.notes else changes.notes + "Linux 临时执行目录未确认清理"
+            val notes = changes.notes
             val parents = bridge.parents(baseline)
             val provenance = workspaceId?.let { WorkspaceArtifactParents(it, parents, boundary.sourceRefs.sorted()) }
-            val stored = artifacts.writeOwned(owner, context.callId, "Linux 执行日志.txt", "text/plain", PreviewKind.Text,
+            val stored = artifacts.writeOwned(owner, context.callId, strings.text(R.string.lin_log), "text/plain", PreviewKind.Text,
                 linuxLog(process, started.elapsedNow().inWholeMilliseconds, notes), parents = provenance).fileCard()
             val payloads = mutableListOf<SkillUiPayload>(stored)
             payloads.addAll(changes.diffs)
             payloads.addAll(writeExports(artifacts, owner, context, changes.files, provenance, ::authorize))
             linuxSuccess(context, payloads, stored.artifactId, buildString {
-                appendLine("Linux 退出码 ${process.exitCode}。已回读日志 SHA-256 ${stored.sha256}。")
-                if (process.stdoutTruncated || process.stderrTruncated) appendLine("输出达到捕获上限。")
+                appendLine(strings.text(R.string.lin_verified, process.exitCode, stored.sha256))
+                if (process.stdoutTruncated || process.stderrTruncated) appendLine(strings.text(R.string.lin_limit))
                 if (notes.isNotEmpty()) appendLine(notes.take(10).joinToString("\n").take(1600))
                 process.stdout.linuxSummary(1_200).takeIf(String::isNotBlank)?.let { appendLine("stdout\n$it") }
                 process.stderr.linuxSummary(700).takeIf(String::isNotBlank)?.let { append("stderr\n$it") }
-            }, parents, history = "Linux 已退出，退出码 ${process.exitCode}")
+            }, parents, history = strings.text(R.string.lin_exited, process.exitCode))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             val unknown = executed || (failure as? LinuxTransportException)?.effectUnknown == true
             val log = result?.takeIf { boundary.isCurrent() }?.let { receipt ->
                 try {
-                    artifacts.write(context, "Linux 执行日志.txt", "text/plain", PreviewKind.Text,
-                        linuxLog(receipt, started.elapsedNow().inWholeMilliseconds, listOf("结果回收未完整结束")))
+                    artifacts.write(context, strings.text(R.string.lin_log), "text/plain", PreviewKind.Text,
+                        linuxLog(receipt, started.elapsedNow().inWholeMilliseconds, listOf(strings.text(R.string.lin_reclaim))))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) { null }
             }
             SkillResult.Failure(if (unknown) SkillFailureCode.EffectUnknown else SkillFailureCode.Unavailable,
                 when {
-                    unknown -> "Linux 效果或结果回收未得到完整回执，请检查环境和工作区"
-                    (failure as? LinuxTransportException)?.failure == LinuxTransportFailure.NoIpv4Dns -> requireNotNull(failure.message)
-                    else -> "Linux 暂不可执行，请检查环境状态"
+                    unknown -> strings.text(R.string.lin_effect)
+                    (failure as? LinuxTransportException)?.failure == LinuxTransportFailure.NoIpv4Dns -> strings.text(R.string.lin_dns)
+                    else -> strings.text(R.string.lin_unavailable)
                 },
                 if (unknown) ToolEffectState.EffectUnknown else ToolEffectState.NotDispatched,
                 recoveryAction = dev.noema.skills.DeepLinkTarget.LinuxCenter, receiptRef = log?.artifactId)
@@ -256,8 +280,8 @@ private class LinuxToolRunner(
     }
 }
 
-internal fun linuxDenied() = SkillResult.Failure(
-    SkillFailureCode.Denied, "Linux 调用或工作区授权已失效", ToolEffectState.NotDispatched, modelSafe = true,
+internal fun linuxDenied(strings: FullStrings) = SkillResult.Failure(
+    SkillFailureCode.Denied, strings.text(R.string.lin_denied), ToolEffectState.NotDispatched, modelSafe = true,
 )
 
 internal fun linuxShellCommand(command: String, builtIn: Boolean): String {
@@ -341,7 +365,7 @@ private fun sanitizeLinuxPicture(name: String, bytes: ByteArray): LinuxPicture? 
     }
 }
 
-private suspend fun linuxFileFormat(name: String, bytes: ByteArray): Pair<String, PreviewKind> {
+internal suspend fun linuxFileFormat(name: String, bytes: ByteArray): Pair<String, PreviewKind> {
     val file = when (name.substringAfterLast('.').lowercase()) {
         "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation" to PreviewKind.Slides
         "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document" to PreviewKind.Document
@@ -356,6 +380,7 @@ private suspend fun linuxFileFormat(name: String, bytes: ByteArray): Pair<String
 private const val commonFields = """
     "timeoutSec":{"type":"integer","minimum":1,"maximum":300},
     "network":{"type":"boolean"},"syncWorkspace":{"type":"boolean"},
+    "deletePaths":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512}},
     "exportPaths":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512}}
 """
 private val execSchema = schema("""{"type":"object","properties":{
@@ -366,9 +391,11 @@ private val pythonSchema = schema("""{"type":"object","properties":{
     "arguments":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":256}},$commonFields
 },"required":["code"],"additionalProperties":false}""")
 private val packageSchema = schema("""{"type":"object","properties":{
-    "action":{"type":"string","enum":["list","install"]},
+    "action":{"type":"string","enum":["list","install","uninstall","update"]},
     "manager":{"type":"string","enum":["auto","apk","apt","pip"]},
-    "packages":{"type":"array","maxItems":24,"items":{"type":"string","minLength":1,"maxLength":100}},
+    "packages":{"type":"array","maxItems":24,"items":{"type":"string","minLength":1,"maxLength":180}},
+    "requirementsFile":{"type":"string","maxLength":512},
+    "requirementsSha256":{"type":"string","minLength":64,"maxLength":64},
     "timeoutSec":{"type":"integer","minimum":1,"maximum":300}
 },"required":["action"],"additionalProperties":false}""")
 

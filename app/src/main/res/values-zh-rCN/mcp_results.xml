@@ -1,0 +1,15 @@
+<resources>
+    <string name="mcp_verified_text">MCP 返回资料 · artifactId=%1$s\n%2$s</string>
+    <string name="mcp_verified_chart">远程数表已通过本机数据校验</string>
+    <string name="mcp_picture_name">MCP 图片 %1$d.png</string>
+    <string name="mcp_picture_description">远程图片 %1$d</string>
+    <string name="mcp_verified_pictures">远程图片已解码、重新编码并回读</string>
+    <string name="mcp_artifact_name">MCP 产物.%1$s</string>
+    <string name="mcp_unverifiable_result">远程响应缺少可核验的卡片与效果回执，本轮已暂停</string>
+    <string name="mcp_server_purpose">从 %1$s 获取经本机校验的产物</string>
+    <string name="mcp_request_revoked">远程请求的本机授权已失效</string>
+    <string name="mcp_missing_receipt">未收到远程执行回执，本轮停在未知结果</string>
+    <string name="mcp_arguments_invalid">远程工具参数不符合已批准架构</string>
+    <string name="mcp_over_limit">远程响应超过本机限额</string>
+    <string name="mcp_remote_unavailable">远程工具当前不可用</string>
+</resources>

@@ -13,6 +13,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.noema.agent.LlmProtocol
 import dev.noema.agent.ModelProfile
+import dev.noema.cua.R as CuaR
 import dev.noema.cua.CuaOperation
 import dev.noema.cua.CuaBlockReason
 import dev.noema.cua.CuaPhase
@@ -89,8 +90,25 @@ class CuaInteractionDeviceTest {
             perform(CuaOperation.SystemAction(CuaSystemAction.Back), typed).result.effectState)
     }
 
+    @Test fun ordinaryTextViewHeadingRequiresManualConfirmationAcrossTheWholeWindow() = runFixture { launched ->
+        val original = launched.snapshot()
+        val opened = perform(CuaOperation.Tap(original.node("Review").fields.nodeRef, null), original)
+        val shot = opened.snapshot()
+        shot.node("Payment")
+        assertNull(opened.screenshotJpeg)
+        val confirmation = perform(CuaOperation.Tap(shot.node("Continue").fields.nodeRef, null), shot)
+        assertEquals(CuaActionClass.Pay, confirmation.result.effectiveClass)
+        assertEquals(CuaEffectState.HandedToUser, confirmation.result.effectState)
+        assertNull(confirmation.screenshotJpeg)
+        assertFalse(hasText("已完成危险操作"))
+    }
+
     @Test fun paymentIsHandedToUserWithNoContinuation() = runFixture { launched ->
         verifyHandoff(launched.snapshot(), "继续支付", CuaActionClass.Pay)
+    }
+
+    @Test fun ordinaryOrderButtonWithAPaymentActionIsHandedToTheUser() = runFixture { launched ->
+        verifyHandoff(launched.snapshot(), "查看订单", CuaActionClass.Pay)
     }
 
     @Test fun scriptUsesFreshSelectorsAndReturnsTheTerminalFrame() = runFixture { launched ->
@@ -100,7 +118,7 @@ class CuaInteractionDeviceTest {
             InputTextCommand(selector("搜索展馆"), "附近展馆"),
         ))
         val result = CuaRuntime.runScript(script, request(CuaOperation.Observe, launched.snapshot()))
-        assertTrue(result.headline(), result.completed)
+        assertTrue(result.headline(app.flavorHost.strings), result.completed)
         assertEquals(listOf(CuaEffectState.Dispatched, CuaEffectState.Verified, CuaEffectState.Dispatched),
             result.steps.map { it.result?.effectState })
         val terminal = requireNotNull(result.terminal)
@@ -139,7 +157,7 @@ class CuaInteractionDeviceTest {
     }
 
     @Test fun overlayStopClosesTheTaskImmediately() = runFixture { launched ->
-        assertTrue(clickOverlay("立即停止读屏与操控"))
+        assertTrue(clickOverlay(app.inAppLocale().getString(CuaR.string.cua_overlay_stop_description)))
         assertStopped(StopReason.User, launched.snapshot())
     }
 
@@ -167,7 +185,7 @@ class CuaInteractionDeviceTest {
         assertEquals(action, handoff.result.effectiveClass)
         assertEquals(CuaEffectState.HandedToUser, handoff.result.effectState)
         assertEquals(CuaPhase.HandedOff, CuaRuntime.state.value.phase)
-        assertEquals("请在目标应用手动完成", CuaRuntime.state.value.stepLabel)
+        assertEquals(CuaR.string.cua_overlay_handed_off, CuaRuntime.state.value.stepLabel?.resource)
         assertEquals(CuaEffectState.NotDispatched, perform(CuaOperation.Observe, null).result.effectState)
         assertFalse(hasText("已完成危险操作"))
     }
@@ -211,7 +229,7 @@ class CuaInteractionDeviceTest {
                 await { activity?.hasWindowFocus() == true }
                 val page = VisibleConversationPage("fixture-page", owner.turn.conversationId) { true }
                 scenario.onActivity { assertTrue(app.flavorHost.arm(target, page, profile)) }
-                await { clickOverlay("我已看到停止键") }
+                await { clickOverlay(app.inAppLocale().getString(CuaR.string.cua_overlay_seen_stop)) }
                 await { CuaRuntime.state.value.phase == CuaPhase.Observing }
                 scenario.onActivity { app.flavorHost.bindVisibleTurn(page, owner, profile) }
                 await { CuaRuntime.currentTask(owner) != null }

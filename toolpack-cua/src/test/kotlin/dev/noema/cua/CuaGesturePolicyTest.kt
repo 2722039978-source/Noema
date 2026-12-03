@@ -10,6 +10,19 @@ class CuaGesturePolicyTest {
     private val tap = CuaOperation.Tap(null, point)
     private val publicButton = candidate(listOf(0), "ordinary", box, "打开详情")
 
+    @Test fun marksAreBoundToPublicNodesOutsideAllOcclusions() {
+        val view = listOf(NodeBounds(0, 0, 1080, 1920))
+        val tree = snapshot("n1" to publicButton, "n2" to publicButton.copy(editable = true),
+            "n3" to publicButton.copy(hazard = CuaActionClass.Pay))
+        assertTrue(tree.screenshotAllowed)
+        assertFalse(tree.copy(hasSensitiveContent = true).screenshotAllowed)
+        assertFalse(tree.copy(hasPassword = true).screenshotAllowed)
+        assertFalse(tree.copy(screenHazard = CuaActionClass.GrantSensitivePermission).screenshotAllowed)
+        assertEquals(listOf("n1"), publicMarks(tree, view, emptySet()).map { it.id })
+        assertTrue(publicMarks(tree, view, setOf(NodeBounds(25, 30, 45, 50))).isEmpty())
+        assertTrue(publicMarks(tree, listOf(NodeBounds(25, 30, 45, 50)), emptySet()).isEmpty())
+    }
+
     @Test fun incompleteAndOverlappingTreesStillAllowOrdinaryCoordinateTaps() {
         val shot = snapshot("n1" to publicButton)
         val resolved = CuaGesturePolicy.evaluate(tap, shot, emptyList())
@@ -178,6 +191,18 @@ class CuaGesturePolicyTest {
         assertNull(snapshot("n2" to moved.copy(semanticKey = "message-editor", label = "撰写消息")).rebound(field))
     }
 
+    @Test fun addressBarUsesPhysicalApprovalForTheCompleteUrl() {
+        val field = publicButton.copy(editable = true, focused = true, role = CuaNodeRole.Input, addressField = true)
+        val url = CuaOperation.InputText("n1", "https://example.org/path?q=report#section")
+        val shot = snapshot("n1" to field)
+        val checked = CuaGesturePolicy.evaluate(url, shot, emptyList())
+        assertEquals(CuaActionClass.Edit, checked.effect)
+        assertTrue(checked.needsUrlApproval)
+        assertFalse(CuaGesturePolicy.evaluate(url, snapshot("n1" to field.copy(addressField = false)), emptyList()).needsUrlApproval)
+        for (value in listOf("file:/local", "data:,value", "javascript:blank", "content://target", "intent:test"))
+            assertEquals(CuaActionClass.Handoff, CuaGesturePolicy.evaluate(CuaOperation.InputText("n1", value), shot, emptyList()).effect)
+    }
+
     @Test fun eligibleTargetPackagePolicyExcludesPrivateAndSystemEntryPoints() {
         assertTrue(CuaTargetPackagePolicy.allows("dev.noema.app", "com.example.browsing"))
         for (packageName in listOf("dev.noema.app", "com.android.systemui", "com.android.settings",
@@ -185,6 +210,46 @@ class CuaGesturePolicyTest {
             "com.example.bank.mobile", "com.chinamworld.main", "com.bankcomm.Bankcomm")) {
             assertFalse(packageName, CuaTargetPackagePolicy.allows("dev.noema.app", packageName))
         }
+    }
+
+    @Test fun namedGesturesRequireSeparateEndpointIdentityAndPublicSurface() {
+        val first = publicButton.copy(longClickable = true, canDrag = true, publicPixelBounds = box)
+        val second = candidate(listOf(1), "drop", NodeBounds(220, 12, 380, 100), "Target").copy(canDrop = true)
+        val safe = snapshot("n1" to first, "n2" to second).copy(coordinateWindowProven = true)
+        val press = CuaOperation.NodeGesture(CuaNodeGesture.LongPress, "n1")
+        val taps = CuaOperation.NodeGesture(CuaNodeGesture.DoubleTap, "n1")
+        val drag = CuaOperation.NodeGesture(CuaNodeGesture.DragDrop, "n1", "n2")
+        assertTrue(CuaGesturePolicy.evaluate(press, safe, emptyList()).nodeClick)
+        assertNotNull(CuaGesturePolicy.evaluate(taps, safe, emptyList()).gesture)
+        val checked = CuaGesturePolicy.evaluate(drag, safe, emptyList())
+        assertEquals(second, checked.destination)
+        assertEquals(CuaActionClass.Select, CuaGesturePolicy.evaluate(drag, safe, emptyList(), continuingDrag = true).effect)
+        assertFalse(checked.matches(checked.copy(destination = second.copy(fingerprint = "changed"))))
+        assertEquals(CuaActionClass.Handoff, CuaGesturePolicy.evaluate(drag, safe.copy(hasSensitiveContent = true), emptyList()).effect)
+        assertNull(CuaGesturePolicy.evaluate(taps, safe.copy(pixelOnlyMasks = setOf(box)), emptyList()).gesture)
+        assertEquals(CuaActionClass.Unknown, CuaGesturePolicy.evaluate(press, safe.copy(proofComplete = false), emptyList()).effect)
+        assertTrue(runCatching { CuaOperation.NodeGesture(CuaNodeGesture.DragDrop, "n1", "n1") }.isFailure)
+        assertTrue(runCatching { CuaOperation.NodeGesture(CuaNodeGesture.LongPress, "0,0") }.isFailure)
+        assertEquals(CuaActionClass.Handoff, CuaGesturePolicy.evaluate(CuaOperation.Recents, safe, emptyList()).effect)
+    }
+
+    @Test fun unavailableTextActionCanOnlyUseBoundApprovedOrdinaryEditor() {
+        val field = publicButton.copy(ordinaryField = true, canBindEditor = true, focused = true, editable = false,
+            resourceId = "sample.target:id/title", role = CuaNodeRole.Input, canIme = true)
+        val tree = snapshot("n1" to field)
+        val input = CuaOperation.InputText("n1", "ordinary note")
+        val edit = CuaGesturePolicy.evaluate(input, tree, emptyList())
+        assertTrue(edit.boundEditor)
+        assertEquals(CuaActionClass.Edit, edit.effect)
+        assertEquals(CuaActionClass.Handoff, CuaGesturePolicy.evaluate(input, snapshot("n1" to field.copy(canBindEditor = false)), emptyList()).effect)
+        assertEquals(CuaActionClass.Handoff, CuaGesturePolicy.evaluate(input, tree.copy(hasSensitiveContent = true), emptyList()).effect)
+        assertEquals(CuaActionClass.Send, CuaGesturePolicy.evaluate(CuaOperation.NodeGesture(CuaNodeGesture.ImeAction, "n1"), tree, emptyList()).effect)
+        val next = android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
+        assertEquals(next, navigationImeAction(CuaNodeGesture.ImeNext, next, 0, false))
+        assertNull(navigationImeAction(CuaNodeGesture.ImePrevious, next, 0, false))
+        assertNull(navigationImeAction(CuaNodeGesture.ImeNext, android.view.inputmethod.EditorInfo.IME_ACTION_SEND, 0, false))
+        assertNull(navigationImeAction(CuaNodeGesture.ImeNext, next, 1, true))
+        assertNull(navigationImeAction(CuaNodeGesture.ImeNext, android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH, 0, false))
     }
 
     private fun snapshot(vararg nodes: Pair<String, LocalWindow.Candidate>) = LocalWindow.Collection(

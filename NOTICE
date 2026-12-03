@@ -39,6 +39,13 @@ Licensed under the Apache License, Version 2.0. See LICENSE.
 Adapted ViewNode, ViewFinder and SmartFinder attribute matching and polling to
 Noema's redacted node snapshots in the Full CUA toolpack.
 
+Apache POI OOXML 5.4.1 (Apache Software Foundation)
+The Office module supplements poi-ooxml-lite with five compiled schema resources
+from the same release of poi-ooxml-full, used for editable notes, numbering and
+cell styles. The resources are distributed under Apache License 2.0 (see LICENSE).
+Source archive https://repo.maven.apache.org/maven2/org/apache/poi/poi-ooxml-full/5.4.1/poi-ooxml-full-5.4.1.jar
+SHA-512 0b047b1bff8c9a6337e4fd8943c17ee63f547a5f3640925b6b50a191a14b9a9d921589474c2c36d2de9aef46b9c765aa6e4e637e18b50dc5ae9780be97211760
+
 PptxGenJS (gitbrent/PptxGenJS)
 https://github.com/gitbrent/PptxGenJS/tree/3c9ec1b687c174952166f6a34b5e87ebf69fa469
 Adapted DrawingML shapes, masters, page numbers and native tables from

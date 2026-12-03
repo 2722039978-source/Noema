@@ -10,15 +10,16 @@ private const val BODY_BOTTOM = 6100
 private val milestone = Regex("""(?i)^\s*(?:(?:19|20)\d{2}(?!\d)|阶段\s*[一二三四五六七八九十\d]+|第[一二三四五六七八九十\d]+阶段|phase\s+\d+|Q[1-4]\b)""")
 private val timelineTitle = Regex("时间线|里程碑|阶段|路线图|timeline|roadmap", RegexOption.IGNORE_CASE)
 
-internal fun presentationSlide(page: OfficePage, index: Int, palette: OfficePalette): String = buildString {
+internal fun presentationSlide(page: OfficePage, index: Int, palette: OfficePalette, picture: OfficePng? = null): String = buildString {
     val layout = page.layout ?: when {
+        picture != null -> SlideLayout.Picture
         index == 0 -> SlideLayout.Cover
         timelineTitle.containsMatchIn(page.title) || page.rows.any { milestone.containsMatchIn(it.first()) } -> SlideLayout.Timeline
         page.rows.any { it.size >= 3 } || (page.rows.size > 8 && page.rows.all { it.size >= 2 }) -> SlideLayout.Table
         else -> SlideLayout.Cards
     }
     val isCover = layout == SlideLayout.Cover
-    append("""<p:sld xmlns:p="$PML" xmlns:a="$DRAW"><p:cSld name="$LAYOUT_NAME_PREFIX${page.layout?.wireName ?: "auto"}">""")
+    append("""<p:sld xmlns:p="$PML" xmlns:a="$DRAW" xmlns:r="$REL"><p:cSld name="$LAYOUT_NAME_PREFIX${page.layout?.wireName ?: "auto"}">""")
     append("<p:bg><p:bgPr>").append(solidFill(if (isCover) palette.dark else palette.paper))
     append("<a:effectLst/></p:bgPr></p:bg><p:spTree>").append(groupShape)
     with(SlideXml(this)) {
@@ -37,6 +38,15 @@ internal fun presentationSlide(page: OfficePage, index: Int, palette: OfficePale
                 SlideLayout.Timeline -> timeline(page.rows, body, palette)
                 SlideLayout.Split -> split(page.rows, body, palette)
                 SlideLayout.Table -> table(page.rows, body, palette)
+                SlideLayout.Picture -> {
+                    val left = body.copy(width = body.width / 2 - 200)
+                    val rowHeight = left.height / page.rows.size
+                    page.rows.forEachIndexed { row, values ->
+                        cells(row, values, left.copy(y = left.y + row * rowHeight, height = rowHeight), minOf(1750, rowHeight * 4), palette.ink)
+                    }
+                    picture(requireNotNull(picture), requireNotNull(page.image).alt,
+                        SlideBox(left.x + left.width + 400, top, left.width, body.height))
+                }
             }
         }
         fill("top-accent", SlideBox(0, 0, SLIDE_WIDTH, 46), if (isCover) palette.highlight else palette.accent)

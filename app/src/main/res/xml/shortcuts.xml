@@ -1,0 +1,8 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="new" android:shortcutShortLabel="@string/sys_new" android:icon="@drawable/ic_noema_foreground">
+        <intent android:action="dev.noema.app.shortcut.new" android:targetPackage="dev.noema.app" android:targetClass="dev.noema.app.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="private" android:shortcutShortLabel="@string/sys_private" android:icon="@drawable/ic_noema_foreground">
+        <intent android:action="dev.noema.app.shortcut.private" android:targetPackage="dev.noema.app" android:targetClass="dev.noema.app.MainActivity" />
+    </shortcut>
+</shortcuts>

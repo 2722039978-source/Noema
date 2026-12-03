@@ -1,0 +1,4 @@
+<resources>
+    <string name="full_profile_manual">Open manually · %1$s (%2$s)</string>
+    <string name="full_profile_unavailable">This app or profile is unavailable</string>
+</resources>

@@ -2,22 +2,22 @@ package dev.noema.agent
 
 import kotlinx.coroutines.CancellationException
 
-internal enum class RunDiagnostic(val reason: RunFailure, code: String, detail: String) {
-    RequestEncoding(RunFailure.Protocol, "REQUEST-ENCODE", "无法构造当前模型请求，请检查所选协议和附件"),
-    SourceValidation(RunFailure.Verification, "SOURCE-CHECK", "无法复核本轮数据来源或出站授权"),
-    CredentialRead(RunFailure.Provider, "CREDENTIAL-READ", "无法读取当前模型的本机凭据"),
-    StreamDecode(RunFailure.Protocol, "STREAM-DECODE", "无法解码模型响应流，请检查模型协议"),
-    StreamNetwork(RunFailure.Provider, "STREAM-NETWORK", "读取模型响应流时连接中断"),
-    LedgerRead(RunFailure.Verification, "LEDGER-READ", "无法读取本地轮次账本"),
-    LedgerWrite(RunFailure.Verification, "LEDGER-WRITE", "无法确认本地轮次账本已写入，请在审计中核对"),
-    ToolPrepare(RunFailure.Tool, "TOOL-PREPARE", "无法解析本轮工具的参数或目标"),
-    ToolAuthorization(RunFailure.Tool, "TOOL-AUTH", "无法复核本轮工具的本机执行权限"),
-    ToolResult(RunFailure.Verification, "TOOL-RESULT", "无法处理已登记的工具结果"),
-    Delivery(RunFailure.Verification, "DELIVERY-CHECK", "无法核验本轮交付回执"),
-    State(RunFailure.Verification, "RUN-STATE", "无法推进本轮状态"),
+internal enum class RunDiagnostic(val reason: RunFailure, code: String) {
+    RequestEncoding(RunFailure.Protocol, "REQUEST-ENCODE"),
+    SourceValidation(RunFailure.Verification, "SOURCE-CHECK"),
+    CredentialRead(RunFailure.Provider, "CREDENTIAL-READ"),
+    StreamDecode(RunFailure.Protocol, "STREAM-DECODE"),
+    StreamNetwork(RunFailure.Provider, "STREAM-NETWORK"),
+    LedgerRead(RunFailure.Verification, "LEDGER-READ"),
+    LedgerWrite(RunFailure.Verification, "LEDGER-WRITE"),
+    ToolPrepare(RunFailure.Tool, "TOOL-PREPARE"),
+    ToolAuthorization(RunFailure.Tool, "TOOL-AUTH"),
+    ToolResult(RunFailure.Verification, "TOOL-RESULT"),
+    Delivery(RunFailure.Verification, "DELIVERY-CHECK"),
+    State(RunFailure.Verification, "RUN-STATE"),
     ;
 
-    val message = "[$code] $detail"
+    val message = "[$code]"
     fun failed() = AgentTurnState.Failed(reason, message)
 }
 

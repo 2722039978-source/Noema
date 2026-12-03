@@ -42,6 +42,8 @@ data class WorkspaceTreeEntry(
 )
 data class ManagedWorkspaceWriteReceipt(val opId: String, val receiptRef: String, val sha256: String, val baseHash: String?)
 
+data class WorkspacePathChange(val opId: String, val before: String?, val after: String?, val path: String)
+
 /** Narrow upstream capability for the workspace toolpack. Writes require a live managed-workspace grant. */
 interface ToolWorkspaceAccess<out S : SessionScope> {
     val scope: S
@@ -51,6 +53,10 @@ interface ToolWorkspaceAccess<out S : SessionScope> {
         throw SecurityException("Workspace listing is unavailable in this session")
     suspend fun writeText(workspaceId: String, path: String, bytes: ByteArray, callId: String): ManagedWorkspaceWriteReceipt? =
         throw SecurityException("Workspace writing is unavailable in this session")
+    suspend fun managedRevision(file: WorkspaceFileRef): String? = null
+    suspend fun changeManagedPath(workspaceId: String, path: String, operation: String, destination: String?,
+        expectedSha256: String?, callId: String, expectedRevision: String? = null): List<WorkspacePathChange>? =
+        throw SecurityException("Managed path mutations are unavailable in this session")
     /** A null expected SHA means that the target must still be absent. */
     suspend fun writeTextIfUnchanged(
         workspaceId: String, path: String, bytes: ByteArray, callId: String, expectedSha256: String?,

@@ -58,14 +58,23 @@ data class WorkspaceArtifactParents(
     val modelInputs: List<String>,
 ) {
     init {
-        require(workspaceId.isNotBlank() && files.size <= 256)
+        require(workspaceId.isNotBlank() && files.size <= 1024)
         require(files.all { it.file.workspaceId == workspaceId })
         require(modelInputs.none(String::isBlank))
     }
 }
 
+data class LibraryFileRow(@androidx.room.Embedded val entry: ArtifactEntity, val taskTitle: String)
+
 @Dao
 interface ArtifactDao {
+    @Query("""SELECT artifact.*, conversation.title AS taskTitle FROM artifact JOIN turn ON turn.turnId = artifact.turnId
+        JOIN conversation ON conversation.conversationId = turn.conversationId WHERE artifact.galleryId IS NULL AND conversation.archivedAt IS NULL
+        ORDER BY artifact.createdAt DESC, artifact.artifactId""")
+    fun libraryFiles(): Flow<List<LibraryFileRow>>
+
+    @Query("DELETE FROM artifact WHERE artifactId = :id AND sha256 = :sha")
+    suspend fun removeFile(id: String, sha: String): Int
     @Insert suspend fun add(record: ArtifactEntity)
 
     @Query("SELECT * FROM artifact WHERE artifactId = :id")
@@ -86,11 +95,12 @@ class PersistentArtifactRepository(
     private val database: NoemaDatabase,
     private val verifyFormat: suspend (String, ByteArray) -> Boolean,
 ) : ArtifactWriter {
-    private val baseDirectory = context.applicationContext.filesDir
+    private val baseDirectory = database.privateFiles ?: context.applicationContext.filesDir
     private val dao = database.artifactDao()
     private val blobs = WorkspaceBlobs(baseDirectory, database.workspaceDao())
 
     fun recentFiles(): Flow<List<ArtifactEntity>> = dao.recentFiles()
+    fun libraryFiles(): Flow<List<LibraryFileRow>> = dao.libraryFiles()
 
     override suspend fun write(
         context: ToolExecutionContext<*>, name: String, mime: String, previewKind: PreviewKind, bytes: ByteArray,
@@ -103,6 +113,13 @@ class PersistentArtifactRepository(
         scope: SessionScope.Persistent, callId: String, name: String, mime: String,
         previewKind: PreviewKind, bytes: ByteArray, galleryId: String? = null, thumbnailId: String? = null,
         parents: WorkspaceArtifactParents? = null,
+    ): ArtifactEntity = database.fileTransaction {
+        writeRecord(scope, callId, name, mime, previewKind, bytes, galleryId, thumbnailId, parents)
+    }
+
+    private suspend fun writeRecord(
+        scope: SessionScope.Persistent, callId: String, name: String, mime: String,
+        previewKind: PreviewKind, bytes: ByteArray, galleryId: String?, thumbnailId: String?, parents: WorkspaceArtifactParents?,
     ): ArtifactEntity {
         if (!database.ownsPersistentTurn(scope)) throw SecurityException("Unregistered turn")
         require(callId.isNotBlank() && safeWorkspaceName(name) && Mime.matches(mime) && bytes.size <= maxBytes)
@@ -122,16 +139,26 @@ class PersistentArtifactRepository(
 
     suspend fun writeGallery(
         scope: SessionScope.Persistent, callId: String, galleryId: String, images: List<Pair<String, ByteArray>>,
+        parents: WorkspaceArtifactParents? = null,
     ): List<ArtifactEntity> {
         require(Uuid.matches(galleryId) && images.size in 1..8 && images.sumOf { it.second.size.toLong() } <= maxBytes)
-        return database.withTransaction {
+        return database.fileTransaction {
             images.map { (name, data) ->
-                writeOwned(scope, callId, name, "image/png", PreviewKind.Image, data, galleryId)
+                writeRecord(scope, callId, name, "image/png", PreviewKind.Image, data, galleryId, null, parents)
             }
         }
     }
 
     suspend fun open(artifactId: String): VerifiedArtifact? = dao.byId(artifactId)?.let { verified(it) }
+
+    suspend fun deletePrivateFile(id: String, expectedSha: String): Boolean {
+        val removed = database.withTransaction { dao.removeFile(id, expectedSha) == 1 }
+        if (removed) StorageGc(database).collect()
+        return removed
+    }
+
+    suspend fun openForTurn(artifactId: String, turnId: String): VerifiedArtifact? =
+        dao.byId(artifactId)?.takeIf { it.turnId == turnId }?.let { verified(it) }
 
     suspend fun galleryImage(galleryId: String, assetId: String, thumbnailId: String?): VerifiedArtifact? {
         val asset = dao.galleryAsset(galleryId, assetId) ?: return null
@@ -143,9 +170,9 @@ class PersistentArtifactRepository(
         return verified(thumbnail)
     }
 
-    suspend fun exportVerified(artifactId: String): Pair<File, String>? {
-        val artifact = open(artifactId) ?: return null
-        return withContext(Dispatchers.IO) {
+    suspend fun exportVerified(artifactId: String): Pair<File, String>? = database.fileTransaction {
+        val artifact = open(artifactId) ?: return@fileTransaction null
+        withContext(Dispatchers.IO) {
             val record = artifact.entry
             val directory = File(baseDirectory, "exports/verified/${record.artifactId}")
             if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) throw IOException("Export folder unavailable")

@@ -263,6 +263,8 @@ class ModelProfileActivationTest {
         (draft.prepareSave(editing) as ModelDraftValidation.Valid).profile
 
     private class InMemoryModelDao : ModelProfileDao() {
+        override suspend fun selectQuickRows(id: String?): Int = error("Outside this fixture")
+        override suspend fun quick(): ModelProfileEntity? = error("Outside this fixture")
         private val rows = MutableStateFlow(emptyMap<String, ModelProfileEntity>())
         var rejectActivation = false
 
@@ -280,22 +282,22 @@ class ModelProfileActivationTest {
         override suspend fun update(profile: ModelProfileEntity) {
             rows.value += profile.profileId to profile
         }
-        override suspend fun deleteIfCurrent(id: String, expectedRevision: String): Int {
+        override suspend fun deleteIfCurrentRows(id: String, expectedRevision: String): Int {
             if (rows.value[id]?.revision != expectedRevision) return 0
             rows.value -= id
             return 1
         }
-        override suspend fun select(id: String): Int {
+        override suspend fun selectRows(id: String): Int {
             if (find(id)?.enabled != true) return 0
             rows.value = rows.value.mapValues { (profileId, row) -> row.copy(selected = profileId == id) }
             return 1
         }
-        override suspend fun setEnabled(id: String, enabled: Boolean, revision: String): Int {
+        override suspend fun setEnabledRows(id: String, enabled: Boolean, revision: String): Int {
             val row = find(id)?.takeIf { it.enabled != enabled } ?: return 0
             update(row.copy(enabled = enabled, selected = enabled && row.selected, revision = revision, temporaryApproval = null))
             return 1
         }
-        override suspend fun setTemporaryApproval(id: String, expectedRevision: String, nextRevision: String, approval: String?): Int {
+        override suspend fun setTemporaryApprovalRows(id: String, expectedRevision: String, nextRevision: String, approval: String?): Int {
             val row = find(id)?.takeIf { it.enabled && it.revision == expectedRevision } ?: return 0
             update(row.copy(revision = nextRevision, temporaryApproval = approval))
             return 1

@@ -23,8 +23,9 @@ internal const val TASK_APPROVAL_NOTICE_ID = 6072
 internal object TaskNotifications {
     fun channel(context: Context): NotificationManager {
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel(TASK_NOTIFICATION_CHANNEL, "任务进度", NotificationManager.IMPORTANCE_LOW).apply {
-            description = "显示用户启动的任务进度、停止入口和待确认提醒"
+        val labels = context.inAppLocale()
+        manager.createNotificationChannel(NotificationChannel(TASK_NOTIFICATION_CHANNEL, labels.getString(R.string.notice_channel), NotificationManager.IMPORTANCE_LOW).apply {
+            description = labels.getString(R.string.notice_description)
             setShowBadge(false)
         })
         return manager
@@ -49,10 +50,12 @@ internal object TaskNotifications {
     }
 
     fun running(context: Context, notice: TaskForegroundNotice, actionsAvailable: Boolean): Notification {
+        val labels = context.inAppLocale()
         val copy = taskNoticeContent(notice)
+        val stage = labels.getString(copy.stage)
         val builder = basic(context)
-            .setContentTitle(copy.title)
-            .setContentText(copy.body)
+            .setContentTitle(labels.getString(copy.title))
+            .setContentText(if (copy.verified == 0) stage else labels.getString(R.string.notice_verified, stage, copy.verified))
             .setCategory(Notification.CATEGORY_PROGRESS)
             .setOngoing(true)
             .setProgress(copy.total, if (copy.indeterminate) 0 else copy.verified, copy.indeterminate)
@@ -62,14 +65,14 @@ internal object TaskNotifications {
         if (!notice.temporary) builder.setContentIntent(openApp(context, notice.leaseId))
         if (actionsAvailable) {
             builder.addAction(Notification.Action.Builder(
-                null, "停止", TaskNoticeIntents.stop(context, notice.leaseId),
+                null, labels.getString(R.string.notice_stop), TaskNoticeIntents.stop(context, notice.leaseId),
             ).build())
             val nonce = notice.replyNonce?.takeIf(TaskNoticeIntents::validToken)
             if (!notice.temporary && notice.epoch >= 0 && nonce != null) {
                 val quickReply = Notification.Action.Builder(
-                    null, "追加输入", TaskNoticeIntents.reply(context, notice.leaseId, notice.epoch, nonce),
+                    null, labels.getString(R.string.notice_steer), TaskNoticeIntents.reply(context, notice.leaseId, notice.epoch, nonce),
                 ).setAllowGeneratedReplies(false)
-                    .addRemoteInput(RemoteInput.Builder(TASK_REPLY_KEY).setLabel("输入新的任务消息").build())
+                    .addRemoteInput(RemoteInput.Builder(TASK_REPLY_KEY).setLabel(labels.getString(R.string.notice_message)).build())
                 if (Build.VERSION.SDK_INT >= 28) quickReply.setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
                 if (Build.VERSION.SDK_INT >= 31) quickReply.setAuthenticationRequired(true)
                 builder.addAction(quickReply.build())
@@ -79,8 +82,8 @@ internal object TaskNotifications {
     }
 
     fun awaitingApproval(context: Context, leaseId: String): Notification = basic(context)
-        .setContentTitle("Noema 等待确认")
-        .setContentText("返回 Noema 查看待确认事项")
+        .setContentTitle(context.inAppLocale().getString(R.string.notice_pending))
+        .setContentText(context.inAppLocale().getString(R.string.ui_return_to_noema_to_review_pending_approvals))
         .setAutoCancel(true)
         .setContentIntent(openApp(context, leaseId))
         .build()

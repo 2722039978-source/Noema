@@ -261,13 +261,24 @@ class ConversationCuaEndToEndTest {
 
     private suspend fun awaitTurn(runtime: ConversationRuntime, id: String, count: Int): ConversationTurn =
         withTimeout(15_000) {
-            requireNotNull(runtime.state.first { it.conversation(id)?.let { c -> c.turns.size == count && !c.busy } == true }
-                .conversation(id)).turns.last()
+            val approved = mutableSetOf<String>()
+            requireNotNull(runtime.state.first { state ->
+                val conversation = state.conversation(id) ?: return@first false
+                if (conversation.turns.size != count) return@first false
+                val turn = conversation.turns.last()
+                val ask = turn.state as? AgentTurnState.AwaitingApproval
+                if (ask != null && approved.add(ask.challenge.id)) {
+                    assertEquals(turn.registeredTurn, ask.challenge.request.scope.turn)
+                    assertTrue(runtime.resolveLocalApproval(id, ask.challenge.id, approved = true))
+                }
+                !conversation.busy
+            }.conversation(id)).turns.last()
         }
 
     private class SimulatedDevice(
         private val protectedAction: CuaActionClass? = null, val calculator: Boolean = false,
     ) : CuaSkillHost {
+        override val strings = fullTestStrings()
         @Volatile var phase = CuaPhase.Observing
         var firstModel: ModelProfile? = null
         var currentModel: ModelProfile? = null

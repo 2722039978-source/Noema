@@ -1,0 +1,39 @@
+<resources>
+    <string name="workspace_tool_file_inaccessible">This file is inaccessible</string>
+    <string name="workspace_tool_empty_file">The file is empty</string>
+    <string name="workspace_tool_continue_read">To continue reading, pass offset=%1$d</string>
+    <string name="workspace_tool_binary_read">Read the binary file</string>
+    <string name="workspace_tool_file_readback_failed">Could not verify the saved file</string>
+    <string name="workspace_tool_temporary_list_denied">Temporary chats cannot list workspace files</string>
+    <string name="workspace_tool_listing_name">Workspace files.json</string>
+    <string name="workspace_tool_listing_failed">Could not verify the saved workspace listing</string>
+    <string name="workspace_tool_temporary_write_denied">Temporary chats cannot write to the workspace</string>
+    <string name="workspace_tool_write_conflict">The file changed or its path conflicts with a directory. Read it again before writing.</string>
+    <string name="workspace_tool_unverified_write">The write receipt could not be verified. Check the turn audit.</string>
+    <string name="workspace_tool_write_verified">Wrote and verified %1$s (size in bytes: %2$d). You can undo this in the workspace or turn audit.</string>
+    <string name="workspace_tool_write_summary">%1$s: write verified</string>
+    <string name="workspace_tool_continue_search">To continue searching, pass fileOffset=%1$d, lineOffset=%2$d.</string>
+    <string name="workspace_tool_search_stats">Text files searched: %1$d. Matches: %2$d.</string>
+    <string name="workspace_tool_search_skipped">Files unavailable as text: %1$d.</string>
+    <string name="workspace_tool_search_name">Workspace search.txt</string>
+    <string name="workspace_tool_search_failed">Could not verify the saved search results</string>
+    <string name="workspace_tool_draft_failed">Could not verify the saved draft</string>
+    <string name="workspace_tool_draft_staged">Draft saved. Confirm on this device to publish it.</string>
+    <string name="workspace_tool_stale_skill">This skill revision is no longer current</string>
+    <string name="workspace_tool_workspace_missing">This conversation has no selected workspace</string>
+    <string name="workspace_tool_access_denied">Access to this workspace item was denied</string>
+    <string name="workspace_tool_limit_exceeded">The file exceeds the read or draft size limit</string>
+    <string name="workspace_tool_file_unreadable">The workspace file cannot be read right now</string>
+    <string name="workspace_tool_invalid_arguments">Invalid workspace arguments</string>
+    <string name="workspace_tool_file_changed">The file changed. Read it again.</string>
+    <string name="workspace_tool_edited_draft_unverified">Could not verify the edited draft</string>
+    <string name="workspace_tool_edits_staged">Edits saved as a draft.</string>
+    <string name="workspace_tool_path_conflict">The target conflicts with an existing item or the original changed. Check the workspace again.</string>
+    <string name="workspace_tool_paths_verified">Verified %1$s</string>
+    <string name="workspace_tool_file_unavailable">File unavailable</string>
+    <string name="workspace_tool_version_changed">The file version changed</string>
+    <string name="workspace_tool_properties_name">File properties.json</string>
+    <string name="workspace_tool_properties_unverified">Could not verify the file properties receipt</string>
+    <string name="workspace_tool_workspace_target">Workspace %1$s</string>
+    <string name="workspace_tool_unnamed_artifact">Workspace artifact</string>
+</resources>

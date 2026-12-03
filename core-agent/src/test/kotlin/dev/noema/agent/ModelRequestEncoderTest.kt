@@ -157,7 +157,7 @@ class ModelRequestEncoderTest {
         val messages = wire(draft(LlmProtocol.DeepSeekChat, reasoning, compacted, secondRef))
             .getValue("messages").jsonArray
 
-        assertEquals(JsonPrimitive("still active"), messages[2].jsonObject["reasoning_content"])
+        assertEquals(JsonPrimitive("still active"), messages.single { it.jsonObject["role"] == JsonPrimitive("assistant") }.jsonObject["reasoning_content"])
         val changed = compacted.toMutableList().apply { this[2] = assistant(newest.copy(callId = "tampered")) }
         assertThrows(ModelContinuationException::class.java) {
             wire(draft(LlmProtocol.DeepSeekChat, reasoning, changed, secondRef))
@@ -256,6 +256,67 @@ class ModelRequestEncoderTest {
         assertEquals(setOf("user", "original", "schema"), draft.requiredSourceRefs)
     }
 
+    @Test fun audioIsNativeToGeminiAndRejectedOnChatProtocols() {
+        val audio = ModelAttachment("recording", "audio/wav", setOf("user-audio"))
+        val messages = listOf(input.copy(attachments = listOf(audio)))
+        val bytes = ModelRequestEncoder { _, _ -> byteArrayOf(1, 2, 3) }
+        val body = wire(draft(LlmProtocol.GeminiGenerateContent, EffectiveReasoning.EndpointDefault, messages), bytes)
+        val parts = body.getValue("contents").jsonArray.single().jsonObject.getValue("parts").jsonArray
+        val data = parts.last().jsonObject.getValue("inlineData").jsonObject
+        assertEquals(JsonPrimitive("audio/wav"), data["mimeType"])
+        assertEquals(JsonPrimitive("AQID"), data["data"])
+        assertThrows(IllegalArgumentException::class.java) {
+            wire(draft(LlmProtocol.OpenAiChat, EffectiveReasoning.EndpointDefault, messages), bytes)
+        }
+    }
+
+    @Test fun geminiUsesNativePartsAndNativeToolSchema() {
+        val pdf = ModelAttachment("doc", "application/pdf", setOf("pdf"))
+        val model = draft(LlmProtocol.GeminiGenerateContent, EffectiveReasoning.GeminiThinking(500),
+            listOf(input.copy(attachments = listOf(pdf))))
+        val body = wire(model, ModelRequestEncoder { _, _ -> byteArrayOf(1, 2, 3) })
+        assertEquals(JsonPrimitive(500), body["generationConfig"]!!.jsonObject["thinkingConfig"]!!.jsonObject["thinkingBudget"])
+        val contents = body["contents"]!!.jsonArray.single().jsonObject["parts"]!!.jsonArray
+        assertEquals(JsonPrimitive("application/pdf"), contents.last().jsonObject["inlineData"]!!.jsonObject["mimeType"])
+        assertTrue("functionDeclarations" in body["tools"]!!.jsonArray.single().jsonObject)
+        assertFalse("model" in body)
+    }
+
+    @Test fun anthropicPauseRefRoundTripsExactOrderedBlocksAndRejectsAnotherTurn() {
+        val initial = draft(LlmProtocol.AnthropicMessages, EffectiveReasoning.EndpointDefault)
+        val blocks = Json.parseToJsonElement("""[{"type":"text","text":"partial"},{"type":"web_search_tool_result","tool_use_id":"server1","content":[]}]""").jsonArray
+        val ref = requireNotNull(encoder.retainContinuation(initial.granted(), blocks, emptyList()))
+        val paused = ModelMessage.Assistant(null, emptyList(), input.sourceRefs, pauseRef = ref.ref)
+        val resumed = draft(LlmProtocol.AnthropicMessages, initial.effective, listOf(input, paused), ref)
+        assertEquals(blocks, wire(resumed)["messages"]!!.jsonArray.last().jsonObject["content"])
+        assertThrows(ModelContinuationException::class.java) {
+            wire(draft(LlmProtocol.AnthropicMessages, initial.effective, listOf(input, paused.copy(pauseRef = "other")), ref))
+        }
+    }
+
+    @Test fun azureAuthenticationAndStreamOptionsFollowTheSelectedApiVersion() {
+        val base = draft(LlmProtocol.OpenAiChat, EffectiveReasoning.EndpointDefault)
+        for ((host, version, options) in listOf(Triple("a.openai.azure.com", "2024-06-01", false),
+                Triple("a.openai.azure.com", "2024-10-21", true), Triple("a.example", "", true))) {
+            val url = "https://$host/openai/deployments/chat/chat/completions" +
+                (if (version.isEmpty()) "" else "?api-version=$version")
+            val profile = base.profile.copy(endpoint = URI(url))
+            val request = ModelRequestDraft("request", scope, profile, base.requested, base.effective, base.maxOutputTokens,
+                base.messages, base.tools, base.protocolSessionId)
+            assertEquals(options, "stream_options" in wire(request))
+            val headers = okhttp3.Request.Builder().url(url).modelAuthentication(profile, "test").build().headers
+            assertEquals("test".takeIf { version.isNotEmpty() }, headers["api-key"])
+            assertEquals("Bearer test".takeIf { version.isEmpty() }, headers["Authorization"])
+        }
+    }
+
+    @Test fun compatibleChatCanCompactOldReasoningAfterANewUserTurn() {
+        val first = draft(LlmProtocol.OpenAiChat, EffectiveReasoning.EndpointDefault)
+        val ref = requireNotNull(encoder.retainContinuation(first.granted(), JsonArray(listOf(JsonPrimitive("old-private"))), listOf(call)))
+        val next = draft(LlmProtocol.OpenAiChat, first.effective, listOf(input.copy(text = "new user")), ref)
+        assertFalse(wire(next).toString().contains("old-private"))
+    }
+
     private fun draft(
         protocol: LlmProtocol,
         effective: EffectiveReasoning,
@@ -263,6 +324,7 @@ class ModelRequestEncoderTest {
         continuation: ContinuationRef? = null,
     ): ModelRequestDraft {
         val endpoint = when (protocol) {
+            LlmProtocol.GeminiGenerateContent -> "https://generativelanguage.googleapis.com/v1beta/models/model:streamGenerateContent?alt=sse"
             LlmProtocol.OpenAiResponses -> "https://api.openai.com/v1/responses"
             LlmProtocol.OpenAiChat -> "https://api.openai.com/v1/chat/completions"
             LlmProtocol.DeepSeekChat -> "https://api.deepseek.com/chat/completions"

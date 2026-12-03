@@ -34,8 +34,11 @@ class ModelProfileDaoTest {
                 assertTrue(database.sessionDao().recent(1, 0).isEmpty())
             }
             val before = file.readBytes()
+            val sidecars = listOf("-wal", "-shm").map { java.io.File(file.path + it) }
+            val existing = sidecars.map { it.exists() }
             assertEquals("consent", reader.enabled().single().temporaryApproval)
             assertTrue(before.contentEquals(file.readBytes()))
+            assertEquals(existing, sidecars.map { it.exists() })
             withDatabase(context, name) { database ->
                 val dao = database.modelProfileDao()
                 assertEquals(1, dao.setTemporaryApproval(row.profileId, row.revision, "revoked", null))
@@ -48,6 +51,46 @@ class ModelProfileDaoTest {
         } finally {
             context.deleteDatabase(name)
         }
+    }
+
+    @Test fun coldLegacyWalWithoutPublishedProfilesRemainsUnopened() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "legacy-wal-" + UUID.randomUUID() + ".db"
+        val file = context.getDatabasePath(name)
+        try {
+            android.database.sqlite.SQLiteDatabase.openDatabase(file.path, null,
+                android.database.sqlite.SQLiteDatabase.CREATE_IF_NECESSARY or
+                    android.database.sqlite.SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING).use { db ->
+                db.execSQL("CREATE TABLE legacy_history(id INTEGER PRIMARY KEY)")
+                db.execSQL("INSERT INTO legacy_history VALUES(1)")
+            }
+            val before = file.readBytes()
+            assertEquals(2, before[18].toInt())
+            val sidecars = listOf("-wal", "-shm", ".profiles").map { java.io.File(file.path + it) }
+            val previous = sidecars.map { if (it.exists()) it.readBytes().toList() else null }
+            assertTrue(ReadOnlyModelProfiles(context, name).enabled().isEmpty())
+            assertTrue(before.contentEquals(file.readBytes()))
+            assertEquals(previous, sidecars.map { if (it.exists()) it.readBytes().toList() else null })
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun missingModelTableInLegacyRollbackDatabaseIsReadWithoutMutation() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "legacy-private-models-" + UUID.randomUUID() + ".db"
+        val file = context.getDatabasePath(name)
+        try {
+            android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+                db.rawQuery("PRAGMA journal_mode=DELETE", null).use { result ->
+                    assertTrue(result.moveToFirst())
+                    assertEquals("delete", result.getString(0))
+                }
+                db.execSQL("CREATE TABLE legacy_history(id INTEGER PRIMARY KEY)")
+            }
+            val before = file.readBytes()
+            assertTrue(ReadOnlyModelProfiles(context, name).enabled().isEmpty())
+            assertTrue(before.contentEquals(file.readBytes()))
+            for (suffix in listOf("-wal", "-shm", ".profiles")) assertFalse(java.io.File(file.path + suffix).exists())
+        } finally { context.deleteDatabase(name) }
     }
 
     @Test

@@ -1,0 +1,10 @@
+<resources>
+    <string name="office_temporary_denied">临时对话不可调用 Office 交付</string>
+    <string name="office_revision_changed">Office 技能修订不匹配</string>
+    <string name="office_invalid_arguments">Office 文稿参数不可用</string>
+    <string name="office_runtime_unavailable">当前 Office 运行组件加载失败</string>
+    <string name="office_generation_failed">Office 文稿生成或结构核验失败</string>
+    <string name="office_readback_failed">Office 草稿写后回读失败</string>
+    <string name="office_readback_mismatch">Office 草稿与回读结果不一致</string>
+    <string name="office_sections_verified">%1$s 已重新打开核验，包含 %2$d 个部分。</string>
+</resources>

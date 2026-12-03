@@ -38,6 +38,7 @@ mkdir -p /target/workspace /target/usr/libexec /target/etc/dropbear
 cp /noema/noema-guest /target/etc/init.d/noema-guest
 cp /noema/noema-net /target/usr/libexec/noema-net
 cp /noema/noema-dhcp /target/usr/libexec/noema-dhcp
+cp /noema/noema-preview.py /target/usr/libexec/noema-preview.py
 cp /noema/noema-authorized-key.py /target/usr/libexec/noema-authorized-key.py
 chmod 0755 /target/etc/init.d/noema-guest /target/usr/libexec/noema-*
 chmod 0700 /target/etc/dropbear

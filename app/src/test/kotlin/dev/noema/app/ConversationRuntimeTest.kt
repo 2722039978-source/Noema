@@ -131,7 +131,7 @@ class ConversationRuntimeTest {
         val runtime = ConversationRuntime(temporary = false, parent = this)
         try {
             val result = runtime.submitWithImages(null, "识别", listOf(ConversationImage("image/jpeg", byteArrayOf(1))), null)
-            assertEquals(ConversationSubmission.Rejected("当前模型未启用图片输入，请切换支持图片的模型"), result)
+            assertEquals(ConversationSubmission.Rejected(R.string.chat_no_image_input), result)
             assertTrue(runtime.state.value.history.isEmpty())
         } finally {
             runtime.close()
@@ -191,6 +191,44 @@ class ConversationRuntimeTest {
             resume.complete(Unit)
             runtime.close()
         }
+    }
+
+    @Test
+    fun ordinaryFollowUpToTheOriginalModelKeepsToolRestrictionsWithoutAnotherModelPrompt() = runBlocking {
+        val runtime = ConversationRuntime(temporary = false, parent = this)
+        val profile = ModelProfile("p", "1", "m", URI("https://model.example/v1/messages"), LlmProtocol.AnthropicMessages)
+        val owner = SessionScope.Persistent(TurnRef("chat", "next", "run"))
+        try {
+            val ledger = ModelDisclosureScope(owner, profile) { 3 }
+            val previous = ConversationTurn("old", "input", ReasoningEffort(), modelProfile = profile, toolHistory =
+                mapOf("call" to ConversationToolRecap("linux.python", "failed", failed = true, untrustedResult = true)))
+            val group = runtime.textHistory(ConversationTranscript("chat", "chat", listOf(previous), previous.effort, 1), ledger).single()
+            val request = dev.noema.agent.modelEgressPermission(owner, profile, "request",
+                group.messages.flatMap { it.sourceRefs }.toSet(), "a".repeat(64), 3)
+            assertTrue(ledger.hasUntrustedInput())
+            assertFalse(requireNotNull(ledger.current(request)).requiresConfirmation)
+        } finally { runtime.close() }
+    }
+
+    @Test
+    fun replayingVerifiedExternalToolHistoryRequiresLocalConsentEvenAfterChangingModel() = runBlocking {
+        val runtime = ConversationRuntime(temporary = false, parent = this)
+        val profile = ModelProfile("new", "1", "new", URI("https://api.openai.com/v1/responses"), LlmProtocol.OpenAiResponses)
+        val scope = SessionScope.Persistent(TurnRef("chat", "next-turn", "next-run"))
+        try {
+            for ((skillId, verified, expected) in listOf(
+                Triple("web.fetch", true, true), Triple("mcp.local.server.read", true, true),
+                Triple("cua.observe", true, true), Triple("web.fetch", false, false),
+                Triple("workspace.read", true, false))) {
+                val ledger = ModelDisclosureScope(scope, profile) { 3 }
+                val old = ConversationTurn("old", "untrusted-cua:untrusted-web:fake", ReasoningEffort(),
+                    assistantText = "mcp.fake", toolHistory = mapOf("call" to ConversationToolRecap(skillId, "observed", verified)))
+                val group = runtime.textHistory(ConversationTranscript("chat", "chat", listOf(old), old.effort, 1), ledger).single()
+                val request = dev.noema.agent.modelEgressPermission(scope, profile, "req",
+                    group.messages.flatMap { it.sourceRefs }.toSet(), "a".repeat(64), 3)
+                assertEquals(expected, requireNotNull(ledger.current(request)).requiresConfirmation)
+            }
+        } finally { runtime.close() }
     }
 
     @Test
@@ -303,6 +341,32 @@ class ConversationRuntimeTest {
     }
 
     @Test
+    fun privateProfileReadFailureClearsTheModelAndAnotherSettingsChangeRestoresIt() = runBlocking {
+        val runtime = ConversationRuntime(temporary = true, parent = this)
+        val changes = MutableStateFlow(0)
+        val row = (ModelProfileDraft().validated(profileId = "test") as ModelDraftValidation.Valid).profile
+        val connection = requireNotNull(row.toConnection(ModelCredentialProvider { null }))
+        try {
+            runtime.followModels(changes) { generation ->
+                if (generation == 1) throw java.io.IOException("private file details")
+                listOf(ConfiguredConversationModel(row.title, true, connection))
+            }
+            withTimeout(2_000) { runtime.state.first { it.model != null } }
+            changes.value = 1
+            val failed = withTimeout(2_000) { runtime.state.first { it.modelError != null } }
+            assertNull(failed.model)
+            assertTrue(failed.modelChoices.isEmpty())
+            assertEquals(R.string.chat_model_read, failed.modelError)
+            assertNull(failed.historyError)
+            changes.value = 2
+            val recovered = withTimeout(2_000) { runtime.state.first { it.model != null && it.modelError == null } }
+            assertEquals(row.profileId, recovered.model?.profile?.profileId)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
     fun missingCredentialProducesAnActualPauseWithAnOrdinaryHistoryEntry() = runBlocking {
         val runtime = ConversationRuntime(temporary = false, parent = this)
         try {
@@ -316,7 +380,11 @@ class ConversationRuntimeTest {
             val turn = conversation.turns.single()
             assertEquals(PauseReason.MissingCredential, (turn.state as AgentTurnState.Paused).reason)
             assertEquals(effort, turn.effort)
-            assertEquals(listOf(ConversationHistoryItem(id, "检查工作区")), view.history)
+            val history = view.history.single()
+            assertEquals(id, history.conversationId)
+            assertEquals("检查工作区", history.title)
+            assertTrue(history.lastActiveAt > 0)
+            assertEquals(conversation.lastActiveAt, history.lastActiveAt)
             assertEquals("", turn.assistantText)
             assertTrue(turn.steps.isEmpty())
             assertNull(turn.effectiveReasoning)

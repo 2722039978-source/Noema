@@ -1,0 +1,46 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="detail_image">图像</string>
+    <string name="detail_image_preview">大图预览</string>
+    <string name="detail_close_image">关闭大图</string>
+    <string name="detail_back">返回</string>
+    <string name="detail_attachment">待发送图片 %1$d</string>
+    <string name="detail_remove_attachment">移除图片 %1$d</string>
+    <string name="detail_crop_image">裁切图片 %1$d</string>
+    <string name="detail_preview_image">预览图片 %1$d</string>
+    <string name="detail_more_actions_for">%1$s的更多操作</string>
+    <string name="detail_delete_its_messages_runs_and_workspace_undo_reco">删除「%1$s」及其消息和运行记录。正在执行的任务会先停止。本轮工作区修改的撤销记录也会清除。</string>
+    <string name="detail_remove_an_image_first_the_limit_is_per_turn">每轮最多 %1$d 张图片，请先移除一张</string>
+    <string name="detail_choose_up_to_images_per_turn">每轮最多 %1$d 张图片，请减少选图数量</string>
+    <string name="detail_choose_up_to_attachments_per_turn">每轮最多 %1$d 个附件</string>
+    <string name="detail_software_storage_has_weaker_protection_than_tee">软件级密钥保护弱于 TEE 或 StrongBox。确认后，Noema 会将加密后的 %1$s 保存在本机，并显示降级状态。</string>
+    <string name="detail_enable">启用 %1$s</string>
+    <string name="detail_discovered_tools">已发现工具 · %1$d</string>
+    <string name="detail_remove_the_local_configuration_for_and_stop_disc">移除 %1$s 的本机连接配置，停止发现和调用其工具。</string>
+    <string name="detail_unable_to_update_memory_check_the_block_and_text">无法更新记忆区块，请检查区块是否存在和输入长度。</string>
+    <string name="detail_characters">%1$d 字符 · %2$s</string>
+    <string name="detail_use">使用%1$s</string>
+    <string name="detail_delete_from_this_device">将从本机删除「%1$s」。</string>
+    <string name="detail_remove_and_its_local_api_key">将移除 %1$s 和此配置的本机 API Key。</string>
+    <string name="detail_unable_to_remove_the_model">无法删除模型配置 · %1$s</string>
+    <string name="detail_context_maximum_output_tokens">上下文 %1$d · 输出上限 %2$d tokens</string>
+    <string name="detail_unable_to_save_the_model">无法保存模型配置 · %1$s</string>
+    <string name="detail_model_configuration">%1$s 模型配置</string>
+    <string name="detail_tools_reasoning">%1$s · 工具调用 · 推理</string>
+    <string name="detail_provider_limits_context_output_tokens">官方上限 %1$d 上下文 · %2$d 输出 token</string>
+    <string name="detail_expanded">已展开</string>
+    <string name="detail_collapsed">已收起</string>
+    <string name="detail_connected_ms">连接成功 · %1$d ms</string>
+    <string name="detail_provider_retention_policy_applies">%1$s · 服务端保留按该服务政策</string>
+    <string name="detail_model_settings">模型设置</string>
+    <string name="detail_configure_model">配置模型</string>
+    <string name="detail_valid_until">有效至 %1$s</string>
+    <string name="detail_copied">已复制</string>
+    <string name="detail_copy">复制</string>
+    <string name="detail_bytes">%1$d 字节</string>
+    <string name="detail_show_more_lines">再显示 %1$d 行</string>
+    <string name="detail_undo_file_changes_items">撤销本轮文件 · %1$d 项</string>
+    <string name="detail_before">修改前 %1$s</string>
+    <string name="detail_verified">核验后 %1$s</string>
+    <string name="detail_bytes_db875a">%1$d 字节 · %2$s</string>
+</resources>

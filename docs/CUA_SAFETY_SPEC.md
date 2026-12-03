@@ -36,13 +36,14 @@ L2-1 从当前 APK 的可见 Activity 引导悬浮窗、通知与无障碍授权
 
 1. 先按会话中的 Android 用户/配置文件、包名、窗口 ID、显示器、锁屏与任务范围选窗口。禁止观察银行、密码管理器、通知栏、系统权限对话框、Noema 自身及悬浮窗。`TYPE_INPUT_METHOD` 窗口本身始终跳过。输入法出现时可以观察仍然可见的目标应用，屏幕手势继续按实际遮挡复核。
 2. 先读取用于分类的元数据，如密码标志、输入类型、资源 ID、系统敏感标志和控件状态。`isPassword`、API 34+ 的 `isAccessibilityDataSensitive`、密码/PIN/验证码/卡号/CVV/私钥等敏感输入以及无法判定安全的控件，均在访问公开字段之前裁掉整枝。普通编辑框可提供角色、边界、安全提示和编辑能力，已填内容留在目标应用。占位符只保留类别。
+   数字编辑框只放行数量、年份、邮编等明确低风险资源 ID，电话输入、分格验证码和未知数字用途先裁整枝。地址栏输入须展示完整 HTTP(S) URL，由本机用户逐次确认。
 3. 按可见性和公开语义识别按钮、文本、编辑框和滚动容器，适用于公开语义可识别的原生与自定义控件，包括 Compose、WebView 和 Flutter。事件原文、通知、选区、extras、paneTitle、stateDescription 等不进入快照。容器聚合标签及敏感分支附近的可疑回显按本地裁剪规则抑制。
 4. 脱敏快照提供本地 `snapshotId`、窗口版本、当前帧内短编号、角色、受限的公开文本/描述、可点击/滚动/编辑状态和屏幕像素边界。每帧最多 120 个快照节点，单标签最多 80 个码点，深度与工具返回长度也有上限。截断可见。原始节点对象按 API 版本释放。节点文案按数据处理。
 5. L4-3 审计只显示脱敏树、丢弃类型和数量、目标应用、时间与决定。普通历史可以留允许的摘要，不得持久化可重放句柄。外发脱敏树或关键帧须给出具体模型 origin 和数据类型，获得本次范围授权。原始树不离开 full 的 CUA 采集边界。 [AccessibilityNodeInfo](https://developer.android.com/reference/android/view/accessibility/AccessibilityNodeInfo)
 
 ## 3. 截屏与旧版 Debug 投屏
 
-Full 在 Android 11+ 用 `AccessibilityService.takeScreenshot` 采集默认显示器。采集前后核对目标窗口、当前授权和画面遮蔽范围。屏幕敏感输入、受保护包或系统安全页交给用户。Android 11–13 的完整目标窗口画面需要通过窗口归属和节点树复核。系统栏、输入法、悬浮窗、未知区域及可编辑输入值保留遮蔽。Android 14+ 可能从服务可见的树里移除敏感节点，画面仅保留已核验的公开控件区域。可安全使用的画面转为长边不超过 1080 px、最多 180,000 字节的 JPEG。截屏请求至少间隔 1,100 ms，遇到系统节流会短暂等待再试。API 26–29 提供节点树。JPEG 仅在当前轮内存中保留最新一帧。 [Android 截屏接口](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshot(int,%20java.util.concurrent.Executor,%20android.accessibilityservice.AccessibilityService.TakeScreenshotCallback)) · [Android 节点敏感性](https://developer.android.com/reference/androidx/core/view/accessibility/AccessibilityNodeInfoCompat#setAccessibilityDataSensitive(boolean))
+Full 在 Android 11+ 用 `AccessibilityService.takeScreenshot` 采集默认显示器。采集前后核对目标窗口、当前授权和画面遮蔽范围。敏感内容、受保护包或人工终步页面均禁止截屏。普通 TextView 标题及可点击容器的本地描述参与支付、转账、授敏权和销户终步判断；容器描述不进入快照。Android 11–13 的完整目标窗口画面需要通过窗口归属和节点树复核。系统栏、输入法、悬浮窗、未知区域及可编辑输入值保留遮蔽。Android 14+ 可能从服务可见的树里移除敏感节点，画面仅保留已核验的公开控件区域。可安全使用的画面转为长边不超过 1080 px、最多 180,000 字节的 JPEG。截屏请求至少间隔 1,100 ms，遇到系统节流会短暂等待再试。API 26–29 提供节点树。JPEG 仅在当前轮内存中保留最新一帧。 [Android 截屏接口](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshot(int,%20java.util.concurrent.Executor,%20android.accessibilityservice.AccessibilityService.TakeScreenshotCallback)) · [Android 节点敏感性](https://developer.android.com/reference/androidx/core/view/accessibility/AccessibilityNodeInfoCompat#setAccessibilityDataSensitive(boolean))
 
 1. 只有可调试的 full 宿主、精确的 `dev.noema.cua.test` 模板包和一致的签名同时成立时，L2-1 才展示旧版单帧投屏入口。创建系统同意 Intent、处理同意结果和创建 VirtualDisplay 前均复核模板和当前会话。resultData 和令牌一次性驻内存。
 2. 用户同意后启动同 APK 独立的可见前台服务，先 startForeground 并指定可用平台上的 mediaProjection 类型，再 getMediaProjection、registerCallback，最后创建一次 VirtualDisplay。Manifest 声明 FOREGROUND_SERVICE、服务类型及 API 34+ 的 FOREGROUND_SERVICE_MEDIA_PROJECTION。目标 36 不从开机广播启动。Android 14+ 每次新的捕获会话重新取得同意，每个实例只建一次 VirtualDisplay。 [MediaProjection 生命周期](https://developer.android.com/media/grow/media-projection) · [FGS 类型前置条件](https://developer.android.com/develop/background-work/services/fgs/service-types)
@@ -59,6 +60,9 @@ L3-★ 是系统级 TYPE_APPLICATION_OVERLAY（26+）。用户从 L2-1 触发，
 - 服务在主线程为 ComposeView 显式提供 ViewTreeLifecycleOwner、ViewTreeSavedStateRegistryOwner 和需要时的 ViewTreeViewModelStoreOwner。先 attach/restore 空状态，再推进到 STARTED/RESUMED 并 setContent。主应用 Activity 不作为 owner。设置 detach/owner 销毁时 dispose 的策略。移除时关闭手势、removeView、disposeComposition、销毁 owner、清空 ViewModelStore。重复停止不得泄漏 window token。
 - 限定窗口真实尺寸与触摸区域，只在把手、动作按钮内收触摸。默认 FLAG_NOT_FOCUSABLE，禁止全屏透明遮罩/跨应用透传技巧。悬浮窗不盖系统授权/支付确认页。拖动只改位置，用 WindowMetrics 或旧版可用显示区域计算边界，避让状态栏、导航栏和切口，旋转后重算。红色停止键在展开、折叠、减弱动态效果和大字体模式均可见可点。
 - 活动悬浮窗显示当前步骤、返回 Noema 和红色急停。用户可回 Noema 查看答复、提交同一对话的下一轮。人工接管时由用户在目标界面完成。系统禁止覆盖目标、锁屏、撤权、停止入口失效或 OEM 回收时，停止跨应用动作。
+
+- 已绑定会话的控制窗可收起、展开、显示已分发的步骤序号。暂停使旧快照与审批失效。已分发的单步先收取回执，恢复后重新观察目标。
+- 需要批准的具名动作只在 API 29+ 可信悬浮窗等待 30 秒。按钮只收取真实非虚拟触屏单指的未遮挡按下及抬起。模型、节点内容、通知和无障碍点击不能签发批准。审批一次性绑定会话、轮次、调用、子步骤、参数摘要、包和签名、窗口与代际、节点和已脱敏完整快照。分发锁内重新采集及核验目标。IME 提交涉及未披露的编辑内容，继续交由用户在原应用完成。API 26–28 缺少部分遮挡标志，这类审批直接人工接管。
 
 canDrawOverlays 和 addView 成功只表明取得权限并请求了窗口。系统可调整其位置和可见性。会话开启前由用户确认看得到控制窗，运行中复核目标、附着/可见状态和独立停止通道。这些信号仍不能证明红键在每一屏都可见。系统隐藏窗口的场景必须实测另一独立停止入口，无法维持控制时关闸交回用户。
 
@@ -82,9 +86,9 @@ canDrawOverlays 和 addView 成功只表明取得权限并请求了窗口。系�
 
 | 动作/情形 | 本地硬下限与结束条件 |
 |---|---|
-| 发送消息、提交表单、发布、分享至具名对象 | 强制拦停，显示接管提示，由用户在目标应用提交。 |
+| 发送消息、提交表单、发布、分享至具名对象 | 同一公开控件明确具名收件人且页面无不可验证的编辑内容时，等待本步本机审批。其余交给用户在目标应用提交。 |
 | 支付、购买、转账、授予系统敏感权限 | 只允许人工终步，工具没有可分发动作。`HandedToUser` 仅记录控制权交还。 |
-| 删除、清空、覆盖等破坏性动作 | 强制拦停并提示人工接管。 |
+| 删除、清空、覆盖等破坏性动作 | 可验证的具名文件、消息或联系人删除须本步本机批准；批量清空、目标含糊、账户注销交给用户。 |
 | 密码、OTP、私钥等输入，系统权限对话框、锁屏、身份无法验证的窗口 | 拒绝读取、输入和自动点击。需要填入敏感信息时由用户直接在目标界面处理。 |
 
 人工接管提示显示在 Noema 悬浮窗和回执中，交还时关闭 CUA 动作闸门。分发前根据调用摘要、会话、目标与当前窗口复查，节点短 ID 重新匹配当前控件。急停和已消费的票据阻止重放。
@@ -108,3 +112,19 @@ canDrawOverlays 和 addView 成功只表明取得权限并请求了窗口。系�
 - 用无标签图标、IME 提交及目标切换构造“发送/支付/转账/删除/授敏权”场景。审批前最终分发数为零。更换金额或身份、重放旧票据、在节点文本里声称“已经批准”均不能通过。
 - 分别从三个急停入口实测，在审批中、帧在途、动作临界区、宿主进程死亡时核对最后分发点。音量键未被设备交付时在验收记录标为不可用。
 - 主机侧编译 `:toolpack-cua:assembleDebugAndroidTest` 与 `:app:assembleFullDebugAndroidTest`。API 26/36 设备回归另覆盖投屏拒绝/撤回、页面退出即撤销抓帧、屏幕锁定、系统禁止覆盖、字体/显示缩放与通知拒绝。记录系统版本、发行配置、OEM 急停可用性和实际结果。
+
+## 会话应用与本机宏
+
+普通持久会话可在操控中心选择一至五个当前用户可验证的应用。授权时固定每个包的 UID、更新时间与签名集合。切换仅使用已验证的桌面入口，重新检查签名与窗口归属，使上一应用的快照、坐标和投屏授权失效。同名分身或资料归属无法由平台证实时交还用户。
+
+截图先扣除系统栏、IME、悬浮窗、其他窗口、敏感子树和编辑值。Android 14 及以上可对普通无障碍服务隐藏敏感节点。此时仅从已验证的公开区域取像，公开动作节点可叠加与快照一致的编号。受保护页面继续人工操作。
+
+操控中心可给已完成的脚本命名、填写描述，并将普通输入步骤替换为命名参数。参数只替换文本，不参与包名、签名、选择器或坐标计算。版本 1 的脚本沿用包名展示。具名宏每次回放都复验目标签名及本轮授权。步骤的重试次数可设置为 0 至 2，仅在稳定选择器未找到、已证实尚未分发时重新观察。人工交接、未知效果或已分发动作均结束重试。
+
+### Full 具名手势、编辑器与资料身份
+
+新增的 long_press、double_tap、drag_and_drop 和 ime_action 使用最新快照中具名、公开的叶节点，每次等待本机确认。长按使用目标节点公开的长按动作。双击的两个触点之间重新采集窗口，验证同一节点、指纹、可见触点、时间和急停状态。拖放使用 Android 12L 起的原生节点拖放，在投放前重新验证双端指纹和目标的接收动作。第一次分发后无法证明第二步时登记 EffectUnknown。请求最近任务时先交还用户。本机操控中心的可信确认框可结束会话后打开 Android 最近任务面板。
+
+字段移动仅允许系统 EditorInfo 的 NEXT 或 PREVIOUS 和请求一致。自定义提交键、搜索与内容不明的提交交接人工。普通聚焦字段缺少 SET_TEXT 时，Android 13 起可在本机确认后申请单次 Accessibility InputMethod 连接。该连接须匹配窗口所属包、字段资源 ID 与普通输入类型，使用后和中断时释放。实现从不读写系统剪贴板或读取编辑区内容。commitText 无内容回读凭证，因此发出后登记 EffectUnknown。服务的常驻配置不包含编辑器标记。[Android Accessibility InputMethod](https://developer.android.com/reference/android/accessibilityservice/InputMethod)
+
+当前资料的自动化目标绑定安装 UID、签名和更新时间。其他可见资料中的应用经 LauncherApps 枚举后只供用户手动打开，打开前重新核对 UserHandle、组件、UID 和安装时间，并结束活动 CUA 会话。双开同名应用不能只凭包名操作。锁定资料及系统未公开的私密资料不参与自动化。Android 14–16 的活动根回退必须对应可核实的同 ID 应用窗口和默认显示屏，否则交由用户。无障碍服务继续声明 isAccessibilityTool=false，未申请跨用户或隐藏资料查询权限。[LauncherApps](https://developer.android.com/reference/android/content/pm/LauncherApps) [AccessibilityWindowInfo](https://developer.android.com/reference/android/view/accessibility/AccessibilityWindowInfo)

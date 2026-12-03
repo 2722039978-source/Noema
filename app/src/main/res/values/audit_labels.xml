@@ -1,0 +1,26 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="audit_not_dispatched">Not dispatched</string>
+    <string name="audit_dispatched">Dispatched</string>
+    <string name="audit_verified">Verified</string>
+    <string name="audit_handed_to_user">Handed to user</string>
+    <string name="audit_awaiting_reconciliation">Awaiting reconciliation</string>
+    <string name="audit_calendar_query">Calendar query</string>
+    <string name="audit_create_event">Create event</string>
+    <string name="audit_update_event">Update event</string>
+    <string name="audit_delete_event">Delete event</string>
+    <string name="audit_observed">Observed</string>
+    <string name="audit_verification_mismatch">Verification mismatch</string>
+    <string name="audit_access_denied">Access denied</string>
+    <string name="audit_unsupported_operation">Unsupported operation</string>
+    <string name="audit_target_missing">Target missing</string>
+    <string name="audit_storage_full">Storage full</string>
+    <string name="audit_verification_failed">Verification failed</string>
+    <string name="audit_invalid_approval">Invalid approval</string>
+    <string name="audit_expired_or_used_approval">Expired or used approval</string>
+    <string name="audit_removed">Deleted</string>
+    <string name="audit_missing">Missing</string>
+    <string name="audit_delete">Delete</string>
+    <string name="audit_redactions">Redacted branches · %1$d</string>
+    <string name="audit_redacted">Redacted locally</string>
+</resources>

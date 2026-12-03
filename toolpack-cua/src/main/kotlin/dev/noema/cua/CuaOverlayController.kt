@@ -33,12 +33,21 @@ class CuaOverlayController(
     private val stop: (StopReason) -> Unit,
     private val confirmVisible: (String) -> Unit,
     private val returnToNoema: (String) -> Unit,
+    private val pauseTask: (String, Boolean) -> Unit = { _, _ -> },
+    private val darkTheme: () -> Boolean? = { null },
+    private val localizedResources: (Context) -> android.content.res.Resources = { it.resources },
 ) {
     private class OverlaySession(val id: String, val displayId: Int, val confirmOnVisible: Boolean) {
         var position = OverlayPosition(.96f, .72f)
+        var languageRevision by mutableStateOf(0)
+        var review by mutableStateOf<CuaOverlayReview?>(null)
+        var answer: ((Boolean) -> Unit)? = null
+        var collapsed by mutableStateOf(false)
+        var paused by mutableStateOf(false)
+        var stepNumber by mutableStateOf(0)
         var confirmed by mutableStateOf(false)
         var status by mutableStateOf(OverlayStatus.Paused)
-        var stepLabel by mutableStateOf<String?>(null)
+        var stepLabel by mutableStateOf<CuaOverlayText?>(null)
     }
 
     private class Mounted(
@@ -84,6 +93,11 @@ class CuaOverlayController(
         return true
     }
 
+    fun refreshLanguage() {
+        if (Looper.myLooper() != Looper.getMainLooper()) { handler.post { refreshLanguage() }; return }
+        session?.let { it.languageRevision++ }
+    }
+
     @MainThread
     fun hasConfirmedSurface(sessionId: String): Boolean {
         if (Looper.myLooper() != Looper.getMainLooper()) return false
@@ -92,12 +106,45 @@ class CuaOverlayController(
     }
 
     @MainThread
-    fun setStatus(sessionId: String, status: OverlayStatus, stepLabel: String?) {
+    fun offer(sessionId: String, request: CuaOverlayReview, decide: (Boolean) -> Unit): Boolean {
+        requireMain()
+        val active = session ?: return false
+        if (Build.VERSION.SDK_INT < 29 || !hasConfirmedSurface(sessionId) || active.review != null || active.paused) return false
+        active.collapsed = false
+        active.answer = decide
+        active.review = request
+        mounted?.let { placeAfterAttach(active, it) }
+        return true
+    }
+
+    fun clearReview(sessionId: String, reviewId: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { clearReview(sessionId, reviewId) }
+            return
+        }
+        val active = session?.takeIf { it.id == sessionId && it.review?.id == reviewId } ?: return
+        active.answer = null
+        active.review = null
+    }
+
+    @MainThread
+    fun setStatus(sessionId: String, status: OverlayStatus, stepLabel: CuaOverlayText?, paused: Boolean = false, stepNumber: Int = 0) {
         requireMain()
         val active = session?.takeIf { it.id == sessionId } ?: return
         active.status = status
         active.stepLabel = stepLabel
+        active.paused = paused
+        active.stepNumber = stepNumber
         publish(active)
+    }
+
+    @MainThread
+    @Suppress("DEPRECATION")
+    fun ownsWindow(sessionId: String, windowId: Int): Boolean {
+        if (windowId < 0 || !hasConfirmedSurface(sessionId)) return false
+        val node = mounted?.view?.createAccessibilityNodeInfo() ?: return false
+        return try { node.windowId == windowId }
+        finally { if (Build.VERSION.SDK_INT < 33) node.recycle() }
     }
 
     @MainThread
@@ -170,7 +217,7 @@ class CuaOverlayController(
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.LEFT
-            setTitle("Noema 读屏与操控")
+            setTitle(localizedResources(context).getString(R.string.noema_cua_service_label))
             if (Build.VERSION.SDK_INT >= 30) {
                 setFitInsetsTypes(0)
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -182,8 +229,21 @@ class CuaOverlayController(
         try {
             owner.install(view)
             view.setContent {
-                NoemaTheme {
+                val ui = androidx.compose.runtime.remember(androidx.compose.ui.platform.LocalConfiguration.current, active.languageRevision) {
+                    localizedResources(context)
+                }
+                androidx.compose.runtime.SideEffect {
+                    val title = ui.getString(R.string.noema_cua_service_label)
+                    if (params.title != title && mounted === next && view.isAttachedToWindow) {
+                        params.setTitle(title)
+                        try { manager.updateViewLayout(view, params) } catch (_: RuntimeException) {
+                            stopFromWindow(active, StopReason.PermissionLost)
+                        }
+                    }
+                }
+                NoemaTheme(darkTheme() ?: androidx.compose.foundation.isSystemInDarkTheme()) {
                     OverlayControls(
+                        resources = ui,
                         confirmed = active.confirmed,
                         status = active.status,
                         stepLabel = active.stepLabel,
@@ -192,6 +252,22 @@ class CuaOverlayController(
                         onConfirm = { confirm(active) },
                         onReturn = { if (session === active) returnToNoema(active.id) },
                         onStop = { stopFromWindow(active, StopReason.User) },
+                        review = active.review, paused = active.paused, stepNumber = active.stepNumber,
+                        collapsed = active.collapsed,
+                        onReview = { id, allow ->
+                            if (session === active && active.review?.id == id) {
+                                val answer = active.answer
+                                clearReview(active.id, id)
+                                answer?.invoke(allow && hasConfirmedSurface(active.id))
+                            }
+                        },
+                        onPause = { pause -> if (session === active && hasConfirmedSurface(active.id)) pauseTask(active.id, pause) },
+                        onToggle = {
+                            if (session === active && active.review == null) {
+                                active.collapsed = !active.collapsed
+                                placeAfterAttach(active, next)
+                            }
+                        },
                     )
                 }
             }
@@ -245,7 +321,7 @@ class CuaOverlayController(
 
     private fun positionLayout(active: OverlaySession, window: Mounted): Boolean {
         val area = usableScreen(window) ?: return false
-        val desiredWidth = 224 * window.density
+        val desiredWidth = (if (active.collapsed) 152 else 224) * window.density
         val minHeight = (48 * window.density).roundToInt()
         if (area.width < (112 * window.density).roundToInt() || area.height < minHeight) return false
         window.availableHeight = (area.height / window.density).dp

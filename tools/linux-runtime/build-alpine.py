@@ -22,7 +22,7 @@ from locked_download import read_locked, sha256
 HERE = Path(__file__).resolve().parent
 ARCHIVE = "noema-alpine-aarch64.tar.gz"
 MANIFEST_FILES = ("alpine-base.qcow2", "vmlinuz-virt", "initramfs-virt")
-GUEST_SCRIPTS = ("noema-guest", "noema-net", "noema-dhcp", "noema-authorized-key.py")
+GUEST_SCRIPTS = ("noema-guest", "noema-net", "noema-dhcp", "noema-authorized-key.py", "noema-preview.py")
 
 
 def file_metadata(path: Path) -> dict:

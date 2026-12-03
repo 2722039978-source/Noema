@@ -47,6 +47,7 @@ data class ChartSeries(val label: String, val points: List<ChartPoint>) {
 data class CalendarEntry(
     val eventRef: String, val title: String, val startUtc: Long, val endUtc: Long,
     val zoneId: String, val allDay: Boolean,
+    val description: String? = null, val location: String? = null, val recurrence: String? = null,
 ) {
     init { require(endUtc >= startUtc && zoneId.isNotBlank()) }
 }

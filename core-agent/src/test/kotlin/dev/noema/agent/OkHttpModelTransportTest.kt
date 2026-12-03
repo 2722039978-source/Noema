@@ -47,6 +47,7 @@ class OkHttpModelTransportTest {
         .addSubjectAlternativeName(LOOPBACK_HOST)
         .addSubjectAlternativeName("api.openai.com")
         .addSubjectAlternativeName("api.deepseek.com")
+        .addSubjectAlternativeName("generativelanguage.googleapis.com")
         .build()
     private val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
     private val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
@@ -54,6 +55,17 @@ class OkHttpModelTransportTest {
         .sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager)
         .build()
     private val encoder = ModelRequestEncoder()
+
+    @Test fun persistedHttpMessagesAreLocalizedOnlyWhenTheyMatchLocallyGeneratedDiagnostics() {
+        val labels = ModelSetupLabels { key, args -> key.name + args.joinToString(prefix = "[", postfix = "]") }
+        val insufficient = ModelHttpFailure(402, null, null, null, false, null, false).userMessage()
+        assertEquals("Payment[] · HTTP 402", localizedModelHttpFailure(insufficient, labels))
+        val missing = ModelHttpFailure(400, null, null, null, true, "saved-model", true).userMessage()
+        assertEquals("NamedUnavailable[saved-model] · DeepSeekExample[] · HTTP 400", localizedModelHttpFailure(missing, labels))
+        val unavailable = ModelHttpFailure(503, null, null, DefaultSetupLabels.text(SetupMessage.Overload), false, null, false)
+        assertEquals("Overload[] · HTTP 503", localizedModelHttpFailure(unavailable.userMessage(), labels))
+        assertEquals(null, localizedModelHttpFailure("server text: $insufficient", labels))
+    }
 
     @Test fun approvedSnapshotSendsExactBodyAndStreamsPublicText() = runBlocking {
         server().use { server ->
@@ -319,6 +331,27 @@ class OkHttpModelTransportTest {
                 assertEquals("GET", requireNotNull(server.takeRequest(2, TimeUnit.SECONDS)).method)
             }
             assertEquals(cases.size, server.requestCount)
+        }
+    }
+
+    @Test fun geminiCatalogFollowsEncodedTokensAndRejectsRepeatedPages() = runBlocking {
+        val endpoint = URI("https://generativelanguage.googleapis.com/v1beta/models/model:streamGenerateContent?alt=sse")
+        val profile = draft(endpoint).profile.copy(protocol = LlmProtocol.GeminiGenerateContent)
+        for (cycle in listOf(false, true)) proxy(serverTls.sslSocketFactory()).use { proxy ->
+            proxy.enqueue(tunnelAccepted())
+            val first = """{"models":[{"name":"models/first"}],"nextPageToken":"p?&/"}"""
+            proxy.enqueue(MockResponse().setBody(first))
+            proxy.enqueue(MockResponse().setBody(if (cycle) first else """{"models":[{"name":"models/second"}]}"""))
+            val setup = ModelSetupClient(network.newBuilder().proxySelector(selectorFor(proxy)).build())
+            val result = setup.listModels(profile, ModelDestinationPolicy(), ModelCredential("test-token") { true }) { true }
+            if (cycle) assertTrue(result is ModelListResult.Failed)
+            else assertEquals(ModelListResult.Loaded(listOf("first", "second")), result)
+            assertEquals("CONNECT", proxy.takeRequest().method)
+            assertEquals("/v1beta/models", proxy.takeRequest().path)
+            val second = proxy.takeRequest()
+            assertEquals("p?&/", second.requestUrl!!.queryParameter("pageToken"))
+            assertEquals("test-token", second.getHeader("x-goog-api-key"))
+            assertEquals(3, proxy.requestCount)
         }
     }
 

@@ -1,0 +1,4 @@
+<resources>
+    <string name="full_profile_manual">手动打开 · %1$s（%2$s）</string>
+    <string name="full_profile_unavailable">该应用或资料暂不可用</string>
+</resources>

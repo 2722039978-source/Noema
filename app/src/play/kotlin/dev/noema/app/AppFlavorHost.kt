@@ -13,3 +13,5 @@ internal class AppFlavorHost(app: NoemaApplication, scope: CoroutineScope) {
     fun abandonConversation(conversationId: String) = Unit
     fun ownsInteractiveTurn(turn: SessionScope.Persistent) = false
 }
+
+internal const val ShowDeviceWelcome = false

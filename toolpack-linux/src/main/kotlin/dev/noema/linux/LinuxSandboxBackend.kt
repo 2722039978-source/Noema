@@ -22,6 +22,9 @@ interface LinuxSandboxBackend {
 
 interface LinuxGuestExecutor {
     val sharedWorkspaceRoot: File? get() = null
+    val hasDiskWorkspace: Boolean get() = false
+    suspend fun <T> withDiskWorkspace(workspaceId: String, action: suspend (LinuxSftpWorkspace) -> T): T =
+        throw LinuxTransportException(LinuxTransportFailure.InvalidWorkspacePath)
 
     suspend fun exec(command: String, timeoutSec: Int): LinuxExecResult
     suspend fun openStdio(command: String): LinuxStdioChannel
@@ -37,6 +40,19 @@ data class LinuxExecResult(
 )
 
 data class LinuxOutput(val bytes: ByteArray, val truncated: Boolean)
+
+/** Injected only into the visible human terminal. Skill executors have no terminal or forwarding port. */
+class LinuxPreviewUpgradeRequired : IOException("The installed guest image does not contain the preview helper")
+
+data class LinuxPreviewText(val mime: String, val text: String)
+
+interface LinuxUserConsole {
+    suspend fun readApprovedPreviewRoot(): LinuxPreviewText?
+    suspend fun openApprovedPreview(): String
+    suspend fun read(): String?
+    suspend fun typeLine(line: String)
+    suspend fun interrupt()
+}
 
 interface LinuxStdioChannel : AutoCloseable {
     val stdin: OutputStream
@@ -83,4 +99,4 @@ enum class LinuxTransportFailure {
 class LinuxTransportException(
     val failure: LinuxTransportFailure,
     val effectUnknown: Boolean = false,
-) : IOException(if (failure == LinuxTransportFailure.NoIpv4Dns) "当前网络没有可用的 IPv4 DNS，内置 Linux 无法联网" else failure.name)
+) : IOException(failure.name)

@@ -28,9 +28,9 @@ class CuaTargetPickerDeviceTest {
                     onOpenPermissions = { settingsOpened = true }, onRefresh = { refreshed = true })
             }
         }
-        compose.onNodeWithText("暂无可选择的应用").assertIsDisplayed()
-        compose.onNodeWithText("打开系统应用权限设置").performClick()
-        compose.onNodeWithText("刷新").performClick()
+        compose.onNodeWithText(androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.full_no_eligible_apps)).assertIsDisplayed()
+        compose.onNodeWithText(androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.full_open_app_permissions)).performClick()
+        compose.onNodeWithText(androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.full_refresh)).performClick()
         compose.runOnIdle {
             assertTrue(settingsOpened)
             assertTrue(refreshed)

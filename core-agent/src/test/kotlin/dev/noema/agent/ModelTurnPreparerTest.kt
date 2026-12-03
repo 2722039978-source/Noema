@@ -45,6 +45,16 @@ class ModelTurnPreparerTest {
         assertFalse(permission.consume(request, encoder.bodyDigest(request)))
     }
 
+    @Test fun invalidUtf8AttachmentPausesBeforeRequestAuthorization() = runBlocking {
+        val attachment = ModelAttachment("bad", "text/plain", setOf("input"))
+        ledger.register("input", ModelDisclosure.AlreadyAuthorized)
+        val writer = ModelRequestEncoder { _, _ -> byteArrayOf(0xff.toByte()) }
+        val prepare = ModelTurnPreparer(ModelCapabilities(model, 8192, 2048, false), writer,
+            ModelDestinationPolicy(), permission, "fixture", attachmentTokens = { _, _ -> 1 })
+        val prompt = TurnPrompt(scope, 0, 1, ReasoningEffort(), listOf(ModelMessage.User("read", setOf("input"), listOf(attachment))), null)
+        assertEquals(ModelPreparation.Pause(PauseReason.ModelRequestEncoding), prepare.prepare(prompt, null))
+    }
+
     @Test fun unregisteredOrLocallyBlockedSourceCannotProduceEgress() = runBlocking {
         ledger.register("blocked", ModelDisclosure.LocalOnly)
         val prompt = TurnPrompt(scope, 0, 1, ReasoningEffort(),
@@ -76,10 +86,10 @@ class ModelTurnPreparerTest {
             val messages = wire.getValue("messages").jsonArray.map { it.jsonObject }
             assertEquals(JsonPrimitive("enabled"), wire.getValue("thinking").jsonObject["type"])
             assertEquals(1, wire.getValue("tools").jsonArray.size)
-            assertEquals(input.text, messages.last().getValue("content").jsonPrimitive.content)
+            assertTrue(messages.last().getValue("content").jsonPrimitive.content.endsWith(input.text))
             assertFalse(messages.any { it["role"] == JsonPrimitive("assistant") || "reasoning_content" in it })
             var previousPosition = 0
-            val prior = messages.dropLast(1).filter { it["role"] == JsonPrimitive("user") }
+            val prior = messages.filter { it["role"] == JsonPrimitive("user") }
                 .joinToString("\n") { it.getValue("content").jsonPrimitive.content }
             for (past in 1 until turn) {
                 val question = prior.indexOf("问题 $past", startIndex = previousPosition)
@@ -116,8 +126,9 @@ class ModelTurnPreparerTest {
         val request = (preparer.prepare(prompt, null, listOf(tool), listOf(history)) as ModelPreparation.Ready).request
         val body = Json.parseToJsonElement(encoder.encode(request.snapshotDraft()).decodeToString()).jsonObject
         val messages = body.getValue("messages").jsonArray.map { it.jsonObject }
-        assertEquals(listOf("system", "user", "user"), messages.map { it.getValue("role").jsonPrimitive.content })
+        assertEquals(listOf("system", "user"), messages.map { it.getValue("role").jsonPrimitive.content })
         val context = messages[1].getValue("content").jsonArray
+        assertEquals(JsonPrimitive("继续"), context.last().jsonObject["text"])
         assertTrue(context[0].jsonObject.getValue("text").jsonPrimitive.content.contains("一张旧照片"))
         assertEquals(JsonPrimitive("data:image/jpeg;base64,AQID"), context[1].jsonObject.getValue("image_url").jsonObject["url"])
         assertEquals(sources, request.requiredSourceRefs)

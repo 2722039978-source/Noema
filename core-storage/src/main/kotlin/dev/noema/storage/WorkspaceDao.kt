@@ -169,9 +169,18 @@ data class ProviderReceiptEntity(
     val postVersion: String,
 )
 
+@Entity(
+    tableName = "standalone_draft", primaryKeys = ["turnId", "opId", "proposedHash"],
+    foreignKeys = [ForeignKey(TurnEntity::class, ["turnId"], ["turnId"], onDelete = ForeignKey.CASCADE)],
+)
+data class StandaloneDraftEntity(val turnId: String, val opId: String, val proposedHash: String)
+
 @Dao
 interface WorkspaceDao {
-    @Query("SELECT * FROM workspace ORDER BY displayName, workspaceId")
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun retainDraft(draft: StandaloneDraftEntity)
+
+    @Query("SELECT * FROM workspace WHERE grantState != 'Deleted' ORDER BY displayName, workspaceId")
     fun roots(): Flow<List<WorkspaceEntity>>
 
     @Query("SELECT * FROM workspace WHERE workspaceId = :id")
@@ -179,6 +188,18 @@ interface WorkspaceDao {
 
     @Query("SELECT * FROM workspace WHERE treeUri = :uri")
     suspend fun rootForUri(uri: String): WorkspaceEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM file_op WHERE workspaceId = :id AND (commitState IN ('Applying','Undoing','EffectUnknown') OR undoState IN ('Applying','Undoing','EffectUnknown')))")
+    suspend fun workspaceUnsettled(id: String): Boolean
+
+    @Query("DELETE FROM name_slot WHERE workspaceId = :id")
+    suspend fun deleteSlots(id: String)
+
+    @Query("DELETE FROM document_head WHERE workspaceId = :id")
+    suspend fun deleteHeads(id: String)
+
+    @Query("DELETE FROM conversation_workspace WHERE workspaceId = :id")
+    suspend fun unbindWorkspace(id: String)
 
     @Upsert suspend fun putRoot(root: WorkspaceEntity)
 

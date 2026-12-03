@@ -82,8 +82,10 @@ internal data class LinuxSettings(
     val allowOfflineExecution: Boolean = false,
     val profiles: List<LinuxSshProfile> = emptyList(),
     val servers: List<LocalMcpProfile> = emptyList(),
+    val imageReleaseTag: String = LinuxImageReleaseTag,
 ) {
     init {
+        require(validLinuxImageTag(imageReleaseTag))
         require(profiles.size <= 12 && profiles.distinctBy { it.id }.size == profiles.size)
         require(servers.size <= 16 && servers.distinctBy { it.id }.size == servers.size)
         require(activeProfileId == null || profiles.any { it.id == activeProfileId })
@@ -96,10 +98,12 @@ internal data class LinuxSettings(
 
 internal data class LinuxHostProbe(val profile: LinuxSshProfile, val key: SshHostKey, val expiresAt: Long)
 
-internal data class LinuxImageDownloadState(val busy: Boolean = false, val message: String = "")
+internal data class LinuxImageDownloadState(val busy: Boolean = false, @param:androidx.annotation.StringRes val label: Int? = null, val arguments: List<Any> = emptyList())
 
 internal class LinuxEnvironment(private val app: NoemaApplication, private val scope: CoroutineScope) {
+    val strings = FullStrings { id, args -> app.inAppLocale().getString(id, *args) }
     val vm = QemuLinuxBackend(app, scope)
+    val imageDownloadDirectory get() = File(app.noBackupFilesDir, "linux-download")
     private val file = AtomicFile(File(app.noBackupFilesDir, "linux-settings.json"))
     private val lock = Mutex()
     private val mutableSettings = MutableStateFlow(LinuxSettings())
@@ -110,7 +114,7 @@ internal class LinuxEnvironment(private val app: NoemaApplication, private val s
     val loaded = mutableLoaded.asStateFlow()
     private val mutableSshReady = MutableStateFlow(false)
     val sshReady = mutableSshReady.asStateFlow()
-    private val operations = LinuxOperations(::visible) { app.taskForeground.runningLease.value }
+    private val operations = LinuxOperations(::visible) { app.taskForeground.runningLeases.value }
     private val mutableImageDownload = MutableStateFlow(LinuxImageDownloadState())
     val imageDownload = mutableImageDownload.asStateFlow()
     private var imageDownloadJob: Job? = null
@@ -130,11 +134,11 @@ internal class LinuxEnvironment(private val app: NoemaApplication, private val s
         mutableLoaded.value = true
     }
 
-    init { scope.launch { app.taskForeground.runningLease.collect { operations.cancelUnhosted() } } }
+    init { scope.launch { app.taskForeground.runningLeases.collect { onHidden() } } }
 
     var onChange: () -> Unit = {}
 
-    fun target(config: LinuxSettings = settings.value): LinuxTarget = config.ssh?.target ?: vm.target
+    fun target(config: LinuxSettings = settings.value): LinuxTarget = config.ssh?.target ?: vm.target.copy(label = strings.text(R.string.lin_builtin))
 
     fun usable(owner: SessionScope.Persistent? = null): Boolean = loaded.value && !storageError.value && operations.allows(owner) &&
         if (settings.value.ssh == null) vm.status.value.let { it.runtimeAvailable && it.image != null }
@@ -153,7 +157,7 @@ internal class LinuxEnvironment(private val app: NoemaApplication, private val s
             val config = settings.value
             val old = config.profiles.firstOrNull { it.id == profile.id }
             val same = old?.sameLogin(profile) == true
-            if (old != null && !same) check(app.credentials.remove(old.binding)) { "无法停用原 SSH 凭据" }
+            if (old != null && !same) check(app.credentials.remove(old.binding)) { strings.text(R.string.lin_old_key) }
             val replacement = profile.copy(fingerprint = old?.fingerprint?.takeIf { same })
             val rows = if (old == null) config.profiles + replacement
                 else config.profiles.map { if (it.id == old.id) replacement else it }
@@ -165,8 +169,8 @@ internal class LinuxEnvironment(private val app: NoemaApplication, private val s
         load.join()
         lock.withLock {
             val config = settings.value
-            check(config.profiles.any { it == profile }) { "SSH 配置已改变" }
-            check(app.credentials.remove(profile.binding)) { "无法停用 SSH 凭据" }
+            check(config.profiles.any { it == profile }) { strings.text(R.string.lin_profile) }
+            check(app.credentials.remove(profile.binding)) { strings.text(R.string.lin_key) }
             persist(config.copy(
                 profiles = config.profiles.filterNot { it.id == profile.id },
                 servers = config.servers.filterNot { it.backendId == profile.id },
@@ -176,15 +180,15 @@ internal class LinuxEnvironment(private val app: NoemaApplication, private val s
     }
 
     suspend fun probeHost(profile: LinuxSshProfile): LinuxHostProbe = operations.track {
-        check(visible() && profile in settings.value.profiles) { "SSH 配置已改变" }
+        check(visible() && profile in settings.value.profiles) { strings.text(R.string.lin_profile) }
         val key = ssh.probe(profile.endpoint)
-        check(profile.fingerprint == null || key.fingerprint == profile.fingerprint) { "主机公钥已变更，连接已拒绝" }
+        check(profile.fingerprint == null || key.fingerprint == profile.fingerprint) { strings.text(R.string.lin_key_changed) }
         LinuxHostProbe(profile, key, SystemClock.elapsedRealtime() + 120_000)
     }
 
     suspend fun trustHost(probe: LinuxHostProbe) = update { config ->
         check(visible() && SystemClock.elapsedRealtime() < probe.expiresAt &&
-            probe.profile in config.profiles && probe.profile.fingerprint == null) { "主机公钥确认已失效" }
+            probe.profile in config.profiles && probe.profile.fingerprint == null) { strings.text(R.string.lin_approval) }
         config.copy(profiles = config.profiles.map {
             if (it == probe.profile) it.copy(fingerprint = probe.key.fingerprint) else it
         })
@@ -195,14 +199,14 @@ internal class LinuxEnvironment(private val app: NoemaApplication, private val s
     suspend fun <T> visibleOperation(action: suspend () -> T): T = operations.track(action = action)
 
     suspend fun startVm() = operations.track {
-        check(visible() && settings.value.ssh == null) { "请切换到可见的内置虚拟机页面" }
+        check(visible() && settings.value.ssh == null) { strings.text(R.string.lin_visible) }
         vm.start()
     }
 
     suspend fun testConnection(profile: LinuxSshProfile) = operations.track {
         val config = settings.value
         fun current() = visible() && profile in config.profiles && settings.value == config
-        check(current()) { "SSH 配置已改变" }
+        check(current()) { strings.text(R.string.lin_profile) }
         external(profile, ::current).withGuest(false) { guest ->
             guest.exec("uname -s; command -v bash; command -v python3", 15)
         }
@@ -210,28 +214,57 @@ internal class LinuxEnvironment(private val app: NoemaApplication, private val s
 
     suspend fun <T> withGuest(
         config: LinuxSettings, network: Boolean, isCurrent: () -> Boolean = { true },
-        owner: SessionScope.Persistent? = null,
+        owner: SessionScope.Persistent? = null, disposableDisk: Boolean = false,
         action: suspend (LinuxGuestExecutor) -> T,
     ): T {
         fun hosted() = operations.allows(owner)
         fun current() = hosted() && settings.value == config && config.permitsNetwork(network) && isCurrent()
         return operations.track(::hosted) {
-            check(current()) { "Linux 执行授权已失效" }
+            check(current()) { strings.text(R.string.lin_lease) }
             val execute: suspend (LinuxGuestExecutor) -> T = { guest ->
-                check(current()) { "Linux 执行授权已失效" }
+                check(current()) { strings.text(R.string.lin_lease) }
                 action(guest)
             }
             val profile = config.ssh
-            if (profile == null) vm.withGuest(network, ::current, execute)
+            if (profile == null) vm.withGuest(network, ::current, disposableDisk, execute)
             else external(profile, ::current).withGuest(network, execute)
         }
     }
 
-    fun onHidden() = operations.cancelUnhosted()
+    suspend fun withUserConsole(config: LinuxSettings, previewPort: Int?, action: suspend (dev.noema.linux.LinuxUserConsole) -> Unit) {
+        fun current() = visible() && settings.value == config && usable()
+        operations.track(::current) {
+            check(current()) { strings.text(R.string.lin_terminal) }
+            val target = config.ssh
+            if (target == null) vm.withUserConsole(previewPort, ::current, action)
+            else {
+                require(previewPort == null)
+                external(target, ::current).withUserConsole(action)
+            }
+        }
+    }
+
+    suspend fun withResidentOfflineGuest(
+        config: LinuxSettings, owner: SessionScope.Persistent, isCurrent: () -> Boolean,
+        retireWhenIdle: () -> Unit, action: suspend (LinuxGuestExecutor) -> Unit,
+    ) {
+        fun hosted() = operations.allows(owner)
+        fun current() = hosted() && settings.value == config && config.ssh == null && isCurrent()
+        operations.track(::hosted) {
+            check(current()) { strings.text(R.string.lin_vm) }
+            vm.withResidentOfflineGuest(::current, retireWhenIdle, action)
+        }
+    }
+
+    fun onHidden() {
+        operations.cancelUnhosted()
+        fun unhosted() = !visible() && app.taskForeground.runningLeases.value.isEmpty()
+        if (unhosted()) scope.launch { vm.stopIfIdle(::unhosted) }
+    }
 
     fun startImageDownload() {
         if (!visible() || !loaded.value || imageDownloadJob?.isActive == true) return
-        mutableImageDownload.value = LinuxImageDownloadState(busy = true, message = "正在下载并校验 Alpine 镜像")
+        mutableImageDownload.value = LinuxImageDownloadState(busy = true, label = R.string.runtime_image_loading)
         imageDownloadJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val foreground = app.taskForeground
             var lease: TaskServiceLease? = null
@@ -240,17 +273,20 @@ internal class LinuxEnvironment(private val app: NoemaApplication, private val s
                 lease = requested
                 if (requested == null) {
                     mutableImageDownload.value = LinuxImageDownloadState(busy = true,
-                        message = "正在下载并校验 Alpine 镜像，请保持 Noema 可见")
+                        label = R.string.runtime_image_visible)
                 }
-                val image = operations.track({ operations.allows(standalone = requested) }) { downloadImage() }
+                val image = operations.track({ operations.allows(standalone = requested) }) {
+                    downloadImage { verified -> requested?.let { foreground.operationProgress(it, verified, 2) } }
+                }
                 update { it }
-                mutableImageDownload.value = LinuxImageDownloadState(message = "已校验 Alpine ${image.version} · ${image.id.take(12)}")
+                mutableImageDownload.value = LinuxImageDownloadState(label = R.string.full_alpine_verified, arguments = listOf(image.version, image.id.take(12)))
             } catch (cancelled: CancellationException) {
-                mutableImageDownload.value = LinuxImageDownloadState(message = "Alpine 镜像下载已取消")
+                mutableImageDownload.value = LinuxImageDownloadState(label = R.string.runtime_image_cancelled)
                 throw cancelled
             } catch (failure: Exception) {
-                val message = failure.message?.encodeToByteArray()?.linuxSummary(400) ?: "Alpine 镜像下载未完成"
-                mutableImageDownload.value = LinuxImageDownloadState(message = message)
+                val issue = failure as? ImageDownloadFailure
+                mutableImageDownload.value = LinuxImageDownloadState(label = issue?.label ?: R.string.runtime_image_failed,
+                    arguments = listOfNotNull(issue?.http))
             } finally {
                 lease?.let(foreground::finishOperation)
             }
@@ -261,9 +297,9 @@ internal class LinuxEnvironment(private val app: NoemaApplication, private val s
 
     private fun external(profile: LinuxSshProfile, isCurrent: () -> Boolean) = ExternalSshBackend(
         target = profile.target, endpoint = profile.endpoint,
-        pinnedFingerprint = checkNotNull(profile.fingerprint) { "请先核验并固定主机公钥" },
+        pinnedFingerprint = checkNotNull(profile.fingerprint) { strings.text(R.string.lin_pin) },
         credentials = {
-            check(isCurrent()) { "SSH 配置已失效" }
+            check(isCurrent()) { strings.text(R.string.lin_stale) }
             app.credentials.credentialFor(profile.binding)?.let { lease ->
                 decodeLinuxSshSecret(lease.secret) { isCurrent() && lease.isCurrent() }
             }
@@ -337,7 +373,9 @@ internal fun java.io.InputStream.readLinuxBytes(limit: Int): ByteArray {
     while (true) {
         val count = read(buffer)
         if (count < 0) return output.toByteArray()
-        if (count == 0 || output.size() > limit - count) throw IOException("文件超过 Linux 读取上限")
+        if (count == 0 || output.size() > limit - count) throw LinuxReadLimitExceeded()
         output.write(buffer, 0, count)
     }
 }
+
+internal class LinuxReadLimitExceeded : IOException("Linux input exceeds the read limit")

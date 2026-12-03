@@ -4,6 +4,7 @@ import dev.noema.agent.ModelDisclosure
 import dev.noema.agent.canonicalCallArguments
 import dev.noema.cua.CuaAuditRecord
 import dev.noema.cua.CuaBlockReason
+import dev.noema.cua.CuaNodeGesture
 import dev.noema.cua.CuaOperation
 import dev.noema.cua.CuaPoint
 import dev.noema.cua.CuaRuntime
@@ -51,11 +52,13 @@ import java.util.UUID
 
 /** Android dispatch and the audit store are supplied by the full flavor host. */
 internal interface CuaSkillHost {
+    val strings: FullStrings
     fun currentTask(scope: SessionScope): CuaSessionView?
     fun canDisclose(scope: SessionScope, sessionId: String): Boolean
     suspend fun perform(request: CuaStepRequest): CuaToolReceipt
     suspend fun runScript(script: CuaScript, request: CuaStepRequest): CuaScriptReceipt =
         CuaScriptRunner().run(script, request, ::perform)
+    suspend fun runMacro(name: String, values: Map<String, String>, request: CuaStepRequest): CuaScriptReceipt? = null
     fun offerScript(script: CuaReplayableScript) = Unit
     fun targetLabel(packageName: String): String
     suspend fun saveAudit(scope: SessionScope.Persistent, audit: CuaAuditEntity): Boolean
@@ -63,7 +66,7 @@ internal interface CuaSkillHost {
 
 internal fun AppSkillRuntime.installCua(host: CuaSkillHost) {
     val installed = CuaTool.entries.map { tool ->
-        packSkill("cua", "cua." + tool.id, tool.title, tool.purpose, setOf("读屏", "操控", "界面"),
+        packSkill("cua", "cua." + tool.id, host.strings.text(tool.title), host.strings.text(tool.purpose), setOf("读屏", "操控", "界面"),
             tool.effect, setOf(PayloadKind.CuaStepPreview), tool.schema, tool.rules + "\n" + cuaRules,
             AppToolPolicy(
                 action = tool.id,
@@ -74,6 +77,7 @@ internal fun AppSkillRuntime.installCua(host: CuaSkillHost) {
                 resultPermitsOtherDestinations = false,
                 scopeAvailable = { currentCua(host, it) != null },
                 userBoundDeviceTask = true,
+                usesCuaSafetyInterceptor = true,
                 resultSourceCurrent = { ref, owner ->
                     ref.takeIf { it.startsWith(CUA_SOURCE_PREFIX) }?.removePrefix(CUA_SOURCE_PREFIX)
                         ?.substringBefore(':')?.let { host.canDisclose(owner, it) } == true
@@ -93,18 +97,32 @@ private class CuaSessionTool(
     override val key: SkillKey, private val host: CuaSkillHost, private val tool: CuaTool,
 ) : SkillTool<JsonObject> {
     override val arguments = JsonObject.serializer()
+    private val strings get() = host.strings
 
     override suspend fun execute(arguments: JsonObject, context: ToolExecutionContext<*>): SkillResult {
-        val owner = context.scope as? SessionScope.Persistent ?: return cuaUnavailable()
-        val active = currentCua(host, owner) ?: return cuaUnavailable()
-        val session = active.sessionId ?: return cuaUnavailable()
-        val target = active.targetPackage ?: return cuaUnavailable()
+        val owner = context.scope as? SessionScope.Persistent ?: return cuaUnavailable(strings)
+        val active = currentCua(host, owner) ?: return cuaUnavailable(strings)
+        val session = active.sessionId ?: return cuaUnavailable(strings)
+        val target = active.targetPackage ?: return cuaUnavailable(strings)
         val step = CuaStepKey(session, owner.turn.runId, context.callId, UUID.randomUUID().toString(),
             canonicalCallArguments(arguments).sha256)
         val caller = currentCoroutineContext().job
+        if (tool == CuaTool.RunMacro) {
+            val name = arguments.string("name") ?: return cuaUnavailable(strings)
+            val parameters = (arguments["parameters"] as? JsonObject).orEmpty()
+            if (parameters.size > 12) return cuaUnavailable(strings)
+            val values = parameters.mapValues { (_, value) ->
+                (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return cuaUnavailable(strings)
+            }
+            val request = CuaStepRequest(null, step, CuaOperation.Observe, owner, active.epoch) {
+                caller.isActive && host.canDisclose(owner, session)
+            }
+            val receipt = host.runMacro(name, values, request) ?: return cuaUnavailable(strings)
+            return host.scriptResult(owner, context, target, receipt)
+        }
         if (tool == CuaTool.RunScript) {
             val script = CuaScriptJson.decode(arguments) ?: return SkillResult.Failure(
-                SkillFailureCode.InvalidArguments, "脚本参数无效。请提供 1–30 个步骤，每步使用规定的动作和一种目标。", ToolEffectState.NotDispatched,
+                SkillFailureCode.InvalidArguments, strings.text(R.string.cua_script_invalid), ToolEffectState.NotDispatched,
             )
             val request = CuaStepRequest(arguments.string("snapshotId"), step, CuaOperation.Observe, owner, active.epoch) {
                 caller.isActive && host.canDisclose(owner, session)
@@ -115,12 +133,13 @@ private class CuaSessionTool(
             return response
         }
         val operation = tool.operation(arguments) ?: return SkillResult.Failure(
-            SkillFailureCode.InvalidArguments, "界面操作参数无效。请按工具要求提供节点、方向或完整的归一化坐标", ToolEffectState.NotDispatched,
+            SkillFailureCode.InvalidArguments, strings.text(R.string.cua_args), ToolEffectState.NotDispatched,
         )
         val request = CuaStepRequest(arguments.string("snapshotId"), step, operation, owner, active.epoch) {
             caller.isActive && host.canDisclose(owner, session)
         }
-        return host.cuaResult(owner, context, operation, target, host.perform(request))
+        val receipt = host.perform(request)
+        return host.cuaResult(owner, context, operation, receipt.record?.targetPackage ?: target, receipt)
     }
 }
 
@@ -128,7 +147,7 @@ private suspend fun CuaSkillHost.scriptResult(
     owner: SessionScope.Persistent, context: ToolExecutionContext<*>, target: String, script: CuaScriptReceipt,
 ): SkillResult {
     val terminal = script.terminal
-    val summary = script.summary()
+    val summary = script.summary(strings)
     val last = script.steps.mapNotNull { it.result }.lastOrNull()
     val attempted = script.steps.any { it.result?.effectState == CuaEffectState.Dispatched }
     if (terminal == null) return SkillResult.Failure(SkillFailureCode.Unavailable, summary, ToolEffectState.NotDispatched)
@@ -150,7 +169,7 @@ private suspend fun CuaSkillHost.scriptResult(
             attempted -> last?.effectiveClass ?: existing.effectiveClass
             else -> CuaActionClass.Observe
         },
-        safeTargetLabel = "本地脚本 · ${script.steps.size}/${script.totalSteps} 步",
+        safeTargetLabel = strings.text(R.string.cua_script_steps, script.steps.size, script.totalSteps),
         elapsedMs = script.elapsedMs,
         risk = when (effect) {
             CuaEffectState.HandedToUser -> CuaRisk.High
@@ -177,8 +196,8 @@ private suspend fun CuaSkillHost.cuaResult(
     val record = receipt.record
     val unknown = outcome.effectState == CuaEffectState.EffectUnknown
     if (record == null && unknown) return SkillResult.Failure(SkillFailureCode.EffectUnknown,
-        script?.summary() ?: "系统执行后未获得可信回执，操控已暂停", ToolEffectState.EffectUnknown)
-    if (script == null && record == null && outcome.effectState == CuaEffectState.NotDispatched) return cuaUnavailable(outcome.reason)
+        script?.summary(strings) ?: strings.text(R.string.cua_uncertain), ToolEffectState.EffectUnknown)
+    if (script == null && record == null && outcome.effectState == CuaEffectState.NotDispatched) return cuaUnavailable(strings, outcome.reason)
     val archivalId = UUID.randomUUID().toString()
     val payload = SkillUiPayload.CuaStepPreview(outcome.step.sessionId, outcome.step.stepId,
         archivalId, targetLabel(targetPackage), outcome.effectiveClass, outcome.safeTargetLabel,
@@ -189,25 +208,25 @@ private suspend fun CuaSkillHost.cuaResult(
         record?.createdAtUtcMs ?: System.currentTimeMillis(), display?.redactedBranches ?: 0,
         display?.truncated == true, encodeCuaAuditRows(display?.rows.orEmpty())))
     if (unknown) return SkillResult.Failure(SkillFailureCode.EffectUnknown,
-        "系统执行后未获得可信回执，操控已暂停", ToolEffectState.EffectUnknown,
+        strings.text(R.string.cua_uncertain), ToolEffectState.EffectUnknown,
         if (saved) DeepLinkTarget.NodeAudit(archivalId) else null, archivalId.takeIf { saved })
-    if (!saved) return SkillResult.Failure(SkillFailureCode.VerificationFailed, "无法保存本机操控回执",
+    if (!saved) return SkillResult.Failure(SkillFailureCode.VerificationFailed, strings.text(R.string.cua_audit_fail),
         if (outcome.effectState == CuaEffectState.Dispatched) ToolEffectState.EffectUnknown else ToolEffectState.NotDispatched)
-    if (script == null && outcome.effectState == CuaEffectState.NotDispatched) return cuaUnavailable(outcome.reason).copy(
+    if (script == null && outcome.effectState == CuaEffectState.NotDispatched) return cuaUnavailable(strings, outcome.reason).copy(
         recoveryAction = DeepLinkTarget.NodeAudit(archivalId), receiptRef = archivalId,
     )
     val facts = if (script != null) {
-        val summary = script.summary()
+        val summary = script.summary(strings)
         val tree = record?.let { observationFacts(it, true, CUA_FACTS_MAX_BYTES - summary.encodeToByteArray().size - 4) }
-            ?: "没有可核验的终态节点树。"
+            ?: strings.text(R.string.cua_tree_missing)
         summary + "\n" + tree
     } else when (outcome.effectState) {
         CuaEffectState.Verified -> record?.let(::observationFacts) ?: "Verified。已核对目标应用。"
         CuaEffectState.Dispatched -> "Dispatched。Android 已确认手势送达或接受系统操作。\n" +
-            (record?.let(::observationFacts) ?: outcome.reason.safeMessage())
+            (record?.let(::observationFacts) ?: outcome.reason.safeMessage(strings))
         CuaEffectState.HandedToUser -> "HandedToUser。请在选定应用手动完成「" + outcome.effectiveClass.name +
-            "」。" + if (outcome.reason == CuaBlockReason.NeedsManual) outcome.reason.safeMessage() else "当前操控已交还用户。"
-        else -> outcome.reason.safeMessage()
+            "」。" + if (outcome.reason == CuaBlockReason.NeedsManual) outcome.reason.safeMessage(strings) else "当前操控已交还用户。"
+        else -> outcome.reason.safeMessage(strings)
     }
     val source = CUA_SOURCE_PREFIX + outcome.step.sessionId + ":" + archivalId
     val jpeg = receipt.screenshotJpeg.takeIf { record != null &&
@@ -219,7 +238,7 @@ private suspend fun CuaSkillHost.cuaResult(
         digest.digest().joinToString("") { byte -> "%02x".format(byte) }
     }
     return SkillResult.Success(ModelResult(facts, listOf(source), jpegImage = jpeg, observationFingerprint = fingerprint,
-        historySummary = script?.headline() ?: operation.recap(payload)),
+        historySummary = script?.headline(strings) ?: operation.recap(payload, strings)),
         listOf(CardEnvelope(1, 0, payload.kind, UUID.randomUUID().toString(), 0, context.scope.turn.turnId,
             context.scope.turn.runId, context.callId, context.key.skillId, payload)), archivalId)
 }
@@ -282,33 +301,47 @@ private fun observationFacts(record: CuaAuditRecord, includeSnapshotId: Boolean,
 internal fun NoemaApplication.cuaTargetLabel(packageName: String): String =
     CuaRuntime.launchableTargets(this, packageName).firstOrNull()?.label ?: packageName
 
-private fun cuaUnavailable(reason: CuaBlockReason? = null) = SkillResult.Failure(
-    SkillFailureCode.Unavailable, reason.safeMessage(), ToolEffectState.NotDispatched,
+private fun cuaUnavailable(strings: FullStrings, reason: CuaBlockReason? = null) = SkillResult.Failure(
+    SkillFailureCode.Unavailable, reason.safeMessage(strings), ToolEffectState.NotDispatched,
 )
 
-internal fun CuaBlockReason?.safeMessage(): String = when (this) {
-    CuaBlockReason.TargetNotVisible -> "目标应用当前不在前台。回到目标应用后可重新观察。"
-    CuaBlockReason.NeedsManual -> "当前界面受保护，请在设备上手动完成后返回。"
-    CuaBlockReason.TargetChanged -> "节点或应用状态已变化，请根据最新界面重新定位。"
-    CuaBlockReason.PolicyDenied -> "当前操作未通过本机授权或安全复核，请检查目标区域和悬浮窗。"
-    CuaBlockReason.SelectorNotFound -> "当前窗口没有与选择器匹配的公开节点。"
-    else -> "当前无法核对选定应用，请确认读屏会话仍在运行。"
+internal fun CuaBlockReason?.safeMessage(strings: FullStrings): String = when (this) {
+    CuaBlockReason.TargetNotVisible -> strings.text(R.string.cua_background)
+    CuaBlockReason.NeedsManual -> strings.text(R.string.cua_protected)
+    CuaBlockReason.TargetChanged -> strings.text(R.string.cua_changed)
+    CuaBlockReason.PolicyDenied -> strings.text(R.string.cua_denied)
+    CuaBlockReason.SelectorNotFound -> strings.text(R.string.cua_selector)
+    else -> strings.text(R.string.cua_unavailable)
 }
 
-private fun CuaOperation.recap(payload: SkillUiPayload.CuaStepPreview): String {
+private fun CuaOperation.recap(payload: SkillUiPayload.CuaStepPreview, strings: FullStrings): String {
     fun CuaPoint.label() = "$x,$y"
     val target = when (this) {
-        CuaOperation.LaunchTarget, CuaOperation.Observe -> payload.targetAppLabel
+        CuaOperation.LaunchTarget, CuaOperation.Observe, is CuaOperation.SwitchApp -> payload.targetAppLabel
         is CuaOperation.Tap -> point?.label() ?: nodeRef.orEmpty()
-        is CuaOperation.Swipe -> direction?.name ?: "${start?.label()} → ${end?.label()}"
+        is CuaOperation.Swipe -> direction?.let { strings.text(when (it) {
+            CuaSwipeDirection.Up -> R.string.cua_swipe_up
+            CuaSwipeDirection.Down -> R.string.cua_swipe_down
+            CuaSwipeDirection.Left -> R.string.cua_swipe_left
+            CuaSwipeDirection.Right -> R.string.cua_swipe_right
+        }) } ?: "${start?.label()} → ${end?.label()}"
         is CuaOperation.InputText -> point?.label() ?: nodeRef.orEmpty()
-        is CuaOperation.SystemAction -> action.name.uppercase()
+        is CuaOperation.SystemAction -> strings.text(if (action == CuaSystemAction.Back) R.string.cua_back else R.string.cua_home)
+        is CuaOperation.NodeGesture -> strings.text(when (kind) {
+            CuaNodeGesture.LongPress -> R.string.cuat_long_press
+            CuaNodeGesture.DoubleTap -> R.string.cuat_double_tap
+            CuaNodeGesture.DragDrop -> R.string.cuat_drag_and_drop
+            CuaNodeGesture.ImeAction -> R.string.cuat_ime_action
+            CuaNodeGesture.ImeNext -> R.string.cua_next_field
+            CuaNodeGesture.ImePrevious -> R.string.cua_previous_field
+        }) + " " + listOfNotNull(nodeRef, destination).joinToString(" → ")
+        CuaOperation.Recents -> strings.text(R.string.cua_recents)
     }
     val result = when (payload.effectState) {
-        CuaEffectState.Verified -> if (this == CuaOperation.LaunchTarget) "已打开" else "已观察"
-        CuaEffectState.Dispatched -> "已送达"
-        CuaEffectState.HandedToUser -> "已交还用户"
-        else -> "未完成"
+        CuaEffectState.Verified -> if (this == CuaOperation.LaunchTarget) strings.text(R.string.cua_opened) else strings.text(R.string.cua_observed)
+        CuaEffectState.Dispatched -> strings.text(R.string.cua_delivered)
+        CuaEffectState.HandedToUser -> strings.text(R.string.cua_handed_off)
+        else -> strings.text(R.string.cua_incomplete)
     }
     return "${target.take(96).trimEnd { it.isHighSurrogate() }}: $result"
 }
@@ -335,32 +368,48 @@ private val cuaRules = """
 """.trimIndent()
 
 private enum class CuaTool(
-    val id: String, val title: String, val purpose: String, val effect: SkillEffect,
+    val id: String, val title: Int, val purpose: Int, val effect: SkillEffect,
     val schema: JsonObject, val rules: String,
 ) {
-    Launch("launch_target", "打开选定应用", "打开用户为本轮选定的应用并观察当前窗口", SkillEffect.DeviceWrite,
+    Launch("launch_target", R.string.cuat_launch_target, R.string.cuat_desc_launch_target, SkillEffect.DeviceWrite,
         emptySchema, "无需提供包名。打开后返回稳定界面和可用截图。"),
-    Observe("observe", "观察当前界面", "读取选定应用最新的脱敏界面和控件", SkillEffect.Read,
+    Switch("switch_app", R.string.cuat_switch_app, R.string.cuat_desc_switch_app, SkillEffect.DeviceWrite,
+        schema("packageName" to property("string", 3, 255)), "只允许本机用户为当前会话选择并复核签名的应用。"),
+    Observe("observe", R.string.cuat_observe, R.string.cuat_desc_observe, SkillEffect.Read,
         emptySchema, "返回屏幕像素边界、短节点 ID 和可用截图。"),
-    Tap("tap", "点击公开控件", "向当前窗口已校验的单个公开控件送达点击", SkillEffect.DeviceWrite,
+    Tap("tap", R.string.cuat_tap, R.string.cuat_desc_tap, SkillEffect.DeviceWrite,
         schema("snapshotId" to snapshotProperty, "nodeId" to nodeProperty, "x" to coordinateProperty,
             "y" to coordinateProperty, required = emptyList()),
         "传最新返回的 nodeId，或同时提供 0..1000 的 x、y。"),
-    Swipe("swipe", "滑动公开区域", "在一个可安全滑动的当前区域执行真实手势", SkillEffect.DeviceWrite,
+    LongPress("long_press", R.string.cuat_long_press, R.string.cuat_desc_long_press, SkillEffect.DeviceWrite,
+        schema("snapshotId" to snapshotProperty, "nodeId" to nodeProperty), "仅支持最新快照中的具名公开控件，等待本机确认。"),
+    DoubleTap("double_tap", R.string.cuat_double_tap, R.string.cuat_desc_double_tap, SkillEffect.DeviceWrite,
+        schema("snapshotId" to snapshotProperty, "nodeId" to nodeProperty), "两次触点之间复核，窗口或控件变化时停止。"),
+    DragDrop("drag_and_drop", R.string.cuat_drag_and_drop, R.string.cuat_desc_drag_and_drop, SkillEffect.DeviceWrite,
+        schema("snapshotId" to snapshotProperty, "nodeId" to nodeProperty, "destinationNodeId" to nodeProperty),
+        "源节点和目的节点必须来自当前同一快照。"),
+    Ime("ime_action", R.string.cuat_ime_action, R.string.cuat_desc_ime_action, SkillEffect.DeviceWrite,
+        schema("snapshotId" to snapshotProperty, "nodeId" to nodeProperty, "action" to enumProperty("enter", "next", "previous"),
+            required = listOf("snapshotId", "nodeId")), "next / previous 仅在当前系统 EditorInfo 精确匹配时移动字段。enter 可能提交表单，未知内容交由用户。"),
+    Swipe("swipe", R.string.cuat_swipe, R.string.cuat_desc_swipe, SkillEffect.DeviceWrite,
         schema("snapshotId" to snapshotProperty, "nodeId" to nodeProperty, "direction" to enumProperty("up", "down", "left", "right"),
             "startX" to coordinateProperty, "startY" to coordinateProperty, "endX" to coordinateProperty,
             "endY" to coordinateProperty, required = emptyList()),
         "提供 direction（手指移动方向，可指定 nodeId），或提供 startX、startY、endX、endY 四个坐标。"),
-    Text("input_text", "填写普通文字", "点击已识别的普通编辑框，经重新核对后填入文字", SkillEffect.DeviceWrite,
+    Text("input_text", R.string.cuat_input_text, R.string.cuat_desc_input_text, SkillEffect.DeviceWrite,
         schema("snapshotId" to snapshotProperty, "nodeId" to nodeProperty, "x" to coordinateProperty, "y" to coordinateProperty,
             "text" to property("string", 1, 1_000), required = listOf("text")),
         "提供 text 和 nodeId 或 x、y。本机先聚焦，再填写普通文字。"),
-    RunScript("run_script", "执行本地界面脚本", "在选定应用顺序执行最多 30 步并统一返回结果", SkillEffect.DeviceWrite,
+    RunMacro("run_macro", R.string.cuat_run_macro, R.string.cuat_desc_run_macro, SkillEffect.DeviceWrite,
+        schema("name" to property("string", 1, 80), "parameters" to Json.parseToJsonElement(
+            """{"type":"object","additionalProperties":{"type":"string","maxLength":1000}}""").jsonObject,
+            required = listOf("name")), "用户提供已保存的名称，参数仅填入普通文字控件。同名多项或应用签名变化时拒绝执行。"),
+    RunScript("run_script", R.string.cuat_run_script, R.string.cuat_desc_run_script, SkillEffect.DeviceWrite,
         CuaScriptJson.schema,
         "steps 的 action 支持 tap、input_text、swipe、wait、wait_for、back、home。tap / input_text / wait_for 选择一种目标。滑动可使用 direction 与可选目标，或四个端点坐标。wait 提供 durationMs，wait_for 可设置 timeoutMs。逐步核验，遇到拦截立即停止。"),
-    System("system_action", "返回或回主屏幕", "在核对选定应用窗口后执行 Android 返回或主屏幕操作", SkillEffect.DeviceWrite,
-        schema("snapshotId" to snapshotProperty, "action" to enumProperty("BACK", "HOME"), required = listOf("action")),
-        "只能使用 BACK 或 HOME。离开选定应用后无法操控其他应用。");
+    System("system_action", R.string.cuat_system_action, R.string.cuat_desc_system_action, SkillEffect.DeviceWrite,
+        schema("snapshotId" to snapshotProperty, "action" to enumProperty("BACK", "HOME", "RECENTS"), required = listOf("action")),
+        "BACK 或 HOME 作用于选定窗口。RECENTS 交由用户手动打开最近任务。");
 
     fun operation(args: JsonObject): CuaOperation? {
         val nodeId = args.string("nodeId")?.takeIf(nodePattern::matches)
@@ -368,6 +417,22 @@ private enum class CuaTool(
         val point = args.point("x", "y")
         val hasPoint = "x" in args || "y" in args
         return when (this) {
+            LongPress, DoubleTap, DragDrop, Ime -> {
+                if (args.string("snapshotId").isNullOrBlank() || nodeId == null) return null
+                val dest = args.string("destinationNodeId")
+                if (this == DragDrop && (dest == null || !nodePattern.matches(dest) || dest == nodeId)) return null
+                val kind = when (this) { LongPress -> CuaNodeGesture.LongPress; DoubleTap -> CuaNodeGesture.DoubleTap
+                    DragDrop -> CuaNodeGesture.DragDrop
+                    else -> when (args.string("action")) {
+                        null, "enter" -> CuaNodeGesture.ImeAction
+                        "next" -> CuaNodeGesture.ImeNext
+                        "previous" -> CuaNodeGesture.ImePrevious
+                        else -> return null
+                    }
+                }
+                CuaOperation.NodeGesture(kind, nodeId, dest)
+            }
+            Switch -> args.string("packageName")?.let(CuaOperation::SwitchApp)
             Launch -> CuaOperation.LaunchTarget
             Observe -> CuaOperation.Observe
             Tap -> if (hasPoint && nodeId == null && point != null || !hasPoint && nodeId != null) CuaOperation.Tap(nodeId, point)
@@ -386,36 +451,75 @@ private enum class CuaTool(
             }
             Text -> if (hasPoint && nodeId == null && point != null || !hasPoint && nodeId != null)
                 args.string("text")?.let { CuaOperation.InputText(nodeId, it, point) } else null
-            System -> CuaSystemAction.entries.firstOrNull { it.name.equals(args.string("action"), ignoreCase = true) }
+            System -> if (args.string("action").equals("RECENTS", ignoreCase = true)) CuaOperation.Recents else CuaSystemAction.entries.firstOrNull { it.name.equals(args.string("action"), ignoreCase = true) }
                 ?.let(CuaOperation::SystemAction)
-            RunScript -> null
+            RunScript, RunMacro -> null
         }
     }
 }
 
-internal fun CuaScriptReceipt.headline(): String {
+internal fun CuaScriptReceipt.headline(strings: FullStrings): String {
     val info = when (stop) {
-        null -> "已完成"
-        CuaScriptStop.Stopped -> "已急停"
-        CuaScriptStop.Blocked -> "本机安全复核未通过"
-        CuaScriptStop.TargetNotVisible -> "目标应用不在前台"
-        CuaScriptStop.TargetMissing -> "未找到所选控件"
-        CuaScriptStop.TimedOut -> "达到脚本等待上限"
-        CuaScriptStop.HandedToUser -> "HandedToUser · 请在目标应用手动完成"
-        CuaScriptStop.EffectUnknown -> "没有获得可信的系统执行回执"
+        null -> strings.text(R.string.runtime_complete)
+        CuaScriptStop.Stopped -> strings.text(R.string.runtime_stopped)
+        CuaScriptStop.Blocked -> strings.text(R.string.runtime_blocked)
+        CuaScriptStop.TargetNotVisible -> strings.text(R.string.runtime_target_background)
+        CuaScriptStop.TargetMissing -> strings.text(R.string.runtime_target_missing)
+        CuaScriptStop.TimedOut -> strings.text(R.string.runtime_timed_out)
+        CuaScriptStop.HandedToUser -> strings.text(R.string.runtime_handed_off)
+        CuaScriptStop.EffectUnknown -> strings.text(R.string.runtime_unknown_effect)
     }
-    return "本地脚本 ${steps.size}/${totalSteps} 步 · $info"
+    return strings.text(R.string.cua_script_outcome, steps.size, totalSteps, info)
 }
 
-internal fun CuaScriptReceipt.summary(): String = buildString {
-    append(headline())
+internal fun CuaScriptReceipt.summary(strings: FullStrings, display: Boolean = false): String = buildString {
+    append(headline(strings))
     val completedAction = terminal?.result?.effectiveClass
-    if (stop == CuaScriptStop.HandedToUser && completedAction != null) append(" · ").append(completedAction.name)
+    if (stop == CuaScriptStop.HandedToUser && completedAction != null) append(" · ").append(if (display) strings.text(cuaOutcomeLabel(completedAction.name)) else completedAction.name)
     for (step in steps) {
-        append("\n").append(step.index).append(" ").append(step.action).append(" · ")
-        append(step.result?.effectState?.name ?: "未完成").append(" · ").append(step.elapsedMs).append(" ms")
+        append("\n").append(step.index).append(" ").append(if (display) strings.text(cuaOperationLabel(step.action)) else step.action).append(" · ")
+        append(step.result?.effectState?.let { if (display) strings.text(cuaOutcomeLabel(it.name)) else it.name } ?: strings.text(R.string.cua_incomplete)).append(" · ").append(step.elapsedMs).append(" ms")
     }
-    if (terminal?.screenshotJpeg == null) append("\n终态截图不可用。")
+    if (terminal?.screenshotJpeg == null) append(strings.text(R.string.cua_no_final_image))
+}
+
+private fun cuaOutcomeLabel(value: String): Int = when (value) {
+    "Observe" -> dev.noema.design.R.string.card_observe
+    "Scroll" -> dev.noema.design.R.string.card_scroll
+    "Select" -> dev.noema.design.R.string.card_select
+    "Edit" -> dev.noema.design.R.string.card_edit
+    "Send" -> dev.noema.design.R.string.card_send
+    "Delete" -> dev.noema.design.R.string.card_delete
+    "Pay" -> dev.noema.design.R.string.card_pay
+    "Transfer" -> dev.noema.design.R.string.card_transfer
+    "GrantSensitivePermission" -> dev.noema.design.R.string.card_grant_sensitive_permission
+    "Handoff" -> dev.noema.design.R.string.card_manual_action
+    "Verified" -> dev.noema.design.R.string.card_effect_verified
+    "Dispatched" -> dev.noema.design.R.string.card_dispatched
+    "EffectUnknown" -> dev.noema.design.R.string.card_needs_reconciliation
+    "NotDispatched" -> dev.noema.design.R.string.card_not_dispatched
+    "HandedToUser" -> dev.noema.design.R.string.card_waiting_for_user
+    "AwaitingApproval" -> dev.noema.design.R.string.card_waiting_for_confirmation
+    "Proposed" -> dev.noema.design.R.string.card_preview
+    else -> dev.noema.design.R.string.card_unknown_action
+}
+
+private fun cuaOperationLabel(value: String): Int = when (value) {
+    "tap" -> R.string.cuat_tap
+    "input_text" -> R.string.cuat_input_text
+    "swipe" -> R.string.cuat_swipe
+    "back" -> R.string.cua_back
+    "home" -> R.string.cua_home
+    "wait" -> R.string.cua_wait
+    "wait_for" -> R.string.cua_wait_for
+    "assert" -> R.string.cua_verify
+    "assert_exists" -> R.string.cua_verify
+    "long_press" -> R.string.cuat_long_press
+    "double_tap" -> R.string.cuat_double_tap
+    "drag_drop" -> R.string.cuat_drag_and_drop
+    "ime_action" -> R.string.cuat_ime_action
+    "observe" -> R.string.cuat_observe
+    else -> R.string.cua_step
 }
 
 private fun JsonObject.point(xKey: String, yKey: String): CuaPoint? {

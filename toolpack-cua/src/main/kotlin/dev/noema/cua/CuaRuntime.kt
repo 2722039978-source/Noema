@@ -43,6 +43,7 @@ object CuaRuntime {
     private var service: NoemaAccessibilityService? = null
     private var overlay: CuaOverlayControl? = null
     private var installed: InstalledTarget? = null
+    private var approvedApps: Map<String, InstalledTarget> = emptyMap()
     private var task: CuaTaskAuthorization? = null
     private var windowId: Int? = null
     private var windowVersion = 0L
@@ -51,15 +52,24 @@ object CuaRuntime {
     private var lastScreenshotRequestAt: Long? = null
     private var notificationStarted = 0L
     private var volumeObserved = false
+    private data class Review(
+        val claim: CuaApprovalClaim, val signer: String, val snapshot: UiTreeSnapshot, val request: CuaStepRequest,
+        val started: Long, val expiresAt: Long, val completion: CompletableDeferred<CuaToolReceipt>,
+    )
+    private var review: Review? = null
+    private var pauseAfterStep = false
     private var inFlight: Dispatched? = null
     private var activeScript: ActiveScript? = null
     private val seenCalls = mutableSetOf<String>()
     private val stopListeners = mutableSetOf<(String, StopReason) -> Unit>()
 
-    fun initialize(context: Context, notificationIcon: Int) = synchronized(gate) {
+    internal fun text(resource: Int): String = platform?.ui?.getString(resource).orEmpty()
+
+    fun initialize(context: Context, notificationIcon: Int,
+        localizedResources: (Context) -> android.content.res.Resources = { it.resources }) = synchronized(gate) {
         if (platform != null) return@synchronized
         val app = context.applicationContext
-        platform = CuaPlatform(app, notificationIcon).also(CuaPlatform::dismiss)
+        platform = CuaPlatform(app, notificationIcon, localizedResources).also(CuaPlatform::dismiss)
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -85,15 +95,27 @@ object CuaRuntime {
         platform?.takeIf { it.context.packageName == context.packageName }
     }?.targets(packageName).orEmpty()
 
+    fun profileHandoffs(context: Context): List<ProfileHandoff> = synchronized(gate) {
+        platform?.takeIf { it.context.packageName == context.packageName }
+    }?.profileHandoffs().orEmpty()
+
+    fun openProfileHandoff(context: Context, target: ProfileHandoff): Boolean = synchronized(gate) {
+        if (Looper.myLooper() != Looper.getMainLooper()) return false
+        val local = platform?.takeIf { it.context.packageName == context.packageName } ?: return false
+        closeLocked(StopReason.User, CuaPhase.Stopped)
+        local.openProfileHandoff(target)
+    }
+
     fun prepare(
         context: Context, targetPackage: String, pageId: String, conversationId: String?, modelBinding: String,
-        expectedSignerSetSha256: String? = null,
+        expectedSignerSetSha256: String? = null, allowedPackages: Set<String> = setOf(targetPackage),
     ): String? = synchronized(gate) {
         if (Looper.myLooper() != Looper.getMainLooper()) return null
         val local = platform?.takeIf { it.context.packageName == context.packageName } ?: return null
         if (service == null || overlay == null || !local.unlocked() || !local.overlayAllowed() ||
             !local.notificationsAvailable()) return null
-        val target = local.targetIdentity(targetPackage) ?: return null
+        val identities = pinCuaTargets(targetPackage, allowedPackages, local::targetIdentity) ?: return null
+        val target = identities.getValue(targetPackage)
         if (expectedSignerSetSha256 != null && target.signerSetSha256 != expectedSignerSetSha256) return null
         if (pageId.isBlank() || modelBinding.isBlank() || conversationId?.isBlank() == true) return null
         if (armed()) {
@@ -102,13 +124,14 @@ object CuaRuntime {
         }
         state.value.sessionId?.let { overlay?.stop(it) }
         installed = target
+        approvedApps = identities
         task = CuaTaskAuthorization(pageId, conversationId, modelBinding = modelBinding)
         delivered = null
         windowId = null
         seenCalls.clear()
         advanceWindow()
         val id = UUID.randomUUID().toString()
-        mutableState.value = CuaSessionView(CuaPhase.Arming, id, targetPackage, 0, state.value.epoch + 1)
+        mutableState.value = CuaSessionView(CuaPhase.Arming, id, targetPackage, 0, state.value.epoch + 1, allowedPackages = identities.keys.toSet())
         handler.postDelayed({ synchronized(gate) {
             if (state.value.sessionId == id && task?.owner == null && armed()) {
                 closeLocked(StopReason.HostCancelled, CuaPhase.Stopped)
@@ -125,13 +148,14 @@ object CuaRuntime {
             val current = state.value
             var epoch = current.epoch
             if (previous.owner != null) {
+                cancelReview()
                 epoch++
                 delivered = null
                 seenCalls.clear()
                 advanceWindow()
                 scheduleCollection()
             }
-            mutableState.value = current.copy(epoch = epoch, stepLabel = "准备目标应用")
+            mutableState.value = current.copy(epoch = epoch, stepLabel = CuaOverlayText(R.string.cua_overlay_prepare))
             true
         }
 
@@ -146,7 +170,7 @@ object CuaRuntime {
     }
 
     fun currentTask(scope: SessionScope): CuaSessionView? = synchronized(gate) {
-        state.value.takeIf { it.phase == CuaPhase.Observing && it.targetPackage != null && task?.owns(scope) == true }
+        state.value.takeIf { it.phase == CuaPhase.Observing && !it.userPaused && it.targetPackage != null && task?.owns(scope) == true }
     }
 
     fun ownsActiveTurn(scope: SessionScope.Persistent): Boolean = synchronized(gate) {
@@ -173,11 +197,23 @@ object CuaRuntime {
             return false
         }
         notificationStarted = SystemClock.uptimeMillis()
-        mutableState.value = staged.copy(phase = CuaPhase.Observing, stepLabel = "等待对话任务")
+        mutableState.value = staged.copy(phase = CuaPhase.Observing, stepLabel = CuaOverlayText(R.string.cua_overlay_waiting))
         scheduleCollection()
         handler.removeCallbacks(watchdog)
         handler.postDelayed(watchdog, WATCHDOG_MS)
         true
+    }
+
+    /** Called only by the local takeover dialog. End capture before displaying the OS task overview. */
+    fun openRecentsFromCenter(activity: Activity, sessionId: String): Boolean = synchronized(gate) {
+        val current = state.value
+        val local = platform ?: return false
+        val connected = service ?: return false
+        if (Looper.myLooper() != Looper.getMainLooper() || activity.isDestroyed || activity.isFinishing ||
+            activity.packageName != local.context.packageName || !local.unlocked() || current.sessionId != sessionId ||
+            current.phase != CuaPhase.HandedOff || !current.recentsHandoff) return false
+        if (!closeLocked(StopReason.User, CuaPhase.Stopped)) return false
+        connected.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS)
     }
 
     fun stopNow(reason: StopReason): Boolean = synchronized(gate) { closeLocked(reason, CuaPhase.Stopped) }
@@ -197,13 +233,13 @@ object CuaRuntime {
         val current = state.value
         val id = windowId ?: return null
         val target = current.targetPackage ?: return null
-        if (current.sessionId != sessionId || current.phase != CuaPhase.Observing || baseFailure() != null) return null
+        if (current.sessionId != sessionId || current.phase != CuaPhase.Observing || current.userPaused || baseFailure() != null) return null
         CuaProjectionBinding(sessionId, current.epoch, target, id, current.displayId)
     }
 
     fun isCurrent(binding: CuaProjectionBinding): Boolean = synchronized(gate) {
         val current = state.value
-        current.phase == CuaPhase.Observing && current.sessionId == binding.sessionId && current.epoch == binding.epoch &&
+        current.phase == CuaPhase.Observing && !current.userPaused && current.sessionId == binding.sessionId && current.epoch == binding.epoch &&
             current.targetPackage == binding.packageName && windowId == binding.windowId && current.displayId == binding.displayId &&
             baseFailure() == null && platform?.notificationVisible() == true
     }
@@ -251,21 +287,27 @@ object CuaRuntime {
     }
 
     internal fun onWindowEvent(connected: NoemaAccessibilityService, event: AccessibilityEvent) = synchronized(gate) {
-        if (service !== connected || state.value.phase !in listeningPhases) return@synchronized
+        if (service !== connected || state.value.userPaused || state.value.phase !in listeningPhases) return@synchronized
         val windowChange = event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
             event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         val targetEvent = event.packageName?.toString() == state.value.targetPackage && event.windowId == windowId
         if (windowChange || targetEvent) {
+            val pending = review
+            if (pending != null && Build.VERSION.SDK_INT >= 29 && event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED &&
+                event.windowChanges == android.view.accessibility.AccessibilityEvent.WINDOWS_CHANGE_BOUNDS &&
+                overlay?.ownsWindow(pending.request.step.sessionId, event.windowId) == true) return@synchronized
             advanceWindow()
             if (state.value.phase == CuaPhase.Observing) scheduleCollection()
         }
     }
 
-    suspend fun runScript(script: CuaScript, request: CuaStepRequest): CuaScriptReceipt =
+    suspend fun runScript(script: CuaScript, request: CuaStepRequest, expectedTarget: CuaReplayableScript? = null): CuaScriptReceipt =
         withContext(Dispatchers.Main.immediate) {
             val reservation = synchronized(gate) {
                 val target = installed
-                if (!ownsRequest(request, CuaPhase.Observing) || !dispatchReady(request.step.sessionId) ||
+                if ((expectedTarget != null && (expectedTarget.targetPackage != target?.packageName ||
+                        expectedTarget.signerSetSha256 != target.signerSetSha256)) ||
+                    !ownsRequest(request, CuaPhase.Observing) || !dispatchReady(request.step.sessionId) ||
                     (script.steps.any { it.target is CuaScriptTarget.Node } &&
                         (delivered == null || (request.snapshotId != null && request.snapshotId != delivered?.snapshot?.snapshotId))) ||
                     target == null || seenCalls.size >= MAX_STEPS || !seenCalls.add(request.step.callId)
@@ -275,9 +317,8 @@ object CuaRuntime {
             }
             try {
                 val result = CuaScriptRunner().run(script, request.copy(scriptId = reservation.id)) { perform(it) }
-                val original = reservation.initial
-                val replayable = if (result.completed) script.withReplayTargets { ref ->
-                    original?.stableSelector(ref)
+                val replayable = if (result.completed) script.withReplayTargets { index, ref ->
+                    reservation.selectors[index to ref]
                 }?.let { CuaReplayableScript(reservation.targetPackage, reservation.signerSetSha256, it) } else null
                 result.copy(replayable = replayable)
             } finally {
@@ -293,6 +334,30 @@ object CuaRuntime {
         }
     }
 
+    fun setOverlayPaused(sessionId: String, pause: Boolean): Boolean = synchronized(gate) {
+        val view = state.value
+        if (Looper.myLooper() != Looper.getMainLooper() || view.sessionId != sessionId || !dispatchReady(sessionId)) return false
+        if (view.phase == CuaPhase.Executing && pause && inFlight != null) {
+            pauseAfterStep = true
+            mutableState.value = view.copy(stepLabel = CuaOverlayText(R.string.cua_overlay_pausing))
+            return true
+        }
+        if (view.phase != CuaPhase.Observing || view.userPaused == pause || inFlight != null) return false
+        cancelReview()
+        delivered = null
+        advanceWindow()
+        mutableState.value = view.copy(userPaused = pause, epoch = view.epoch + 1, stepLabel = if (pause) CuaOverlayText(R.string.cua_overlay_paused_by_user) else CuaOverlayText(R.string.cua_overlay_observe_again))
+        if (!pause) scheduleCollection()
+        true
+    }
+
+    private fun cancelReview() {
+        val old = review ?: return
+        review = null
+        overlay?.clearReview(old.request.step.sessionId, old.claim.id)
+        old.completion.complete(receipt(old.request, old.started, reason = CuaBlockReason.InvalidApproval))
+    }
+
     suspend fun perform(request: CuaStepRequest, launchFrom: Activity? = null): CuaToolReceipt =
         withContext(Dispatchers.Main.immediate) {
             val completion = CompletableDeferred<CuaToolReceipt>()
@@ -301,19 +366,20 @@ object CuaRuntime {
                 synchronized(gate) { evaluate(request, launchFrom, started, completion) } ?: completion.await()
             } finally {
                 synchronized(gate) {
-                    if (inFlight?.request === request) closeLocked(StopReason.HostCancelled, CuaPhase.Paused)
+                    if (review?.request?.step == request.step) cancelReview()
+                    if (inFlight?.request?.step == request.step) closeLocked(StopReason.HostCancelled, CuaPhase.Paused)
                 }
             }
             if (request.captureImage && Build.VERSION.SDK_INT >= 30 && outcome.record != null &&
                 outcome.result.effectState in setOf(CuaEffectState.Verified, CuaEffectState.Dispatched)
-            ) appendScreenshot(request, started, outcome) else outcome
+            ) appendScreenshot(if (request.operation is CuaOperation.SwitchApp) request.copy(epoch = outcome.record.epoch) else request, started, outcome) else outcome
         }
 
     private fun evaluate(
         request: CuaStepRequest, launchFrom: Activity?, started: Long, completion: CompletableDeferred<CuaToolReceipt>,
     ): CuaToolReceipt? {
         fun blocked(reason: CuaBlockReason = CuaBlockReason.TargetChanged) = receipt(request, started, reason = reason)
-        if (!ownsRequest(request, CuaPhase.Observing) ||
+        if (state.value.userPaused || review != null || !ownsRequest(request, CuaPhase.Observing) ||
             (request.scriptId == null && (seenCalls.size >= MAX_STEPS || !seenCalls.add(request.step.callId)))
         ) return blocked()
         if (!dispatchReady(request.step.sessionId)) return blocked(CuaBlockReason.PolicyDenied)
@@ -321,24 +387,65 @@ object CuaRuntime {
         val pkg = current.targetPackage ?: return blocked()
         val connected = service ?: return blocked()
         var manual = false
+        if (request.operation is CuaOperation.SwitchApp) {
+            if (request.scriptId != null || request.operation.packageName == pkg || inFlight != null) return blocked()
+            val destination = approvedApps[request.operation.packageName] ?: return blocked(CuaBlockReason.PolicyDenied)
+            val local = platform ?: return blocked()
+            if (local.targetIdentity(destination.packageName) != destination) return blocked(CuaBlockReason.TargetChanged)
+            val intent = local.launchIntent(destination) ?: return blocked(CuaBlockReason.TargetNotVisible)
+            val sourceWindow = connected.withCurrentWindow(pkg, onManual = { manual = true }) { collectWindow(it) }
+            if (manual || sourceWindow?.hasPassword == true || sourceWindow?.screenHazard != null) return handoff(request, started)
+            val appVisible = launchFrom?.takeIf { it.hasWindowFocus() && !it.isFinishing && !it.isDestroyed }
+            if (sourceWindow == null && appVisible == null) return blocked(CuaBlockReason.TargetNotVisible)
+            if (!dispatchReady(request.step.sessionId) || !request.callerActive()) return blocked()
+            installed = destination
+            delivered = null
+            windowId = null
+            advanceWindow()
+            val next = current.epoch + 1
+            mutableState.value = current.copy(targetPackage = destination.packageName, epoch = next)
+            val flight = begin(request.copy(epoch = next), CuaActionClass.Observe, destination.packageName,
+                CuaOverlayText(R.string.cua_overlay_open_named, destination.packageName), started, completion, LAUNCH_TIMEOUT_MS)
+            if (!canContinue(flight)) { finish(flight, CuaEffectState.NotDispatched); return null }
+            flight.attempted = true
+            if (runCatching { (appVisible ?: connected).startActivity(intent) }.isFailure) finish(flight, CuaEffectState.EffectUnknown)
+            else awaitLaunchedWindow(flight)
+            return null
+        }
         if (request.operation == CuaOperation.Observe || request.operation == CuaOperation.LaunchTarget) {
-            mutableState.value = current.copy(stepLabel = "读取目标界面")
+            mutableState.value = current.copy(stepLabel = CuaOverlayText(R.string.cua_overlay_reading))
             val captured = collectCurrent { manual = true }
             if (captured != null) {
                 if (captured.tree.hasPassword || (request.scriptId != null && captured.tree.screenHazard != null)) {
                     return handoff(request, started, record = captured.record)
                 }
-                val label = if (request.operation == CuaOperation.LaunchTarget) "目标应用已在前台" else "脱敏节点"
+                val label = if (request.operation == CuaOperation.LaunchTarget) text(R.string.cua_foreground) else text(R.string.cua_safe_nodes)
+                val condition = request.condition
+                val matched = condition?.let { captured.matches(it) }
+                if (matched == true && condition is CuaScriptTarget.Node) {
+                    val expected = activeScript?.initial?.candidates?.get(condition.nodeId)
+                    val currentRef = expected?.let(captured.tree::rebound)
+                    if (currentRef != null) rememberSelector(request, condition.nodeId, currentRef, captured.tree)
+                }
                 delivered = captured.tree
                 return receipt(request, started, CuaActionClass.Observe, label, CuaEffectState.Verified, captured.record)
-                    .copy(conditionMatched = request.condition?.let { captured.matches(it) })
+                    .copy(conditionMatched = matched)
             }
             delivered = null
             if (manual) return handoff(request, started)
             if (request.operation == CuaOperation.Observe) return blocked(CuaBlockReason.TargetNotVisible)
             return launch(request, launchFrom, started, completion)
         }
+        if (request.operation == CuaOperation.Recents) {
+            val receipt = handoff(request, started)
+            if (state.value.phase == CuaPhase.HandedOff) mutableState.value = state.value.copy(recentsHandoff = true)
+            return receipt
+        }
+        if (request.operation is CuaOperation.NodeGesture && (request.snapshotId == null || request.scriptId != null)) return blocked()
         val previous = if (request.scriptId == null) delivered else activeScript?.initial
+        val second = (request.operation as? CuaOperation.NodeGesture)?.destination?.let {
+            previous?.candidates?.get(it) ?: return blocked()
+        }
         val priorCandidate = request.operation.nodeRef?.let { previous?.candidates?.get(it) ?: return blocked() }
         val expectedWindow = previous?.snapshot?.windowId.takeIf { priorCandidate != null }
         val evaluated = connected.withCurrentWindow(pkg, expectedWindow, onManual = { manual = true }) { window ->
@@ -353,16 +460,72 @@ object CuaRuntime {
                     blocked(CuaBlockReason.SelectorNotFound),
                 )
             }
-            val target = CuaDispatchTarget(request, if (priorCandidate != null) checkNotNull(previous).snapshot else fresh.snapshot)
-            val operation = rebindNode(request.operation, expected, fresh) ?: return@withCurrentWindow WindowEvaluation(blocked())
+            val target = CuaDispatchTarget(request, if (priorCandidate != null) checkNotNull(previous).snapshot else fresh.snapshot, second)
+            val operation = rebindNode(request.operation, expected, fresh, target.destination) ?: return@withCurrentWindow WindowEvaluation(blocked())
             val overlayBounds = overlay?.touchBounds(request.step.sessionId)
                 ?: return@withCurrentWindow WindowEvaluation(blocked(CuaBlockReason.PolicyDenied))
             if (!target.matches(state.value, task, CuaPhase.Observing, window.windowId) || !dispatchReady(request.step.sessionId)) {
                 return@withCurrentWindow WindowEvaluation(blocked())
             }
+            request.operation.nodeRef?.let { originalRef ->
+                operation.nodeRef?.let { rememberSelector(request, originalRef, it, fresh) }
+            }
             val actual = CuaGesturePolicy.evaluate(operation, fresh, window.coverage + overlayBounds)
+            if (actual.boundEditor && (request.scriptId != null || request.snapshotId == null)) {
+                return@withCurrentWindow WindowEvaluation(handoff(request, started, actual, publishCollection(fresh).record))
+            }
             WindowEvaluation(when (val disposition = disposition(target, actual)) {
-                is CuaDisposition.HumanOnly, is CuaDisposition.Ask -> {
+                is CuaDisposition.Ask -> {
+                    val node = actual.candidate
+                    val signer = installed?.signerSetSha256
+                    val logical = expected != null && node != null && expected.fingerprint == node.fingerprint &&
+                        (request.operation.nodeRef != null || request.operation.selector != null)
+                    val effect = disposition.action.effect
+                    val button = request.operation is CuaOperation.Tap && node?.hazard == effect && node.clickable
+                    val entity = if (node?.addressField == true && request.operation is CuaOperation.InputText) request.operation.value
+                    else overlayReviewEntity(effect, actual.label, node?.contentDesc)
+                    val addressEdit = request.operation is CuaOperation.InputText && node?.addressField == true
+                    val actionable = actual.gesture != null || actual.nodeClick || button || addressEdit
+                    val unknownPayload = effect == CuaActionClass.Send && fresh.hitCandidates.any { it.editable || it.ordinaryField || it.role == CuaNodeRole.Input }
+                    if (!logical || !actionable || unknownPayload || entity == null || signer == null || !reviewable(window, fresh) ||
+                        (effect in setOf(CuaActionClass.Send, CuaActionClass.Delete) && !button)) {
+                        handoff(request, started, actual, publishCollection(fresh).record)
+                    } else {
+                        val ticket = Review(CuaApprovalClaim(UUID.randomUUID().toString(), request.step, disposition.action.target, effect),
+                            signer, fresh.snapshot, request, started, SystemClock.uptimeMillis() + 30_000, completion)
+                        review = ticket
+                        val label = when {
+                            actual.boundEditor && request.operation is CuaOperation.InputText -> CuaOverlayText(R.string.cua_overlay_insert, request.operation.value)
+                            request.operation is CuaOperation.NodeGesture -> request.operation.kind.overlayText()
+                            effect == CuaActionClass.Send -> CuaOverlayText(R.string.cua_overlay_send)
+                            effect == CuaActionClass.Delete -> CuaOverlayText(R.string.cua_overlay_delete)
+                            else -> CuaOverlayText(R.string.cua_overlay_execute_step)
+                        }
+                        val offer = CuaOverlayReview(ticket.claim.id, pkg, label, entity)
+                        val shown = overlay?.review(request.step.sessionId, offer) { accept ->
+                            synchronized(gate) {
+                                if (review === ticket && Looper.myLooper() == Looper.getMainLooper()) {
+                                    overlay?.clearReview(request.step.sessionId, ticket.claim.id)
+                                    if (!accept || !ownsRequest(request, CuaPhase.Observing) || !dispatchReady(request.step.sessionId) ||
+                                        state.value.userPaused || installed?.signerSetSha256 != signer || SystemClock.uptimeMillis() >= ticket.expiresAt) {
+                                        cancelReview()
+                                    } else {
+                                        try { dispatch(request, target, expected, actual, connected, started, completion, ticket) }
+                                        finally { if (review === ticket) cancelReview() }
+                                    }
+                                }
+                            }
+                        } == true
+                        if (shown) {
+                            handler.postDelayed({ synchronized(gate) { if (review === ticket) cancelReview() } }, 30_000L)
+                            null
+                        } else {
+                            review = null
+                            handoff(request, started, actual, publishCollection(fresh).record)
+                        }
+                    }
+                }
+                is CuaDisposition.HumanOnly -> {
                     handoff(request, started, actual, publishCollection(fresh).record)
                 }
                 is CuaDisposition.Eligible -> dispatch(request, target, expected, actual, connected, started, completion)
@@ -373,11 +536,21 @@ object CuaRuntime {
         return evaluated.immediate
     }
 
-    private fun rebindNode(operation: CuaOperation, expected: LocalWindow.Candidate?, tree: LocalWindow.Collection): CuaOperation? {
+    private fun rebindNode(operation: CuaOperation, expected: LocalWindow.Candidate?, tree: LocalWindow.Collection,
+        second: LocalWindow.Candidate? = null): CuaOperation? {
         if (expected == null) return operation
         val ref = tree.rebound(expected) ?: return null
         if (tree.candidates[ref]?.fingerprint != expected.fingerprint) return null
         return when (operation) {
+            is CuaOperation.NodeGesture -> {
+                val destination = second?.let { next ->
+                    val key = tree.rebound(next) ?: return null
+                    if (tree.candidates[key]?.fingerprint != next.fingerprint) return null
+                    key
+                }
+                if ((destination == null) != (operation.destination == null)) return null
+                operation.copy(nodeRef = ref, destination = destination)
+            }
             is CuaOperation.Tap -> operation.copy(nodeRef = ref, selector = null)
             is CuaOperation.Swipe -> operation.copy(nodeRef = ref, selector = null)
             is CuaOperation.InputText -> CuaOperation.InputText(ref, operation.value)
@@ -389,22 +562,26 @@ object CuaRuntime {
         request: CuaStepRequest, started: Long, actual: CuaActionTarget? = null, record: CuaAuditRecord? = null,
     ): CuaToolReceipt {
         val outcome = receipt(request, started, actual?.effect ?: CuaActionClass.Handoff,
-            actual?.label ?: "请在目标应用手动完成", CuaEffectState.HandedToUser, record, CuaBlockReason.NeedsManual)
+            actual?.label?.takeIf(String::isNotBlank) ?: text(R.string.cua_overlay_handed_off), CuaEffectState.HandedToUser, record, CuaBlockReason.NeedsManual)
         closeLocked(StopReason.HandedOff, CuaPhase.HandedOff)
         return outcome
     }
 
-    private fun disposition(target: CuaDispatchTarget, actual: CuaActionTarget): CuaDisposition {
+    private fun reviewable(window: LocalWindow, tree: LocalWindow.Collection) = window.unobscured && tree.proofComplete &&
+        !tree.snapshot.truncated && !tree.hasSensitiveContent && !tree.hasPassword && tree.redactedCount == 0 && tree.masked.isEmpty()
+
+    private fun disposition(target: CuaDispatchTarget, actual: CuaActionTarget, ticket: Review? = null): CuaDisposition {
         val request = target.request
         val local = CuaTarget(target.snapshot.packageName, target.snapshot.windowId,
             actual.candidate?.identity ?: "window", target.snapshot.windowVersion.toString() + ":" +
-                (actual.candidate?.fingerprint ?: target.snapshot.snapshotId), request.epoch)
+                (actual.candidate?.fingerprint ?: target.snapshot.snapshotId) + actual.destination?.let { ":" + it.fingerprint }.orEmpty(), request.epoch)
         if (actual.effect == CuaActionClass.Handoff) return CuaDisposition.HumanOnly(local, HumanFinalStep.SensitiveInput)
         val offered = when (actual.effect) {
             CuaActionClass.Send -> CuaAction.Send(local)
             CuaActionClass.Delete -> CuaAction.Delete(local)
+            CuaActionClass.Edit -> CuaAction.Edit(local, request.step.argsDigest)
             else -> when (request.operation) {
-                is CuaOperation.Tap, is CuaOperation.SystemAction -> CuaAction.Select(local)
+                is CuaOperation.Tap, is CuaOperation.SystemAction, is CuaOperation.NodeGesture -> CuaAction.Select(local)
                 is CuaOperation.Swipe -> CuaAction.Scroll(local, true)
                 is CuaOperation.InputText -> CuaAction.Edit(local, request.step.argsDigest)
                 else -> CuaAction.Observe(local)
@@ -412,22 +589,32 @@ object CuaRuntime {
         }
         return CuaSafetyInterceptor.intercept(offered, ObservedCuaTarget(local, actual.effect, request.step),
             CuaSafetyInterceptor { _, observed ->
-                if (observed.effectiveClass == CuaActionClass.Unknown) LocalDecision.Deny else LocalDecision.Allow
+                when {
+                    observed.effectiveClass == CuaActionClass.Unknown -> LocalDecision.Deny
+                    request.operation is CuaOperation.NodeGesture || actual.boundEditor ||
+                        (request.operation is CuaOperation.InputText && actual.needsUrlApproval) -> LocalDecision.Ask
+                    else -> LocalDecision.Allow
+                }
+            }, ticket?.claim, CuaApprovalConsumer { claim ->
+                if (review !== ticket || ticket == null || claim != ticket.claim || SystemClock.uptimeMillis() >= ticket.expiresAt ||
+                    installed?.signerSetSha256 != ticket.signer || state.value.userPaused) false
+                else { review = null; true }
             })
     }
 
     private fun dispatch(
         request: CuaStepRequest, target: CuaDispatchTarget, expected: LocalWindow.Candidate?, actual: CuaActionTarget,
-        connected: NoemaAccessibilityService, started: Long, completion: CompletableDeferred<CuaToolReceipt>,
+        connected: NoemaAccessibilityService, started: Long, completion: CompletableDeferred<CuaToolReceipt>, ticket: Review? = null,
     ): CuaToolReceipt? {
         val name = when (request.operation) {
-            is CuaOperation.Tap -> "点击「" + actual.label.take(22) + "」"
-            is CuaOperation.Swipe -> "滑动页面"
-            is CuaOperation.InputText -> "输入文字"
-            is CuaOperation.SystemAction -> if (request.operation.action == CuaSystemAction.Back) "返回上一级" else "回到主屏幕"
+            is CuaOperation.Tap -> CuaOverlayText(R.string.cua_overlay_tap, actual.label.take(22))
+            is CuaOperation.NodeGesture -> request.operation.kind.overlayText()
+            is CuaOperation.Swipe -> CuaOverlayText(R.string.cua_overlay_swipe)
+            is CuaOperation.InputText -> CuaOverlayText(R.string.cua_overlay_input)
+            is CuaOperation.SystemAction -> if (request.operation.action == CuaSystemAction.Back) CuaOverlayText(R.string.cua_overlay_back) else CuaOverlayText(R.string.cua_overlay_home)
             else -> return receipt(request, started, reason = CuaBlockReason.PolicyDenied)
         }
-        val flight = begin(request, actual.effect, actual.label, name, started, completion)
+        val flight = begin(request, actual.effect, actual.label.ifBlank { text(R.string.cua_window) }, name, started, completion)
         var manual = false
         var manualObservation: Observation? = null
         val dispatched = connected.withCurrentWindow(target.snapshot.packageName, target.snapshot.windowId,
@@ -439,7 +626,7 @@ object CuaRuntime {
                 manualObservation = publishCollection(fresh)
                 return@withCurrentWindow false
             }
-            val operation = rebindNode(request.operation, expected, fresh) ?: return@withCurrentWindow false
+            val operation = rebindNode(request.operation, expected, fresh, target.destination) ?: return@withCurrentWindow false
             val selector = request.operation.selector
             if (selector != null && CuaViewFinder(fresh.snapshot.roots).findFirst(selector)?.nodeRef != operation.nodeRef) {
                 return@withCurrentWindow false
@@ -448,11 +635,19 @@ object CuaRuntime {
             if (!actual.matches(checked) || !canContinue(flight) ||
                 !target.matches(state.value, task, CuaPhase.Executing, window.windowId)
             ) return@withCurrentWindow false
-            dispatchChecked(flight, operation, checked, window, connected)
+            if (ticket != null) {
+                if (!reviewable(window, fresh) || fresh.snapshot.copy(snapshotId = ticket.snapshot.snapshotId) != ticket.snapshot ||
+                    disposition(target, checked, ticket) !is CuaDisposition.Approved) return@withCurrentWindow false
+                flight.localApproval = true
+            }
+            val nodeClick = ticket != null && operation is CuaOperation.Tap && checked.candidate?.hazard == checked.effect &&
+                checked.effect in setOf(CuaActionClass.Send, CuaActionClass.Delete)
+            dispatchChecked(flight, operation, if (nodeClick) checked.copy(nodeClick = true) else checked, window, connected)
             true
         }
         if (dispatched != true) {
-            if (manual) finish(flight, CuaEffectState.HandedToUser, manualObservation, CuaBlockReason.NeedsManual)
+            if (ticket != null && review === ticket) review = null
+            if (manual || ticket != null) finish(flight, CuaEffectState.HandedToUser, manualObservation, CuaBlockReason.NeedsManual)
             else finish(flight, CuaEffectState.NotDispatched, reason = CuaBlockReason.TargetChanged)
         }
         return null
@@ -467,13 +662,40 @@ object CuaRuntime {
                 if (actual.nodeClick) {
                     val node = checkNotNull(actual.candidate)
                     flight.attempted = true
-                    deliveredAction(flight, runCatching { window.click(node) }.getOrDefault(false))
+                    deliveredAction(flight, runCatching { window.click(node, flight.effect.takeIf { flight.localApproval }) }.getOrDefault(false))
                 } else sendGesture(flight, connected, checkNotNull(actual.gesture)) { deliveredAction(flight, it) }
+            }
+            is CuaOperation.NodeGesture -> {
+                if (!flight.localApproval) { finish(flight, CuaEffectState.NotDispatched); return }
+                val node = requireNotNull(actual.candidate)
+                when (operation.kind) {
+                    CuaNodeGesture.ImeNext, CuaNodeGesture.ImePrevious ->
+                        actThroughEditor(flight, operation, actual, connected, window.windowId)
+                    CuaNodeGesture.LongPress, CuaNodeGesture.ImeAction -> {
+                        flight.attempted = true
+                        deliveredAction(flight, runCatching { window.nodeGesture(node, operation.kind) }.getOrDefault(false))
+                    }
+                    CuaNodeGesture.DoubleTap -> sendGesture(flight, connected, requireNotNull(actual.gesture)) { completed ->
+                        if (completed) continueNodeGesture(flight, operation, actual, connected, window.windowId)
+                        else finish(flight, CuaEffectState.EffectUnknown)
+                    }
+                    CuaNodeGesture.DragDrop -> {
+                        flight.attempted = true
+                        val started = runCatching { window.nodeGesture(node, operation.kind) }.getOrDefault(false)
+                        if (started) continueNodeGesture(flight, operation, actual, connected, window.windowId)
+                        else finish(flight, CuaEffectState.EffectUnknown)
+                    }
+                }
             }
             is CuaOperation.Swipe -> sendGesture(flight, connected, checkNotNull(actual.gesture)) { deliveredAction(flight, it) }
             is CuaOperation.InputText -> {
                 val field = checkNotNull(actual.candidate)
-                if (field.focused) sendText(flight, window, field, operation.value)
+                if (field.addressField && !flight.localApproval) {
+                    finish(flight, CuaEffectState.HandedToUser, reason = CuaBlockReason.NeedsManual)
+                    return
+                }
+                if (actual.boundEditor) actThroughEditor(flight, operation, actual, connected, window.windowId)
+                else if (field.focused) sendText(flight, window, field, operation.value)
                 else {
                     val targetWindow = window.windowId
                     sendGesture(flight, connected, checkNotNull(actual.gesture)) { completed ->
@@ -490,6 +712,76 @@ object CuaRuntime {
             }
             else -> finish(flight, CuaEffectState.NotDispatched)
         }
+    }
+
+    private fun actThroughEditor(
+        flight: Dispatched, operation: CuaOperation, original: CuaActionTarget,
+        service: NoemaAccessibilityService, windowId: Int,
+    ) {
+        val field = original.candidate
+        val pkg = state.value.targetPackage
+        if (!flight.localApproval || !canContinue(flight) || field?.resourceId == null || pkg == null) {
+            finish(flight, CuaEffectState.HandedToUser, reason = CuaBlockReason.NeedsManual)
+            return
+        }
+        val lease = runCatching { service.openEditorLease() }.getOrNull()
+        if (lease == null) {
+            finish(flight, CuaEffectState.HandedToUser, reason = CuaBlockReason.NeedsManual)
+            return
+        }
+        flight.releaseEditor = lease
+        handler.postDelayed({ synchronized(gate) {
+            if (inFlight !== flight) return@synchronized
+            val covers = overlay?.touchBounds(flight.request.step.sessionId)
+            val sent = if (covers == null || !canContinue(flight)) false else service.withCurrentWindow(pkg, windowId, onManual = {}) { window ->
+                val tree = collectWindow(window)
+                if (!reviewable(window, tree)) return@withCurrentWindow false
+                val rebound = rebindNode(operation, field, tree) ?: return@withCurrentWindow false
+                val checked = CuaGesturePolicy.evaluate(rebound, tree, window.coverage + covers)
+                if (!original.matches(checked) || !canContinue(flight)) return@withCurrentWindow false
+                try {
+                    service.actOnBoundEditor(pkg, field.resourceId, operation) { flight.attempted = true }
+                } catch (_: RuntimeException) { false }
+            } == true
+            // Editor connection writes do not acknowledge delivery. Never read the field value or blindly retry.
+            if (sent || flight.attempted) finish(flight, CuaEffectState.EffectUnknown)
+            else finish(flight, CuaEffectState.HandedToUser, reason = CuaBlockReason.NeedsManual)
+        } }, 250L)
+    }
+
+    /** Check both endpoints again under the dispatch gate after the first OS action. */
+    private fun continueNodeGesture(
+        flight: Dispatched, operation: CuaOperation.NodeGesture, original: CuaActionTarget,
+        connected: NoemaAccessibilityService, windowId: Int,
+    ) {
+        val firstEnded = android.os.SystemClock.uptimeMillis()
+        handler.postDelayed({ synchronized(gate) {
+            if (inFlight !== flight) return@synchronized
+            val pkg = state.value.targetPackage
+            val covers = overlay?.touchBounds(flight.request.step.sessionId)
+            if (pkg == null || covers == null || !canContinue(flight) || !flight.localApproval) {
+                finish(flight, CuaEffectState.EffectUnknown)
+                return@synchronized
+            }
+            val completed = connected.withCurrentWindow(pkg, windowId, onManual = {}) { window ->
+                val tree = collectWindow(window)
+                val rebound = rebindNode(operation, original.candidate, tree, original.destination) ?: return@withCurrentWindow false
+                val drag = operation.kind == CuaNodeGesture.DragDrop
+                val checked = CuaGesturePolicy.evaluate(rebound, tree, window.coverage + covers, continuingDrag = drag)
+                if (!original.matches(checked) || !canContinue(flight)) return@withCurrentWindow false
+                if (drag) {
+                    val dest = checked.destination ?: return@withCurrentWindow false
+                    deliveredAction(flight, runCatching { window.nodeGesture(dest, operation.kind, drop = true) }.getOrDefault(false))
+                } else {
+                    if (android.os.SystemClock.uptimeMillis() - firstEnded >= android.view.ViewConfiguration.getDoubleTapTimeout()) {
+                        return@withCurrentWindow false
+                    }
+                    sendGesture(flight, connected, requireNotNull(checked.gesture)) { deliveredAction(flight, it) }
+                }
+                true
+            }
+            if (completed != true) finish(flight, CuaEffectState.EffectUnknown)
+        } }, 60L)
     }
 
     private fun sendGesture(
@@ -591,7 +883,7 @@ object CuaRuntime {
             !source.hasWindowFocus() || source.isFinishing || source.isDestroyed
         ) return receipt(request, started, reason = CuaBlockReason.PolicyDenied)
         val intent = local.launchIntent(target) ?: return receipt(request, started, reason = CuaBlockReason.PolicyDenied)
-        val flight = begin(request, CuaActionClass.Observe, "打开目标应用", "打开目标应用", started, completion, LAUNCH_TIMEOUT_MS)
+        val flight = begin(request, CuaActionClass.Observe, text(R.string.cua_overlay_open_target), CuaOverlayText(R.string.cua_overlay_open_target), started, completion, LAUNCH_TIMEOUT_MS)
         if (!canContinue(flight) || !source.hasWindowFocus() || source.isFinishing || source.isDestroyed) {
             finish(flight, CuaEffectState.NotDispatched)
             return null
@@ -643,12 +935,12 @@ object CuaRuntime {
         ownsRequest(flight.request, CuaPhase.Executing) && dispatchReady(flight.request.step.sessionId)
 
     private fun begin(
-        request: CuaStepRequest, effect: CuaActionClass, label: String, stepLabel: String, started: Long,
+        request: CuaStepRequest, effect: CuaActionClass, label: String, stepLabel: CuaOverlayText, started: Long,
         completion: CompletableDeferred<CuaToolReceipt>, timeoutMs: Long = RECEIPT_TIMEOUT_MS,
     ): Dispatched {
         val flight = Dispatched(request, effect, label, started, completion)
         inFlight = flight
-        mutableState.value = state.value.copy(phase = CuaPhase.Executing, stepLabel = stepLabel)
+        mutableState.value = state.value.copy(phase = CuaPhase.Executing, stepLabel = stepLabel, stepNumber = state.value.stepNumber + 1)
         handler.postDelayed({ synchronized(gate) {
             if (inFlight === flight) finish(flight, flight.stopEffect())
         } }, timeoutMs)
@@ -659,10 +951,11 @@ object CuaRuntime {
         flight: Dispatched, effect: CuaEffectState, captured: Observation? = null, reason: CuaBlockReason? = null,
     ) {
         if (inFlight !== flight) return
+        inFlight?.closeEditor()
         inFlight = null
         val result = receipt(
             flight.request, flight.started, if (effect == CuaEffectState.HandedToUser) CuaActionClass.Handoff else flight.effect,
-            flight.label, effect, captured?.record, reason,
+            flight.label, effect, captured?.record, reason, flight.localApproval,
         )
         when {
             effect == CuaEffectState.EffectUnknown -> closeLocked(StopReason.UnknownEffect, CuaPhase.Paused)
@@ -670,8 +963,11 @@ object CuaRuntime {
             else -> {
                 if (effect == CuaEffectState.Dispatched || effect == CuaEffectState.Verified) delivered = captured?.tree
                 if (captured == null) advanceWindow()
-                mutableState.value = state.value.copy(phase = CuaPhase.Observing, stepLabel = "核对目标窗口")
-                if (captured == null) scheduleCollection()
+                mutableState.value = state.value.copy(phase = CuaPhase.Observing, stepLabel = CuaOverlayText(R.string.cua_overlay_checking))
+                if (pauseAfterStep) {
+                    pauseAfterStep = false
+                    setOverlayPaused(flight.request.step.sessionId, true)
+                } else if (captured == null) scheduleCollection()
             }
         }
         flight.completion.complete(result)
@@ -679,11 +975,11 @@ object CuaRuntime {
 
     private fun receipt(
         request: CuaStepRequest, started: Long, action: CuaActionClass = CuaActionClass.Unknown,
-        label: String = "已屏蔽目标", effect: CuaEffectState = CuaEffectState.NotDispatched,
-        record: CuaAuditRecord? = null, reason: CuaBlockReason? = null,
+        label: String = text(R.string.cua_hidden_target), effect: CuaEffectState = CuaEffectState.NotDispatched,
+        record: CuaAuditRecord? = null, reason: CuaBlockReason? = null, approvedLocally: Boolean = false,
     ): CuaToolReceipt {
         val risk = when {
-            effect == CuaEffectState.HandedToUser -> CuaRisk.High
+            effect == CuaEffectState.HandedToUser || approvedLocally -> CuaRisk.High
             effect == CuaEffectState.NotDispatched -> CuaRisk.Blocked
             action == CuaActionClass.Observe -> CuaRisk.ReadOnly
             else -> CuaRisk.Low
@@ -691,7 +987,7 @@ object CuaRuntime {
         val decision = when (effect) {
             CuaEffectState.HandedToUser -> DecisionKind.Ask
             CuaEffectState.NotDispatched -> DecisionKind.Deny
-            else -> DecisionKind.Allow
+            else -> if (approvedLocally) DecisionKind.Ask else DecisionKind.Allow
         }
         val result = CuaStepResult(record?.snapshotId ?: request.snapshotId, request.step, action, label, risk, decision,
             effect, (SystemClock.uptimeMillis() - started).coerceAtLeast(0), reason)
@@ -737,6 +1033,12 @@ object CuaRuntime {
         mutableSnapshot.value = captured.snapshot
         mutableAudit.value = (audit.value + report).takeLast(MAX_AUDIT)
         return Observation(captured, report, coverage)
+    }
+
+    private fun rememberSelector(request: CuaStepRequest, sourceRef: String, currentRef: String, tree: LocalWindow.Collection) {
+        val index = request.scriptIndex ?: return
+        val script = activeScript?.takeIf { it.id == request.scriptId } ?: return
+        tree.stableSelector(currentRef)?.let { script.selectors[index to sourceRef] = it }
     }
 
     private fun LocalWindow.Collection.stableSelector(ref: String): ElementSelector? {
@@ -810,7 +1112,7 @@ object CuaRuntime {
                                 delivered = after.tree
                                 val refreshed = publishCollection(after.tree).record
                                 receipt(request, started, outcome.result.effectiveClass, outcome.result.safeTargetLabel,
-                                    outcome.result.effectState, refreshed, outcome.result.reason).copy(screenshotJpeg = jpeg)
+                                    outcome.result.effectState, refreshed, outcome.result.reason, outcome.result.decision == DecisionKind.Ask).copy(screenshotJpeg = jpeg)
                             }
                         } finally {
                             read.bitmap.recycle()
@@ -869,27 +1171,31 @@ object CuaRuntime {
         val current = state.value
         if (!armed()) return false
         val id = checkNotNull(current.sessionId)
+        cancelReview()
         val owner = task?.owner
         val dispatched = inFlight
+        pauseAfterStep = false
         val keepPrompt = finalPhase == CuaPhase.Completed || finalPhase == CuaPhase.HandedOff
+        inFlight?.closeEditor()
         inFlight = null
         activeScript = null
         if (finalPhase != CuaPhase.HandedOff) task = null
         installed = null
+        approvedApps = emptyMap()
         delivered = null
         windowId = null
         handler.removeCallbacks(watchdog)
         handler.removeCallbacks(collector)
-        mutableState.value = current.copy(phase = finalPhase, epoch = current.epoch + 1, stopReason = reason,
+        mutableState.value = current.copy(phase = finalPhase, epoch = current.epoch + 1, stopReason = reason, allowedPackages = emptySet(), recentsHandoff = false,
             stepLabel = when (finalPhase) {
-                CuaPhase.Completed -> "任务已完成"
-                CuaPhase.HandedOff -> "请在目标应用手动完成"
+                CuaPhase.Completed -> CuaOverlayText(R.string.cua_overlay_completed)
+                CuaPhase.HandedOff -> CuaOverlayText(R.string.cua_overlay_handed_off)
                 else -> null
             })
         advanceWindow()
         if (dispatched != null) {
             dispatched.completion.complete(receipt(dispatched.request, dispatched.started, dispatched.effect,
-                dispatched.label, dispatched.stopEffect()))
+                dispatched.label, dispatched.stopEffect(), approvedLocally = dispatched.localApproval))
         }
         val cleanup = Runnable {
             synchronized(gate) {
@@ -916,7 +1222,7 @@ object CuaRuntime {
     }
 
     private val collector = Runnable { synchronized(gate) {
-        if (state.value.phase == CuaPhase.Observing && live == null) collectCurrent()
+        if (state.value.phase == CuaPhase.Observing && !state.value.userPaused && live == null) collectCurrent()
     } }
     private val watchdog = object : Runnable {
         override fun run() = synchronized(gate) {
@@ -927,7 +1233,7 @@ object CuaRuntime {
                 (SystemClock.uptimeMillis() - notificationStarted > NOTIFICATION_GRACE_MS && platform?.notificationVisible() != true)
             ) closeLocked(failure ?: StopReason.PermissionLost, CuaPhase.Stopped)
             else {
-                if (current.phase == CuaPhase.Observing && live == null) scheduleCollection()
+                if (current.phase == CuaPhase.Observing && !current.userPaused && live == null) scheduleCollection()
                 handler.postDelayed(this, WATCHDOG_MS)
             }
             Unit
@@ -938,6 +1244,13 @@ object CuaRuntime {
         val request: CuaStepRequest, val effect: CuaActionClass, val label: String, val started: Long,
         val completion: CompletableDeferred<CuaToolReceipt>,
     ) {
+        var releaseEditor: (() -> Unit)? = null
+        fun closeEditor() {
+            val release = releaseEditor ?: return
+            releaseEditor = null
+            runCatching { release() }
+        }
+        var localApproval = false
         var attempted = false
         var acknowledged = false
 
@@ -950,6 +1263,7 @@ object CuaRuntime {
 
     private data class ActiveScript(
         val id: String, val initial: LocalWindow.Collection?, val targetPackage: String, val signerSetSha256: String,
+        val selectors: MutableMap<Pair<Int, String>, ElementSelector> = mutableMapOf(),
     )
     private data class Observation(val tree: LocalWindow.Collection, val record: CuaAuditRecord, val coverage: List<NodeBounds>)
     private data class ScreenshotObservation(val tree: LocalWindow.Collection, val plan: CuaScreenshotPlan)

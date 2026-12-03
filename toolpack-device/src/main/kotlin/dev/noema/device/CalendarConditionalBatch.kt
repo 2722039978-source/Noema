@@ -24,8 +24,10 @@ internal data class CalendarProviderIdentity(
             component == "com.android.providers.calendar.CalendarProvider2"
 }
 
+@kotlinx.serialization.Serializable
 internal data class CalendarReminderRow(val id: Long, val minutes: Int, val method: Int)
 
+@kotlinx.serialization.Serializable
 internal data class CalendarWriteEvidence(
     val eventId: Long,
     val calendarId: Long,

@@ -8,6 +8,7 @@ import dev.noema.skills.SessionScope
 import dev.noema.skills.PreviewKind
 import dev.noema.skills.WorkspaceContentSource
 import dev.noema.skills.WorkspaceFileRef
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertArrayEquals
@@ -22,6 +23,36 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class AndroidWorkspaceStoreTest {
+    @Test fun directoryAndRenameRollbackTogetherWhenOneEndpointChanges() = runBlocking {
+        withFixture { database, context ->
+            val store = AndroidWorkspaceStore(context, database)
+            val sessions = RoomPersistentSessionStore(database, store)
+            val root = store.ensureDefaultManaged()
+            val id = root.workspaceId
+            val first = sessions.open()
+            val initial = store.access(first, setOf(id), root)
+            val created = requireNotNull(initial.writeText(id, "source.txt", "old".encodeToByteArray(), "create"))
+            val turn = sessions.open()
+            val access = store.access(turn, setOf(id), root)
+            requireNotNull(access.changeManagedPath(id, "folder", "mkdir", null, null, "mkdir"))
+            val directory = access.list(id, null).single { it.directory }
+            assertTrue(access.list(id, directory.resourceId).isEmpty())
+            assertEquals(null, access.changeManagedPath(id, "source.txt", "delete", null, "f".repeat(64), "stale"))
+            val source = access.list(id, null).single { !it.directory }
+            val revision = requireNotNull(access.managedRevision(WorkspaceFileRef(id, source.resourceId)))
+            assertEquals(2, access.changeManagedPath(id, "source.txt", "rename", "folder/dest.txt", created.sha256, "rename", revision)?.size)
+            val dest = access.list(id, directory.resourceId).single()
+            assertArrayEquals("old".encodeToByteArray(), access.read(WorkspaceFileRef(id,dest.resourceId)).use { it.readBytes() })
+            val other = store.access(sessions.open(), setOf(id), root)
+            requireNotNull(other.writeText(id, "folder/dest.txt", "new".encodeToByteArray(), "another"))
+            val token = UUID.randomUUID().toString()
+            val undo = store.undoTurn(turn, token, store.approvals.approveUndo(turn, token, store.turnOperations(turn)))
+            assertTrue(undo.items.all { it is UndoItem.Skipped })
+            assertTrue(access.list(id, null).none { it.name == "source.txt" })
+            assertArrayEquals("new".encodeToByteArray(), access.read(WorkspaceFileRef(id,dest.resourceId)).use { it.readBytes() })
+        }
+    }
+
     @Test
     fun managedAgentWritesNestedFilesAndUndoRestoresTheOriginalWithoutReplaying() = runBlocking {
         withFixture { database, context ->
@@ -216,16 +247,77 @@ class AndroidWorkspaceStoreTest {
         return access(scope, setOf(id)).read(file).use { it.readBytes() }
     }
 
-    private suspend fun withFixture(block: suspend (NoemaDatabase, Context) -> Unit) {
+    @Test fun collectorWaitsForVerifiedArtifactToPublishItsBlobReference() = runBlocking {
+        withFixture { db, context ->
+            val sessions = RoomPersistentSessionStore(db, AndroidWorkspaceStore(context, db))
+            val owner = sessions.open()
+            val verifying = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val publish = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val repository = PersistentArtifactRepository(context, db) { _, _ ->
+                verifying.complete(Unit)
+                publish.await()
+                true
+            }
+            val data = "in-flight-payload".encodeToByteArray()
+            val writer = async {
+                repository.writeOwned(owner, "save", "proof.txt", "text/plain", dev.noema.skills.PreviewKind.Text, data)
+            }
+            verifying.await()
+            val collector = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { StorageGc(db).collect() }
+            assertFalse(collector.isCompleted)
+            publish.complete(Unit)
+            val record = writer.await()
+            collector.await()
+            assertTrue(requireNotNull(repository.open(record.artifactId)).bytes.contentEquals(data))
+        }
+    }
+
+    @Test fun gcRetainsStandaloneDraftUntilItsOwningConversationIsRemoved() = runBlocking {
+        withFixture { db, context ->
+            val workspace = AndroidWorkspaceStore(context, db)
+            val sessions = RoomPersistentSessionStore(db, workspace)
+            val scope = sessions.open()
+            val bytes = "awaiting destination".encodeToByteArray()
+            val draft = workspace.stage(scope, "standalone", bytes.inputStream())
+            val folder = java.io.File(requireNotNull(db.privateFiles), "drafts/${scope.turn.turnId}/${draft.opId}")
+            val file = java.io.File(folder, "proposed-${draft.proposedHash.hex}")
+            val stale = java.io.File(folder, ".pending-stale.blob").also { it.writeText("unreferenced") }
+            StorageGc(db).collect()
+            assertTrue(file.readBytes().contentEquals(bytes))
+            assertFalse(stale.exists())
+            assertTrue(sessions.deleteConversation(scope.turn.conversationId))
+            assertFalse(folder.exists())
+        }
+    }
+
+    @Test fun gcTraversesTheAppDataAliasButNeverFollowsAnUnreferencedWorkspaceLink() = runBlocking {
+        withFixture(aliasedFilesDir = true) { db, context ->
+            val base = requireNotNull(db.privateFiles)
+            val drafts = File(base, "drafts").also { assertTrue(it.mkdirs()) }
+            val outside = File(context.filesDir, "outside").also { assertTrue(it.mkdir()) }
+            val sentinel = File(outside, "keep.txt").also { it.writeText("kept") }
+            val link = File(drafts, "stale-link").also { Files.createSymbolicLink(it.toPath(), outside.toPath()) }
+            val stale = File(drafts, "stale.txt").also { it.writeText("stale") }
+            StorageGc(db).collect()
+            assertEquals("kept", sentinel.readText())
+            assertFalse(stale.exists())
+            assertFalse(Files.exists(link.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        }
+    }
+
+    private suspend fun withFixture(aliasedFilesDir: Boolean = false, block: suspend (NoemaDatabase, Context) -> Unit) {
         val app = ApplicationProvider.getApplicationContext<Context>()
         val directory = Files.createTempDirectory(app.filesDir.toPath(), "workspace-test-").toFile()
+        val alias = if (aliasedFilesDir) File(directory.parentFile, directory.name + "-alias").also {
+            Files.createSymbolicLink(it.toPath(), directory.toPath())
+        } else null
         val filesContext = object : ContextWrapper(app) {
             override fun getApplicationContext(): Context = this
-            override fun getFilesDir(): File = directory
+            override fun getFilesDir(): File = alias ?: directory
         }
         val name = "workspace-test-${UUID.randomUUID()}.db"
         try {
-            val database = NoemaDatabase.open(app, name)
+            val database = NoemaDatabase.open(filesContext, name)
             try {
                 block(database, filesContext)
             } finally {
@@ -233,6 +325,7 @@ class AndroidWorkspaceStoreTest {
             }
         } finally {
             app.deleteDatabase(name)
+            alias?.let { Files.deleteIfExists(it.toPath()) }
             directory.deleteRecursively()
         }
     }

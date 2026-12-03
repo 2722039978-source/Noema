@@ -53,12 +53,29 @@ val officeInputs by configurations.creating {
     isTransitive = false
 }
 
+val supplementalSchemaHashes = mapOf(
+    "ctcellstyle584etype.xsb" to "17f19e11b9b408aae7b462fa4f2c0fa27d2813b4a3d2aeaec46e905442139b1d",
+    "ctcellstyles916dtype.xsb" to "9267a6531886b48a12744b587305f7c286bae684c60e8f93cd65cec8636e4c0c",
+    "ctmultileveltypea223type.xsb" to "f63b32bb917686f46ebb45a8acd7d5ca12d79cbbc20b072f991b4dd53feb7816",
+    "stdirection2ec0type.xsb" to "e27f6e95701c80258139a250d3ae05ef9f5a4c052be808cad25d1105de5e1442",
+    "stmultileveltypebc13type.xsb" to "75bd14173bbbd3c613a20d11fc0f527137806a8ad54a4b05703c55fe85841b82",
+)
+val schemaDirectory = file("src/main/resources/org/apache/poi/schemas/ooxml/system/ooxml")
+
 val officeJar = layout.buildDirectory.file("office-runtime/noema-office-runtime.jar")
 val relocateOfficeRuntime by tasks.registering {
     inputs.files(officeInputs)
+    inputs.dir(schemaDirectory)
+    inputs.property("supplementalSchemas", supplementalSchemaHashes)
     inputs.property("artifactSha256", pinnedInputs)
     outputs.file(officeJar)
     doLast {
+        val schemas = schemaDirectory.listFiles().orEmpty().filter { it.extension == "xsb" }.associateBy { it.name }
+        check(schemas.keys == supplementalSchemaHashes.keys)
+        for ((name, expected) in supplementalSchemaHashes) {
+            val actual = MessageDigest.getInstance("SHA-256").digest(schemas.getValue(name).readBytes()).joinToString("") { "%02x".format(it) }
+            check(actual == expected) { "Unexpected SHA-256 for $name" }
+        }
         val files = officeInputs.files.associateBy { it.name }
         val resources = sortedMapOf<String, ByteArray>()
         val services = sortedMapOf<String, MutableSet<String>>()

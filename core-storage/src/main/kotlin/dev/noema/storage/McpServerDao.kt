@@ -19,6 +19,7 @@ data class McpServerEntity(
     val allowLegacy: Boolean,
     val enabled: Boolean,
     val revision: Long,
+    val credentialHeader: String? = null,
 )
 
 @Dao

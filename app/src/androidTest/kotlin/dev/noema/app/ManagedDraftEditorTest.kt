@@ -22,15 +22,15 @@ class ManagedDraftEditorTest {
             attempts.size == 2
         }
 
-        compose.onNodeWithText("新建文本草稿").performClick()
-        compose.onNodeWithContentDescription("草稿文件名").performTextInput("../outside.txt")
-        compose.onNodeWithText("保存草稿").assertIsNotEnabled()
-        compose.onNodeWithContentDescription("草稿文件名").performTextReplacement("notes.txt")
-        compose.onNodeWithContentDescription("草稿内容").performTextInput("第一行\n第二行")
-        compose.onNodeWithText("保存草稿").performClick()
-        compose.onNodeWithText("未能保存草稿，检查文件名或存储空间后重试。").assertExists()
-        compose.onNodeWithText("保存草稿").performClick()
-        compose.onNodeWithText("保存草稿").assertDoesNotExist()
+        compose.onNodeWithText(testLabel(R.string.ui_new_text_draft)).performClick()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_draft_filename)).performTextInput("../outside.txt")
+        compose.onNodeWithText(testLabel(R.string.save_draft)).assertIsNotEnabled()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_draft_filename)).performTextReplacement("notes.txt")
+        compose.onNodeWithContentDescription(testLabel(R.string.label_draft_content)).performTextInput("第一行\n第二行")
+        compose.onNodeWithText(testLabel(R.string.save_draft)).performClick()
+        compose.onNodeWithText(testLabel(R.string.label_unable_to_save_the_draft_check_the)).assertExists()
+        compose.onNodeWithText(testLabel(R.string.save_draft)).performClick()
+        compose.onNodeWithText(testLabel(R.string.save_draft)).assertDoesNotExist()
 
         compose.runOnIdle {
             assertEquals(List(2) { "notes.txt" to "第一行\n第二行" }, attempts)
@@ -41,7 +41,7 @@ class ManagedDraftEditorTest {
         showWorkspace(WorkspaceRootCapability.SafWritable) { _, _ ->
             error("SAF cannot invoke the managed draft callback")
         }
-        compose.onNodeWithText("新建文本草稿").assertDoesNotExist()
+        compose.onNodeWithText(testLabel(R.string.ui_new_text_draft)).assertDoesNotExist()
     }
 
     private fun showWorkspace(

@@ -17,6 +17,7 @@ class ProjectionPreflightDeviceTest {
         ActivityScenario.launch<ProjectionFixtureActivity>(intent).use { scenario ->
             scenario.onActivity { activity ->
                 var authorityChecks = 0
+                var locale = java.util.Locale.ENGLISH
                 val port = CuaProjectionPort(activity, object : CuaProjectionAuthority {
                     override fun isCurrent(binding: CuaProjectionBinding): Boolean {
                         authorityChecks++
@@ -27,7 +28,16 @@ class ProjectionPreflightDeviceTest {
                         error("Unknown template should be rejected before any current window query")
 
                     override fun onProjectionRevoked(binding: CuaProjectionBinding) = Unit
-                }, android.R.drawable.ic_dialog_info)
+                }, android.R.drawable.ic_dialog_info) { app ->
+                    val config = android.content.res.Configuration(app.resources.configuration)
+                    config.setLocale(locale)
+                    app.createConfigurationContext(config).resources
+                }
+                val english = port.label(R.string.cua_projection_title)
+                locale = java.util.Locale.SIMPLIFIED_CHINESE
+                assertNotEquals(english, port.label(R.string.cua_projection_title))
+                locale = java.util.Locale.ENGLISH
+                assertEquals(english, port.label(R.string.cua_projection_title))
                 val binding = CuaProjectionBinding("session", 1L, "unreviewed.application", 1, 0)
                 assertFalse(port.supportsTarget(binding.packageName))
                 assertNull(port.prepareConsent(activity, binding))

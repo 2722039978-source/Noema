@@ -29,6 +29,7 @@ class UserTaskForegroundService : Service() {
     private var latestStartId = 0
     private var observe: Job? = null
     private var isForeground = false
+    private var childTags = emptySet<String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -36,7 +37,7 @@ class UserTaskForegroundService : Service() {
         latestStartId = startId
         val lease = intent?.let { TaskNoticeIntents.lease(this, it, TaskNoticeIntents.START, "start") }
         if (lease != null && activeLease == lease) return START_NOT_STICKY
-        val current = host.notice.value?.takeIf { it.leaseId == lease }
+        val current = host.notice.value
         if (lease == null || current == null || !host.admitService(lease)) {
             if (activeLease == null) stopSelfResult(startId)
             return START_NOT_STICKY
@@ -62,14 +63,23 @@ class UserTaskForegroundService : Service() {
                 return START_NOT_STICKY
             }
             observe = scope.launch {
-                host.notice.collect { status ->
+                host.allNotices.collect { entries ->
+                    val status = entries.firstOrNull()
                     if (activeLease != lease) return@collect
-                    if (status?.leaseId != lease) {
+                    if (status == null || !host.isServiceCurrent(lease)) {
                         closeLease(lease, lost = false)
                         return@collect
                     }
                     try {
                         val available = TaskNotifications.actionsAvailable(this@UserTaskForegroundService)
+                        val secondary = entries.drop(1)
+                        val tags = secondary.mapTo(mutableSetOf()) { it.leaseId }
+                        for (retired in childTags - tags) manager.cancel(retired, TASK_SERVICE_NOTICE_ID)
+                        childTags = tags
+                        if (available) for (other in secondary) TaskNotifications.post(
+                            this@UserTaskForegroundService, manager, TASK_SERVICE_NOTICE_ID,
+                            TaskNotifications.running(this@UserTaskForegroundService, other, true), tag = other.leaseId,
+                        )
                         if (available) TaskNotifications.post(
                             this@UserTaskForegroundService, manager, TASK_SERVICE_NOTICE_ID,
                             TaskNotifications.running(this@UserTaskForegroundService, status, actionsAvailable = true),
@@ -117,14 +127,17 @@ class UserTaskForegroundService : Service() {
     private fun removeForeground() {
         if (isForeground) {
             isForeground = false
+            val manager = getSystemService(NotificationManager::class.java)
+            childTags.forEach { manager.cancel(it, TASK_SERVICE_NOTICE_ID) }
+            childTags = emptySet()
             stopForeground(STOP_FOREGROUND_REMOVE)
         }
     }
 
     companion object {
-        internal fun startFromVisible(activity: Activity, leaseId: String, requireActivityFocus: Boolean = true): Boolean {
+        internal fun startFromVisible(activity: Activity, leaseId: String): Boolean {
             if (!TaskNoticeIntents.validToken(leaseId) || Looper.myLooper() != Looper.getMainLooper() ||
-                activity.isFinishing || activity.isDestroyed || (requireActivityFocus && !activity.hasWindowFocus()) ||
+                activity.isFinishing || activity.isDestroyed ||
                 !taskInputUnlocked(activity)
             ) return false
             val lifecycle = (activity as? LifecycleOwner)?.lifecycle ?: return false
@@ -155,7 +168,7 @@ class UserTaskForegroundService : Service() {
             runCatching {
                 val manager = context.getSystemService(NotificationManager::class.java) ?: return
                 manager.activeNotifications.filter {
-                    it.id == TASK_APPROVAL_NOTICE_ID && it.tag?.let(TaskNoticeIntents::validToken) == true
+                    it.id in setOf(TASK_APPROVAL_NOTICE_ID, TASK_SERVICE_NOTICE_ID) && it.tag?.let(TaskNoticeIntents::validToken) == true
                 }.forEach { manager.cancel(it.tag, it.id) }
             }
         }

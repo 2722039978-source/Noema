@@ -1,0 +1,8 @@
+<resources>
+    <string name="cua_macro_name">Macro name</string>
+    <string name="cua_macro_description">Description</string>
+    <string name="cua_invalid_parameters">Enter a public text value for each macro parameter.</string>
+    <string name="cua_input_parameter">Parameter name for step %1$d (optional)</string>
+    <string name="cua_recent_apps">Open recent apps</string>
+    <string name="cua_recents_handoff">End the screen control session and open the Android task overview.</string>
+</resources>

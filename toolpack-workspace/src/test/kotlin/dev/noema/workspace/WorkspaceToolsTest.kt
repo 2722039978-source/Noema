@@ -58,6 +58,17 @@ class WorkspaceToolsTest {
         assertEquals(1, ports.readCalls)
     }
 
+    @Test fun selectedLanguageSuppliesReceiptsAndRefusals() = runBlocking {
+        val ports = Ports(WorkspaceStrings { id, _ -> "localized/${id.name}" })
+        val draft = WorkspaceDraftTool(key, ports).execute(
+            WorkspaceDraftArguments(file.workspaceId, file.resourceId, "revised"), context(ports),
+        ) as SkillResult.Success
+        assertEquals("localized/DraftStaged", draft.modelResult.facts)
+        val failed = WorkspaceReadTool(key, ports).execute(WorkspaceReadArguments(file.workspaceId, file.resourceId),
+            context(ports, key.copy(revision = "2"))) as SkillResult.Failure
+        assertEquals("localized/StaleSkill", failed.userMessage)
+    }
+
     @Test fun searchCreatesRealTextArtifactWithStableLineNumbersAndScopedSources() = runBlocking {
         val ports = Ports()
         val result = WorkspaceSearchTool(key, ports).execute(
@@ -104,7 +115,7 @@ class WorkspaceToolsTest {
     private fun context(ports: Ports, key: SkillKey = this.key) =
         ToolExecutionContext(scope, "call", key, ExecutionGrantRef("grant", "call", 1), 1, ports, setOf("exact-input"))
 
-    private inner class Ports : ToolWorkspaceAccess<SessionScope.Persistent>, WorkspaceToolOutput {
+    private inner class Ports(override val strings: WorkspaceStrings = WorkspaceStrings.Default) : ToolWorkspaceAccess<SessionScope.Persistent>, WorkspaceToolOutput {
         override val scope = this@WorkspaceToolsTest.scope
         var readCalls = 0
         var staged: ByteArray? = null

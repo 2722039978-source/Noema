@@ -23,6 +23,7 @@ data class ModelHttpFailure internal constructor(
     private val safeModelId: String?,
     private val deepSeek: Boolean,
     internal val catalogUnsupported: Boolean = false,
+    internal val setupSummary: SetupMessage? = null,
 ) {
     fun userMessage(): String = when (statusCode) {
         400 -> if (invalidModel) {
@@ -38,8 +39,41 @@ data class ModelHttpFailure internal constructor(
         else -> "HTTP $statusCode · ${summary ?: "服务商未能处理请求"}"
     }
 
-    internal fun setupMessage(): String = listOfNotNull(userMessage(), errorCode ?: errorType).joinToString(" · ")
+    internal fun setupMessage(labels: ModelSetupLabels): String {
+        val issue = if (invalidModel) SetupMessage.ModelUnavailable else when (statusCode) {
+            401, 403 -> SetupMessage.Authentication
+            402 -> SetupMessage.Payment
+            404 -> SetupMessage.NotFound
+            407 -> SetupMessage.Proxy
+            429 -> SetupMessage.RateLimited
+            else -> setupSummary ?: if (statusCode == 400) SetupMessage.UnsupportedParams else SetupMessage.Provider
+        }
+        val detail = if (invalidModel && safeModelId != null) labels.text(SetupMessage.NamedUnavailable, safeModelId)
+            else labels.text(issue)
+        val example = if (invalidModel && deepSeek) labels.text(SetupMessage.DeepSeekExample) else null
+        return listOfNotNull(detail, example, "HTTP $statusCode", errorCode ?: errorType).joinToString(" · ")
+    }
 }
+
+/** The journal stores the original local HTTP diagnostic. Match it exactly before rendering it in another locale. */
+fun localizedModelHttpFailure(message: String, labels: ModelSetupLabels): String? {
+    if (message.length > 512) return null
+    val marker = httpStatusInDiagnostic.find(message) ?: return null
+    val status = marker.groupValues[1].toInt()
+    val namedModel = message.substringAfter("模型 ID「", "").substringBefore('」').takeIf { it.isDisplayableModelId() }
+    val invalidModel = message.contains(DefaultSetupLabels.text(SetupMessage.ModelUnavailable)) ||
+        (status == 400 && (namedModel != null || message.startsWith("所选模型 ID不存在或不可用")))
+    val detail = modelHttpSummaries.firstOrNull { message.contains(DefaultSetupLabels.text(it)) }
+    val failure = ModelHttpFailure(status, null, null, detail?.let { DefaultSetupLabels.text(it) },
+        invalidModel, namedModel, message.contains("（如 deepseek-flash）"), setupSummary = detail)
+    return if (failure.userMessage() == message) failure.setupMessage(labels) else null
+}
+
+private val httpStatusInDiagnostic = Regex("""HTTP ([1-5][0-9]{2})(?:）| · |$)""")
+private val modelHttpSummaries = listOf(
+    SetupMessage.ModelUnavailable, SetupMessage.ContextLimit, SetupMessage.Overload, SetupMessage.Quota,
+    SetupMessage.Timeout, SetupMessage.TooLarge, SetupMessage.UnsupportedParams, SetupMessage.Internal, SetupMessage.ServiceUnavailable,
+)
 
 internal fun Response.modelFailure(profile: ModelProfile, secret: String): LlmStreamEvent.Failed {
     val error = readModelJson(MAX_ERROR_BYTES)?.get("error") as? JsonObject
@@ -51,17 +85,17 @@ internal fun Response.modelFailure(profile: ModelProfile, secret: String): LlmSt
     val invalidModel = providerCode in modelErrorCodes || providerType in modelErrorCodes ||
         "invalid model" in message || "未知模型" in message || "模型不存在" in message || "模型不可用" in message ||
         (modelWord.containsMatchIn(message) && modelUnavailable.any { it in message })
-    val summary = when {
-        invalidModel -> "所选模型不存在或不可用"
+    val summaryKey = when {
+        invalidModel -> SetupMessage.ModelUnavailable
         providerCode == "context_length_exceeded" || providerType == "context_length_exceeded" ||
-            "context length" in message || "context window" in message -> "请求超出模型上下文限制"
-        providerCode == "overloaded_error" || providerType == "overloaded_error" || "overload" in message -> "服务商负载过高，请稍后重试"
-        providerCode == "insufficient_quota" || providerType == "insufficient_quota" -> "服务商使用额度不足"
-        code == 408 || code == 504 || "timed out" in message || "timeout" in message -> "连接服务商超时，请稍后重试"
-        code == 413 -> "请求内容超过服务商允许的大小"
-        code == 422 -> "服务商无法处理请求参数"
-        code == 500 -> "服务商内部错误，请稍后重试"
-        code == 502 || code == 503 -> "模型服务暂不可用，请稍后重试"
+            "context length" in message || "context window" in message -> SetupMessage.ContextLimit
+        providerCode == "overloaded_error" || providerType == "overloaded_error" || "overload" in message -> SetupMessage.Overload
+        providerCode == "insufficient_quota" || providerType == "insufficient_quota" -> SetupMessage.Quota
+        code == 408 || code == 504 || "timed out" in message || "timeout" in message -> SetupMessage.Timeout
+        code == 413 -> SetupMessage.TooLarge
+        code == 422 -> SetupMessage.UnsupportedParams
+        code == 500 -> SetupMessage.Internal
+        code == 502 || code == 503 -> SetupMessage.ServiceUnavailable
         else -> null
     }
     val retry = if (code in retryableHttpCodes) retryAfterMillis(header("Retry-After")) else null
@@ -69,7 +103,7 @@ internal fun Response.modelFailure(profile: ModelProfile, secret: String): LlmSt
         401, 403 -> StreamFailure.Authentication
         407 -> StreamFailure.ProxyAuthentication
         429 -> StreamFailure.RateLimited
-        408, 502, 503, 504 -> StreamFailure.Network
+        408, 500, 502, 503, 504, 529 -> StreamFailure.Network
         else -> StreamFailure.Provider
     }
     val safeModelId = profile.modelId.takeIf {
@@ -78,8 +112,8 @@ internal fun Response.modelFailure(profile: ModelProfile, secret: String): LlmSt
     val catalogUnsupported = code in missingCatalogRoutes && !invalidModel &&
         providerCode !in rejectedCatalogRequests && providerType !in rejectedCatalogRequests
     return LlmStreamEvent.Failed(reason, retry, ModelHttpFailure(
-        code, providerCode?.safeErrorField(secret), providerType?.safeErrorField(secret), summary,
-        invalidModel, safeModelId, profile.protocol == LlmProtocol.DeepSeekChat, catalogUnsupported,
+        code, providerCode?.safeErrorField(secret), providerType?.safeErrorField(secret), summaryKey?.let { DefaultSetupLabels.text(it) },
+        invalidModel, safeModelId, profile.protocol == LlmProtocol.DeepSeekChat, catalogUnsupported, summaryKey,
     ))
 }
 
@@ -118,7 +152,7 @@ private fun retryAfterMillis(value: String?): Long? {
 private const val MAX_ERROR_BYTES = 16_384L
 private val modelWord = Regex("\\bmodel\\b")
 private val modelUnavailable = listOf("not found", "not exist", "unknown model", "is not valid", "is invalid", "not available", "no access")
-private val retryableHttpCodes = setOf(408, 429, 502, 503, 504)
+private val retryableHttpCodes = setOf(408, 429, 500, 502, 503, 504, 529)
 private val missingCatalogRoutes = setOf(404, 405, 501)
 private val rejectedCatalogRequests = setOf("authentication_error", "invalid_api_key", "permission_error", "insufficient_quota", "rate_limit_error", "rate_limit_exceeded")
 private val modelErrorCodes = setOf("invalid_model", "invalid_model_id", "model_not_found", "model_not_available", "unsupported_model")

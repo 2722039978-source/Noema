@@ -1,5 +1,9 @@
 package dev.noema.app
 
+import androidx.compose.ui.platform.LocalContext
+
+import androidx.compose.ui.res.stringResource
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -125,26 +129,46 @@ internal fun WorkspacesScreen(
     onChooseSaf: () -> Unit,
     onCreateManaged: () -> Unit,
     onReauthorize: (String) -> Unit,
+    onDeleteManaged: (suspend (String) -> Boolean)? = null,
 ) {
-    WorkspacePage("工作区", onBack) {
+    val labelContext = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pending by remember { mutableStateOf<WorkspaceRootItem?>(null) }
+    var blocked by remember { mutableStateOf(false) }
+    val target = pending
+    if (target != null) WorkspaceConfirmation(
+        WorkspaceApprovalPrompt(target.workspaceId, labelContext.getString(R.string.label_delete_managed_workspace), listOf(target.name, labelContext.getString(R.string.label_this_removes_the_workspace_s_current_files)), labelContext.getString(R.string.label_delete)),
+        onApprove = { id ->
+            pending = null
+            scope.launch { blocked = onDeleteManaged?.invoke(id) != true }
+        },
+        onCancel = { pending = null },
+    )
+    WorkspacePage(labelContext.getString(R.string.label_workspace), onBack) {
         item {
-            NoemaSettingsGroup("添加工作区") {
+            NoemaSettingsGroup(stringResource(R.string.ui_add_workspace)) {
                 ActionRow(Modifier.padding(NoemaSpacing.Medium)) {
-                    NoemaAction("新建自管工作区", onCreateManaged, NoemaActionVariant.Primary)
-                    NoemaAction("选择系统目录", onChooseSaf)
+                    NoemaAction(stringResource(R.string.ui_new_managed_workspace), onCreateManaged, NoemaActionVariant.Primary)
+                    NoemaAction(stringResource(R.string.ui_choose_system_folder), onChooseSaf)
                 }
             }
         }
-        item { WorkspaceSection("项目与目录") }
-        if (roots.isEmpty()) item { WorkspaceMessage("暂无已授权的工作区") }
+        item { WorkspaceSection(labelContext.getString(R.string.label_projects_and_folders)) }
+        if (blocked) item { WorkspaceMessage(labelContext.getString(R.string.label_reconcile_the_pending_workspace_operations_before_deleting)) }
+        if (roots.isEmpty()) item { WorkspaceMessage(labelContext.getString(R.string.label_no_authorized_workspaces)) }
         items(roots, key = WorkspaceRootItem::workspaceId) { root ->
             NoemaSettingsGroup {
                 NoemaSettingsRow(root.name, root.grantLabel, NoemaIcon.Folder, onClick = { onOpenRoot(root.workspaceId) }) {
                     WorkspaceAccessPill(root.capability)
                 }
+                if (root.capability == WorkspaceRootCapability.Managed && onDeleteManaged != null) {
+                    ActionRow(Modifier.padding(horizontal = NoemaSpacing.Content)) {
+                        NoemaAction(stringResource(R.string.ui_delete_workspace), { blocked = false; pending = root })
+                    }
+                }
                 if (root.canReauthorize) {
                     ActionRow(Modifier.padding(horizontal = NoemaSpacing.Content)) {
-                        NoemaAction("重新授权", { onReauthorize(root.workspaceId) }, NoemaActionVariant.Primary)
+                        NoemaAction(stringResource(R.string.ui_reauthorize), { onReauthorize(root.workspaceId) }, NoemaActionVariant.Primary)
                     }
                 }
             }
@@ -160,7 +184,7 @@ internal fun ManagedWorkspaceNameDialog(onDismiss: () -> Unit, onCreate: suspend
     var error by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = { if (!working) onDismiss() },
-        title = { Text("新建自管工作区") },
+        title = { Text(stringResource(R.string.ui_new_managed_workspace)) },
         text = {
             OutlinedTextField(name, {
                 if (it.length <= 64) {
@@ -168,8 +192,8 @@ internal fun ManagedWorkspaceNameDialog(onDismiss: () -> Unit, onCreate: suspend
                     error = false
                 }
             },
-                label = { Text("项目名称") }, singleLine = true, enabled = !working, isError = error,
-                supportingText = if (error) ({ Text("无法创建工作区，请检查名称和可用存储") }) else null,
+                label = { Text(stringResource(R.string.ui_project_name)) }, singleLine = true, enabled = !working, isError = error,
+                supportingText = if (error) ({ Text(stringResource(R.string.ui_could_not_create_workspace_check_its_name)) }) else null,
             )
         },
         confirmButton = {
@@ -178,9 +202,9 @@ internal fun ManagedWorkspaceNameDialog(onDismiss: () -> Unit, onCreate: suspend
                 scope.launch {
                     try { error = !onCreate(name) } finally { working = false }
                 }
-            }, enabled = name.isNotBlank() && !working) { Text("创建") }
+            }, enabled = name.isNotBlank() && !working) { Text(stringResource(R.string.ui_create)) }
         },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !working) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !working) { Text(stringResource(R.string.ui_cancel)) } },
     )
 }
 
@@ -200,31 +224,32 @@ internal fun WorkspaceFilesScreen(
     onCreateDraft: (suspend (name: String, content: String) -> Boolean)? = null,
     onUseForNextTask: (() -> Unit)? = null,
 ) {
+    val labelContext = LocalContext.current
     val canCreate = model?.root?.capability == WorkspaceRootCapability.Managed && onCreateDraft != null
     var editingDraft by remember(model?.root?.workspaceId, canCreate) { mutableStateOf(false) }
-    WorkspacePage(model?.root?.name ?: "文件与草稿", onBack) {
+    WorkspacePage(model?.root?.name ?: labelContext.getString(R.string.label_files_and_drafts), onBack) {
         if (model == null) {
-            item { WorkspaceMessage("工作区已移除或当前无权访问", NoemaIcon.Warning) }
+            item { WorkspaceMessage(labelContext.getString(R.string.label_workspace_removed_or_inaccessible), NoemaIcon.Warning) }
             return@WorkspacePage
         }
         item {
-            NoemaSettingsGroup("访问权限") {
+            NoemaSettingsGroup(stringResource(R.string.ui_permissions)) {
                 NoemaSettingsRow(model.root.grantLabel, icon = NoemaIcon.Shield) {
                     WorkspaceAccessPill(model.root.capability)
                 }
                 model.feedback?.let { WorkspaceHint(it, Modifier.padding(horizontal = NoemaSpacing.Content)) }
                 if (onUseForNextTask != null || model.root.canReauthorize || canCreate) {
                     ActionRow(Modifier.padding(NoemaSpacing.Medium)) {
-                        if (onUseForNextTask != null) NoemaAction("下一轮使用此目录（一次）", onUseForNextTask)
-                        if (model.root.canReauthorize) NoemaAction("重新授权", onReauthorize, NoemaActionVariant.Primary)
-                        if (canCreate) NoemaAction("新建文本草稿", { editingDraft = true }, NoemaActionVariant.Primary)
+                        if (onUseForNextTask != null) NoemaAction(stringResource(R.string.ui_bind_this_folder_to_this_chat), onUseForNextTask)
+                        if (model.root.canReauthorize) NoemaAction(stringResource(R.string.ui_reauthorize), onReauthorize, NoemaActionVariant.Primary)
+                        if (canCreate) NoemaAction(stringResource(R.string.ui_new_text_draft), { editingDraft = true }, NoemaActionVariant.Primary)
                     }
                 }
             }
         }
         if (model.breadcrumbs.isNotEmpty()) {
             item {
-                NoemaSettingsGroup("当前位置") {
+                NoemaSettingsGroup(stringResource(R.string.ui_current_location)) {
                     ActionRow(Modifier.padding(NoemaSpacing.Medium)) {
                         model.breadcrumbs.forEachIndexed { index, directory ->
                             if (index == model.breadcrumbs.lastIndex) {
@@ -238,15 +263,15 @@ internal fun WorkspaceFilesScreen(
             }
         }
         if (model.drafts.isNotEmpty()) {
-            item { WorkspaceSection("草稿与改动") }
+            item { WorkspaceSection(labelContext.getString(R.string.label_drafts_and_changes)) }
             items(model.drafts, key = { "draft:${it.summary.opId}" }) { draft ->
                 DraftRow(draft, onOpenDraft, onOpenAudit, onDraftAction)
             }
         }
-        item { WorkspaceSection("目录文件") }
-        if (model.entries.isEmpty()) item { WorkspaceMessage("暂无可查看的文件") }
+        item { WorkspaceSection(labelContext.getString(R.string.label_folder_files)) }
+        if (model.entries.isEmpty()) item { WorkspaceMessage(labelContext.getString(R.string.label_no_files_to_show)) }
         items(model.entries, key = { "file:${it.resourceId}" }) { file ->
-            val subtitle = if (file.isDirectory) "目录" else file.byteCount?.let { "$it 字节" } ?: "文件"
+            val subtitle = if (file.isDirectory) labelContext.getString(R.string.label_folder) else file.byteCount?.let { labelContext.getString(R.string.detail_bytes, it) } ?: labelContext.getString(R.string.label_file)
             val open = {
                 if (file.isDirectory) onSelectDirectory(file.resourceId) else onOpenFile(file)
             }
@@ -270,6 +295,7 @@ private fun ManagedDraftEditor(
     onCreate: suspend (name: String, content: String) -> Boolean,
     onDismiss: () -> Unit,
 ) {
+    val labelContext = LocalContext.current
     var name by remember { mutableStateOf("") }
     var content by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
@@ -292,19 +318,19 @@ private fun ManagedDraftEditor(
     }
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
-        title = { Text("新建文本草稿") },
+        title = { Text(stringResource(R.string.ui_new_text_draft)) },
         text = {
             Column(
                 Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
             ) {
-                WorkspaceHint("如果自管工作区已有同名文件，会为该文件暂存候选版本。")
+                WorkspaceHint(labelContext.getString(R.string.label_an_existing_file_with_this_name_receives))
                 OutlinedTextField(
                     value = name,
                     onValueChange = { if (it.length <= 255) name = it },
-                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "草稿文件名" },
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = labelContext.getString(R.string.label_draft_filename) },
                     enabled = !saving,
-                    label = { Text("文件名") },
+                    label = { Text(stringResource(R.string.ui_file_name)) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     isError = name.isNotEmpty() && !validName,
@@ -312,24 +338,24 @@ private fun ManagedDraftEditor(
                 OutlinedTextField(
                     value = content,
                     onValueChange = { if (it.length <= WorkspaceDiff.MaxTextBytes) content = it },
-                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "草稿内容" },
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = labelContext.getString(R.string.label_draft_content) },
                     enabled = !saving,
-                    label = { Text("文本内容") },
+                    label = { Text(stringResource(R.string.ui_text_content)) },
                     minLines = 3,
                     maxLines = 8,
                     isError = !fits,
                 )
-                if (!fits) WorkspaceHint("草稿文本超过 512 KiB")
-                if (failed) WorkspaceHint("未能保存草稿，检查文件名或存储空间后重试。")
+                if (!fits) WorkspaceHint(labelContext.getString(R.string.label_draft_exceeds_512_kib))
+                if (failed) WorkspaceHint(labelContext.getString(R.string.label_unable_to_save_the_draft_check_the))
             }
         },
         confirmButton = {
             TextButton(onClick = { save() }, enabled = validName && fits && !saving) {
-                Text(if (saving) "正在保存草稿" else "保存草稿")
+                Text(if (saving) labelContext.getString(R.string.label_saving_draft) else labelContext.getString(R.string.label_save_draft))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !saving) { Text("取消") }
+            TextButton(onClick = onDismiss, enabled = !saving) { Text(stringResource(R.string.ui_cancel)) }
         },
     )
 }
@@ -349,24 +375,24 @@ private fun DraftRow(
     NoemaSettingsGroup {
         val status = draft.summary.status
         NoemaSettingsRow(draft.name, counts, NoemaIcon.Diff, onClick = { onOpenDraft(opId) }) {
-            StatusPill(diffStatus(status), diffTone(status))
+            StatusPill(diffStatus(LocalContext.current, status), diffTone(status))
         }
         ActionRow(Modifier.padding(horizontal = NoemaSpacing.Medium, vertical = NoemaSpacing.ExtraSmall)) {
             if (WorkspaceDraftAction.Publish in draft.actions) {
-                NoemaAction("提交草稿", { onDraftAction(opId, WorkspaceDraftAction.Publish) }, NoemaActionVariant.Primary)
+                NoemaAction(stringResource(R.string.ui_commit_draft), { onDraftAction(opId, WorkspaceDraftAction.Publish) }, NoemaActionVariant.Primary)
             }
             if (WorkspaceDraftAction.SaveCopy in draft.actions) {
-                NoemaAction("另存新文件", { onDraftAction(opId, WorkspaceDraftAction.SaveCopy) }, NoemaActionVariant.Primary)
+                NoemaAction(stringResource(R.string.ui_save_a_new_copy), { onDraftAction(opId, WorkspaceDraftAction.SaveCopy) }, NoemaActionVariant.Primary)
             }
             if (WorkspaceDraftAction.Undo in draft.actions) {
-                NoemaAction("撤销本轮改动", { onDraftAction(opId, WorkspaceDraftAction.Undo) })
+                NoemaAction(stringResource(R.string.ui_undo_this_turn), { onDraftAction(opId, WorkspaceDraftAction.Undo) })
             }
-            NoemaAction("本轮审计", { onOpenAudit(draft.turnId) })
+            NoemaAction(stringResource(R.string.ui_turn_audit), { onOpenAudit(draft.turnId) })
             if (WorkspaceDraftAction.Overwrite in draft.actions) {
                 if (more) {
-                    NoemaAction("覆盖原文件", { onDraftAction(opId, WorkspaceDraftAction.Overwrite) }, NoemaActionVariant.Danger)
+                    NoemaAction(stringResource(R.string.ui_replace_original_file), { onDraftAction(opId, WorkspaceDraftAction.Overwrite) }, NoemaActionVariant.Danger)
                 } else {
-                    NoemaAction("更多", { more = true })
+                    NoemaAction(stringResource(R.string.ui_more), { more = true })
                 }
             }
         }
@@ -375,38 +401,39 @@ private fun DraftRow(
 
 @Composable
 internal fun WorkspaceDiffScreen(model: WorkspaceDiffModel?, onBack: () -> Unit) {
+    val labelContext = LocalContext.current
     var view by remember(model) { mutableStateOf(DiffView.Changes) }
     var limit by remember(model, view) { mutableIntStateOf(200) }
-    WorkspacePage("逐行差异", onBack) {
+    WorkspacePage(labelContext.getString(R.string.label_line_by_line_diff), onBack) {
         if (model == null) {
-            item { WorkspaceMessage("变更记录不可访问", NoemaIcon.Warning) }
+            item { WorkspaceMessage(labelContext.getString(R.string.label_change_record_unavailable), NoemaIcon.Warning) }
             return@WorkspacePage
         }
         val comparison = model.comparison
         item {
-            NoemaSettingsGroup("变更概览") {
+            NoemaSettingsGroup(stringResource(R.string.ui_change_summary)) {
                 NoemaSettingsRow(model.name, icon = NoemaIcon.Diff)
                 Column(
                     Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Content),
                     verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
                 ) {
-                    DigestLine("基线", comparison.before)
-                    DigestLine("候选", comparison.after)
+                    DigestLine(labelContext.getString(R.string.label_original), comparison.before)
+                    DigestLine(labelContext.getString(R.string.label_proposed), comparison.after)
                 }
             }
         }
         if (comparison is WorkspaceComparison.Summary) {
             item {
                 WorkspaceMessage(when (comparison.reason) {
-                    DiffPreviewLimit.NonText -> "二进制或未知编码。可以对照字节数与 SHA-256。"
-                    DiffPreviewLimit.Size -> "变更超过逐行预览上限。可以对照字节数与 SHA-256。"
+                    DiffPreviewLimit.NonText -> labelContext.getString(R.string.label_binary_file_or_unknown_encoding_compare_byte)
+                    DiffPreviewLimit.Size -> labelContext.getString(R.string.label_changes_exceed_the_line_preview_limit_compare)
                 }, NoemaIcon.Code)
             }
             return@WorkspacePage
         }
         comparison as WorkspaceComparison.Text
         item {
-            NoemaSettingsGroup("预览") {
+            NoemaSettingsGroup(stringResource(R.string.ui_preview)) {
                 Column(
                     Modifier.padding(NoemaSpacing.Medium),
                     verticalArrangement = Arrangement.spacedBy(NoemaSpacing.ExtraSmall),
@@ -414,11 +441,11 @@ internal fun WorkspaceDiffScreen(model: WorkspaceDiffModel?, onBack: () -> Unit)
                     Text("+${comparison.addedLines}  −${comparison.removedLines}", style = NoemaTypography.Code)
                     if (comparison.addedLines == 0 && comparison.removedLines == 0 &&
                         comparison.before != null && comparison.after != null && comparison.before != comparison.after
-                    ) WorkspaceHint("文本相同，原始字节不同")
+                    ) WorkspaceHint(labelContext.getString(R.string.label_text_matches_but_the_original_bytes_differ))
                     ActionRow {
                         DiffView.entries.forEach { option ->
                             val variant = if (option == view) NoemaActionVariant.Primary else NoemaActionVariant.Outlined
-                            NoemaAction(option.label, { view = option }, variant)
+                            NoemaAction(stringResource(option.label), { view = option }, variant)
                         }
                     }
                 }
@@ -431,13 +458,14 @@ internal fun WorkspaceDiffScreen(model: WorkspaceDiffModel?, onBack: () -> Unit)
         }
         items(lines.take(limit)) { line -> DiffRow(line, view) }
         if (limit < lines.size) item {
-            NoemaAction("再显示 ${minOf(200, lines.size - limit)} 行", { limit += 200 })
+            NoemaAction(labelContext.getString(R.string.detail_show_more_lines, minOf(200, lines.size - limit)), { limit += 200 })
         }
     }
 }
 
 @Composable
 private fun DiffRow(line: WorkspaceDiffLine, view: DiffView) {
+    val labelContext = LocalContext.current
     val kind = if (view == DiffView.Changes) line.kind else DiffLineKind.Context
     val (background, ink, mark) = when (kind) {
         DiffLineKind.Context -> Triple(NoemaColors.Canvas, NoemaColors.Ink, " ")
@@ -455,7 +483,7 @@ private fun DiffRow(line: WorkspaceDiffLine, view: DiffView) {
         LineEnding.Lf -> ""
         LineEnding.CrLf -> " ␍↵"
         LineEnding.Cr -> " ␍"
-        LineEnding.None -> " · 无行尾"
+        LineEnding.None -> labelContext.getString(R.string.label_no_line_ending)
     }
     Row(
         Modifier.fillMaxWidth().background(background, NoemaShapes.Control).padding(NoemaSpacing.Small),
@@ -466,7 +494,7 @@ private fun DiffRow(line: WorkspaceDiffLine, view: DiffView) {
     }
 }
 
-private enum class DiffView(val label: String) { Changes("差异"), Base("基线"), Candidate("候选") }
+private enum class DiffView(val label: Int) { Changes(R.string.diff_changes), Base(R.string.diff_before), Candidate(R.string.diff_after) }
 
 @Composable
 internal fun WorkspaceAuditScreen(
@@ -480,15 +508,16 @@ internal fun WorkspaceAuditScreen(
     onRestoreBackup: (String) -> Unit = {},
     onOpenCalendar: (String) -> Unit = {},
 ) {
-    WorkspacePage("整轮审计与撤销", onBack) {
+    val labelContext = LocalContext.current
+    WorkspacePage(labelContext.getString(R.string.label_turn_audit_and_undo), onBack) {
         if (model == null) {
-            item { WorkspaceMessage("审计记录不可访问", NoemaIcon.Warning) }
+            item { WorkspaceMessage(labelContext.getString(R.string.label_audit_record_inaccessible), NoemaIcon.Warning) }
             return@WorkspacePage
         }
         if (model.modelId != null || model.modelOrigin != null) {
             item {
-                NoemaSettingsGroup("本轮模型") {
-                    NoemaSettingsRow(model.modelId ?: "请求域名", icon = NoemaIcon.Model)
+                NoemaSettingsGroup(stringResource(R.string.ui_model_for_this_turn)) {
+                    NoemaSettingsRow(model.modelId ?: labelContext.getString(R.string.label_request_destination), icon = NoemaIcon.Model)
                     model.modelOrigin?.let {
                         Text(
                             it,
@@ -502,19 +531,19 @@ internal fun WorkspaceAuditScreen(
         }
         if (model.feedback != null || model.undoableCount > 0) {
             item {
-                NoemaSettingsGroup("撤销") {
+                NoemaSettingsGroup(stringResource(R.string.ui_undo)) {
                     Column(Modifier.padding(NoemaSpacing.Content), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                         model.feedback?.let { WorkspaceHint(it) }
                         if (model.undoableCount > 0) {
-                            NoemaAction("撤销本轮文件 · ${model.undoableCount} 项", onUndo, NoemaActionVariant.Danger)
-                            WorkspaceHint("撤销逐项复核身份、版本与 SHA-256。SAF 副本与覆盖回执可供人工处理。")
+                            NoemaAction(labelContext.getString(R.string.detail_undo_file_changes_items, model.undoableCount), onUndo, NoemaActionVariant.Danger)
+                            WorkspaceHint(labelContext.getString(R.string.label_undo_checks_identity_version_and_sha_256))
                         }
                     }
                 }
             }
         }
-        item { WorkspaceSection("操作回执") }
-        if (model.items.isEmpty()) item { WorkspaceMessage("本轮暂无文件操作记录") }
+        item { WorkspaceSection(labelContext.getString(R.string.label_operation_receipt)) }
+        if (model.items.isEmpty()) item { WorkspaceMessage(labelContext.getString(R.string.label_no_file_operations_in_this_turn)) }
         items(model.items) { entry ->
             val open: (() -> Unit)? = entry.opId?.let { id -> { onOpenDraft(id) } }
             val restoreId = entry.opId?.takeIf { entry.canRestoreBackup }
@@ -527,15 +556,15 @@ internal fun WorkspaceAuditScreen(
                         Modifier.padding(start = NoemaSpacing.Content, end = NoemaSpacing.Content, bottom = NoemaSpacing.Medium),
                         verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
                     ) {
-                        entry.beforeSha?.let { Text("修改前 $it", style = NoemaTypography.Hash, color = NoemaColors.InkMuted) }
-                        entry.afterSha?.let { Text("核验后 $it", style = NoemaTypography.Hash, color = NoemaColors.InkMuted) }
+                        entry.beforeSha?.let { Text(labelContext.getString(R.string.detail_before, it), style = NoemaTypography.Hash, color = NoemaColors.InkMuted) }
+                        entry.afterSha?.let { Text(labelContext.getString(R.string.detail_verified, it), style = NoemaTypography.Hash, color = NoemaColors.InkMuted) }
                         entry.details?.let { WorkspaceHint(it) }
                     }
                 }
                 if (restoreId != null || calendarRef != null) {
                     ActionRow(Modifier.padding(horizontal = NoemaSpacing.Content)) {
-                        if (restoreId != null) NoemaAction("将备份另存为草稿", { onRestoreBackup(restoreId) })
-                        if (calendarRef != null) NoemaAction("在日历中看", { onOpenCalendar(calendarRef) })
+                        if (restoreId != null) NoemaAction(stringResource(R.string.ui_save_backup_as_draft), { onRestoreBackup(restoreId) })
+                        if (calendarRef != null) NoemaAction(stringResource(R.string.ui_view_in_calendar), { onOpenCalendar(calendarRef) })
                     }
                 }
             }
@@ -567,7 +596,7 @@ private fun WorkspaceConfirmation(
             TextButton(onClick = { confirmation.approve { onApprove(prompt.id) } }) { Text(prompt.approveLabel) }
         },
         dismissButton = { confirmation ->
-            TextButton(onClick = confirmation::invalidate) { Text("取消") }
+            TextButton(onClick = confirmation::invalidate) { Text(stringResource(R.string.ui_cancel)) }
         },
     )
 }
@@ -603,11 +632,12 @@ private fun WorkspaceSection(title: String) {
 
 @Composable
 private fun WorkspaceAccessPill(capability: WorkspaceRootCapability) {
+    val labelContext = LocalContext.current
     val (label, tone) = when (capability) {
-        WorkspaceRootCapability.Managed -> "自管" to StatusTone.Ready
-        WorkspaceRootCapability.SafReadOnly -> "只读" to StatusTone.Neutral
-        WorkspaceRootCapability.SafWritable -> "可写" to StatusTone.Ready
-        WorkspaceRootCapability.Revoked -> "授权已失效" to StatusTone.Danger
+        WorkspaceRootCapability.Managed -> labelContext.getString(R.string.label_managed) to StatusTone.Ready
+        WorkspaceRootCapability.SafReadOnly -> labelContext.getString(R.string.label_read_only) to StatusTone.Neutral
+        WorkspaceRootCapability.SafWritable -> labelContext.getString(R.string.label_writable) to StatusTone.Ready
+        WorkspaceRootCapability.Revoked -> labelContext.getString(R.string.label_permission_expired) to StatusTone.Danger
     }
     StatusPill(label, tone)
 }
@@ -628,19 +658,20 @@ private fun WorkspaceHint(text: String, modifier: Modifier = Modifier) {
 
 @Composable
 private fun DigestLine(label: String, digest: FileDigest?) {
-    val value = digest?.let { "${it.byteCount} 字节 · ${it.sha256}" } ?: "不存在"
+    val labelContext = LocalContext.current
+    val value = digest?.let { labelContext.getString(R.string.detail_bytes_db875a, it.byteCount, it.sha256) } ?: labelContext.getString(R.string.label_missing)
     Text("$label  $value", style = NoemaTypography.Hash, color = NoemaColors.InkMuted)
 }
 
-private fun diffStatus(status: DiffStatus): String = when (status) {
-    DiffStatus.Draft -> "草稿"
-    DiffStatus.ReadyForApproval -> "待确认"
-    DiffStatus.Applying -> "正在写入"
-    DiffStatus.AppliedVerified -> "写后已核验"
-    DiffStatus.Conflict -> "检测到冲突"
-    DiffStatus.Skipped -> "已跳过"
-    DiffStatus.Undone -> "已撤销"
-    DiffStatus.EffectUnknown -> "等待对账"
+private fun diffStatus(context: android.content.Context, status: DiffStatus): String = when (status) {
+    DiffStatus.Draft -> context.getString(R.string.state_draft)
+    DiffStatus.ReadyForApproval -> context.getString(R.string.state_awaiting_approval)
+    DiffStatus.Applying -> context.getString(R.string.state_writing)
+    DiffStatus.AppliedVerified -> context.getString(R.string.state_verified_after_write)
+    DiffStatus.Conflict -> context.getString(R.string.state_conflict_detected)
+    DiffStatus.Skipped -> context.getString(R.string.state_skipped)
+    DiffStatus.Undone -> context.getString(R.string.state_undone)
+    DiffStatus.EffectUnknown -> context.getString(R.string.state_reconciliation_required)
 }
 
 private fun diffTone(status: DiffStatus): StatusTone = when (status) {

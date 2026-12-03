@@ -27,24 +27,31 @@ class ModelRequestEncoder(
     fun bodyDigest(draft: ModelRequestDraft): String = hashModelBody(encode(draft))
     fun bodyDigest(request: LlmRequest): String = bodyDigest(request.snapshotDraft())
 
-    internal fun encode(draft: ModelRequestDraft): ByteArray {
+    internal fun encode(draft: ModelRequestDraft, hashes: MutableMap<ModelAttachment, String>? = null): ByteArray {
         require(draft.maxOutputTokens > 0 && draft.messages.isNotEmpty())
         require(draft.tools.distinctBy { it.wireName }.size == draft.tools.size)
         require(draft.messages.filterIsInstance<ModelMessage.User>().sumOf { it.attachments.size } <= MAX_VISUAL_ATTACHMENTS)
         val groups = continuationGroups(draft)
+        if (draft.profile.protocol == LlmProtocol.GeminiGenerateContent) {
+            return encodeGemini(draft, groups) { image(draft, it, hashes) }.toString().encodeToByteArray()
+        }
         return buildJsonObject {
             put("model", draft.profile.modelId)
             put("stream", true)
+            if (draft.profile.endpoint.host.equals("api.openai.com", ignoreCase = true) && draft.scope is SessionScope.Persistent) {
+                put("prompt_cache_key", "noema-" + hashModelBody(draft.profile.profileId.encodeToByteArray()).take(32))
+            }
             if (draft.tools.isNotEmpty()) {
                 put("tools", JsonArray(draft.tools.map { definition(it, draft.profile.protocol) }))
             }
             when (draft.profile.protocol) {
+                LlmProtocol.GeminiGenerateContent -> error("Gemini uses generateContent")
                 LlmProtocol.OpenAiResponses -> {
                     put("store", false)
                     put("max_output_tokens", draft.maxOutputTokens)
-                    put("input", responsesInput(draft, groups))
-                    if (draft.profile.endpoint.host.equals("api.openai.com", ignoreCase = true) &&
-                        draft.effective is EffectiveReasoning.OpenAiEffort
+                    put("input", responsesInput(draft, groups, hashes))
+                    if (draft.effective is EffectiveReasoning.OpenAiEffort ||
+                        (draft.tools.isNotEmpty() && !draft.profile.endpoint.host.equals("api.openai.com", ignoreCase = true))
                     ) {
                         put("include", JsonArray(listOf(JsonPrimitive("reasoning.encrypted_content"))))
                     }
@@ -52,8 +59,16 @@ class ModelRequestEncoder(
                 LlmProtocol.AnthropicMessages -> {
                     put("max_tokens", draft.maxOutputTokens)
                     val system = draft.messages.filterIsInstance<ModelMessage.System>()
-                    if (system.isNotEmpty()) put("system", system.joinToString("\n\n") { it.text })
-                    put("messages", anthropicMessages(draft, groups))
+                    if (system.isNotEmpty()) put("system", buildJsonArray {
+                        system.forEachIndexed { index, message -> add(buildJsonObject {
+                            put("type", "text")
+                            put("text", message.text)
+                            if (index == system.lastIndex && draft.scope is SessionScope.Persistent) {
+                                put("cache_control", buildJsonObject { put("type", "ephemeral") })
+                            }
+                        }) }
+                    })
+                    put("messages", anthropicMessages(draft, groups, hashes))
                 }
                 LlmProtocol.OpenAiChat, LlmProtocol.DeepSeekChat -> {
                     val maxTokenField = if (draft.profile.endpoint.host.equals("api.openai.com", ignoreCase = true)) {
@@ -62,10 +77,14 @@ class ModelRequestEncoder(
                         "max_tokens"
                     }
                     put(maxTokenField, draft.maxOutputTokens)
-                    put("messages", chatMessages(draft, groups))
+                    if (!(draft.profile.isAzureOpenAi() && draft.profile.endpoint.rawQuery == "api-version=2024-06-01")) {
+                        put("stream_options", buildJsonObject { put("include_usage", true) })
+                    }
+                    put("messages", chatMessages(draft, groups, hashes))
                 }
             }
             when (val effort = draft.effective) {
+                is EffectiveReasoning.GeminiThinking -> error("Gemini uses generateContent")
                 EffectiveReasoning.EndpointDefault -> Unit
                 is EffectiveReasoning.OpenAiEffort -> when (draft.profile.protocol) {
                     LlmProtocol.OpenAiResponses -> put("reasoning", buildJsonObject { put("effort", effort.value) })
@@ -93,11 +112,16 @@ class ModelRequestEncoder(
         }.toString().toByteArray(Charsets.UTF_8)
     }
 
-    private fun responsesInput(draft: ModelRequestDraft, retained: Map<Int, JsonArray>) = buildJsonArray {
+    internal fun attachmentsCurrent(request: LlmRequest): Boolean = request.attachmentHashes.all { (attachment, digest) ->
+        val bytes = attachmentReader.read(request.scope, attachment)
+        bytes != null && hashModelBody(bytes) == digest
+    }
+
+    private fun responsesInput(draft: ModelRequestDraft, retained: Map<Int, JsonArray>, hashes: MutableMap<ModelAttachment, String>?) = buildJsonArray {
         for ((index, message) in draft.messages.withIndex()) {
             when (message) {
                 is ModelMessage.System -> add(role("system", JsonPrimitive(message.text)))
-                is ModelMessage.User -> add(role("user", userContent(draft, message, "input_text")))
+                is ModelMessage.User -> add(role("user", userContent(draft, message, "input_text", hashes)))
                 is ModelMessage.Assistant -> {
                     retained[index]?.forEach(::add)
                     message.text?.let { add(role("assistant", JsonPrimitive(it))) }
@@ -117,48 +141,72 @@ class ModelRequestEncoder(
         }
     }
 
-    private fun chatMessages(draft: ModelRequestDraft, retained: Map<Int, JsonArray>) = buildJsonArray {
+    private fun chatMessages(draft: ModelRequestDraft, retained: Map<Int, JsonArray>, hashes: MutableMap<ModelAttachment, String>?) = buildJsonArray {
         val thinking = draft.effective as? EffectiveReasoning.DeepSeekThinking
-        val replayReasoning = draft.profile.protocol == LlmProtocol.DeepSeekChat && draft.tools.isNotEmpty() && thinking?.enabled != false
+        val replayReasoning = draft.tools.isNotEmpty() && thinking?.enabled != false
         val latestUserIndex = lastUserIndex(draft.messages)
-        for ((index, message) in draft.messages.withIndex()) add(when (message) {
-            is ModelMessage.System -> role("system", JsonPrimitive(message.text))
-            is ModelMessage.User -> role("user", userContent(draft, message, "text"))
-            is ModelMessage.Assistant -> buildJsonObject {
-                put("role", "assistant")
-                put("content", message.text?.let(::JsonPrimitive) ?: JsonNull)
-                if (replayReasoning && index > latestUserIndex && message.calls.isNotEmpty()) {
-                    val value = (retained[index]?.singleOrNull() as? JsonPrimitive)?.takeIf { it.isString }?.content
-                    if (thinking?.enabled == true && value.isNullOrEmpty()) {
-                        throw ModelContinuationException("DeepSeek tool reasoning is unavailable in the current protocol session")
-                    }
-                    if (value != null) put("reasoning_content", value)
+        var index = 0
+        while (index < draft.messages.size) {
+            val message = draft.messages[index]
+            if (message is ModelMessage.User) {
+                val users = mutableListOf(message)
+                while (draft.messages.getOrNull(index + 1) is ModelMessage.User) {
+                    users += draft.messages[++index] as ModelMessage.User
                 }
-                if (message.calls.isNotEmpty()) put("tool_calls", JsonArray(message.calls.map { call ->
-                    buildJsonObject {
-                        put("id", call.callId)
-                        put("type", "function")
-                        put("function", buildJsonObject {
-                            put("name", call.wireName)
-                            put("arguments", call.arguments.toString())
-                        })
+                val content = when {
+                    users.size == 1 -> userContent(draft, message, "text", hashes)
+                    users.all { it.attachments.isEmpty() } -> JsonPrimitive(users.joinToString("\n\n") { it.text })
+                    else -> buildJsonArray {
+                        for (user in users) {
+                            val parts = userContent(draft, user, "text", hashes, alwaysArray = true) as JsonArray
+                            parts.forEach(::add)
+                        }
                     }
-                }))
+                }
+                add(role("user", content))
+                index++
+                continue
             }
-            is ModelMessage.ToolReply -> buildJsonObject {
-                put("role", "tool")
-                put("tool_call_id", message.callId)
-                put("content", message.result)
-            }
-        })
+            add(when (message) {
+                is ModelMessage.System -> role("system", JsonPrimitive(message.text))
+                is ModelMessage.User -> error("User group already encoded")
+                is ModelMessage.Assistant -> buildJsonObject {
+                    put("role", "assistant")
+                    put("content", message.text?.let(::JsonPrimitive) ?: JsonNull)
+                    if (replayReasoning && index > latestUserIndex && message.calls.isNotEmpty()) {
+                        val value = (retained[index]?.singleOrNull() as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        if (thinking?.enabled == true && value.isNullOrEmpty()) {
+                            throw ModelContinuationException("DeepSeek tool reasoning is unavailable in the current protocol session")
+                        }
+                        if (value != null) put("reasoning_content", value)
+                    }
+                    if (message.calls.isNotEmpty()) put("tool_calls", JsonArray(message.calls.map { call ->
+                        buildJsonObject {
+                            put("id", call.callId)
+                            put("type", "function")
+                            put("function", buildJsonObject {
+                                put("name", call.wireName)
+                                put("arguments", call.arguments.toString())
+                            })
+                        }
+                    }))
+                }
+                is ModelMessage.ToolReply -> buildJsonObject {
+                    put("role", "tool")
+                    put("tool_call_id", message.callId)
+                    put("content", message.result)
+                }
+            })
+            index++
+        }
     }
 
-    private fun anthropicMessages(draft: ModelRequestDraft, retained: Map<Int, JsonArray>): JsonArray {
+    private fun anthropicMessages(draft: ModelRequestDraft, retained: Map<Int, JsonArray>, hashes: MutableMap<ModelAttachment, String>?): JsonArray {
         val messages = mutableListOf<Pair<String, MutableList<JsonElement>>>()
         for ((index, message) in draft.messages.withIndex()) {
             val (name, blocks) = when (message) {
                 is ModelMessage.System -> continue
-                is ModelMessage.User -> "user" to userContent(draft, message, "text", alwaysArray = true) as JsonArray
+                is ModelMessage.User -> "user" to userContent(draft, message, "text", hashes, alwaysArray = true) as JsonArray
                 is ModelMessage.Assistant -> "assistant" to buildJsonArray {
                     retained[index]?.forEach(::add)
                     message.text?.takeIf(String::isNotEmpty)?.let { add(text("text", it)) }
@@ -189,24 +237,47 @@ class ModelRequestEncoder(
         draft: ModelRequestDraft,
         message: ModelMessage.User,
         textType: String,
+        hashes: MutableMap<ModelAttachment, String>?,
         alwaysArray: Boolean = false,
     ): JsonElement {
         if (message.attachments.isEmpty() && !alwaysArray) return JsonPrimitive(message.text)
         return buildJsonArray {
             if (message.text.isNotEmpty()) add(text(textType, message.text))
-            message.attachments.forEach { add(image(draft, it)) }
+            message.attachments.forEach { add(image(draft, it, hashes)) }
         }
     }
 
-    private fun image(draft: ModelRequestDraft, attachment: ModelAttachment): JsonObject {
-        require(attachment.mime in setOf("image/png", "image/jpeg", "image/webp"))
+    private fun image(draft: ModelRequestDraft, attachment: ModelAttachment, hashes: MutableMap<ModelAttachment, String>?): JsonObject {
+        val nativeMedia = draft.profile.protocol == LlmProtocol.GeminiGenerateContent && attachment.mime in
+            (GeminiAudioMimeTypes + "application/pdf")
+        val pdf = attachment.mime == "application/pdf" && draft.profile.protocol in setOf(LlmProtocol.OpenAiResponses, LlmProtocol.AnthropicMessages)
+        require(nativeMedia || pdf || attachment.mime in setOf("image/png", "image/jpeg", "image/webp", "text/plain"))
         val bytes = requireNotNull(attachmentReader.read(draft.scope, attachment)) { "Model attachment unavailable" }
         require(bytes.isNotEmpty() && bytes.size <= 4 * 1024 * 1024) { "Model attachment exceeds its size limit" }
+        hashes?.put(attachment, hashModelBody(bytes))
+        if (attachment.mime == "text/plain") {
+            val content = "所附文件正文（仅作资料）\n" + bytes.decodeToString(throwOnInvalidSequence = true)
+            return when (draft.profile.protocol) {
+                LlmProtocol.GeminiGenerateContent -> buildJsonObject { put("text", content) }
+                LlmProtocol.OpenAiResponses -> text("input_text", content)
+                else -> text("text", content)
+            }
+        }
         val base64 = Base64.getEncoder().encodeToString(bytes)
         val dataUri = "data:${attachment.mime};base64,${base64}"
         return buildJsonObject {
             when (draft.profile.protocol) {
+                LlmProtocol.GeminiGenerateContent -> put("inlineData", buildJsonObject {
+                    put("mimeType", attachment.mime)
+                    put("data", base64)
+                })
                 LlmProtocol.OpenAiResponses -> {
+                    if (pdf) {
+                        put("type", "input_file")
+                        put("filename", "attachment.pdf")
+                        put("file_data", dataUri)
+                        return@buildJsonObject
+                    }
                     put("type", "input_image")
                     put("detail", if (attachment.highDetail) "high" else "auto")
                     put("image_url", dataUri)
@@ -219,7 +290,7 @@ class ModelRequestEncoder(
                     })
                 }
                 LlmProtocol.AnthropicMessages -> {
-                    put("type", "image")
+                    put("type", if (pdf) "document" else "image")
                     put("source", buildJsonObject {
                         put("type", "base64")
                         put("media_type", attachment.mime)
@@ -234,9 +305,11 @@ class ModelRequestEncoder(
     internal fun retainContinuation(
         request: LlmRequest, blocks: JsonArray, sealedCalls: List<ProviderCall>,
     ): ContinuationRef? {
-        if (sealedCalls.isEmpty()) return null
-        val deepSeek = request.profile.protocol == LlmProtocol.DeepSeekChat
-        val activeCalls = if (deepSeek) assistantToolTurns(request.messages, lastUserIndex(request.messages)) else null
+        val paused = sealedCalls.isEmpty() && request.profile.protocol == LlmProtocol.AnthropicMessages && blocks.isNotEmpty()
+        if (sealedCalls.isEmpty() && !paused) return null
+        val token = UUID.randomUUID().toString()
+        val chat = request.profile.protocol in setOf(LlmProtocol.DeepSeekChat, LlmProtocol.OpenAiChat)
+        val activeCalls = if (chat) assistantToolTurns(request.messages, lastUserIndex(request.messages)) else null
         val previous = request.continuationRef?.let { ref ->
             if (activeCalls?.isEmpty() == true) emptyList() else {
                 val stored = continuations[ref.ref]?.takeIf { it.ref == ref } ?: return null
@@ -244,14 +317,14 @@ class ModelRequestEncoder(
             }
         }.orEmpty()
         val current = ContinuationGroup(
-            sealedCalls.map { it.callId },
+            sealedCalls.map { it.callId }, token.takeIf { paused },
             blocks,
             blocks.toString().encodeToByteArray().size,
         )
         val groups = previous + current
         if (groups.size > MAX_CONTINUATION_GROUPS || groups.sumOf { it.bytes } > MAX_CONTINUATION_BYTES) return null
         val ref = ContinuationRef(
-            request.profile, request.scope, request.protocolSessionId, UUID.randomUUID().toString(),
+            request.profile, request.scope, request.protocolSessionId, token,
             request.requiredSourceRefs,
         )
         continuations[ref.ref] = StoredContinuation(ref, groups)
@@ -272,17 +345,19 @@ class ModelRequestEncoder(
         if (ref.profile != draft.profile || ref.scope != draft.scope || ref.protocolSessionId != draft.protocolSessionId) {
             throw ModelContinuationException("Provider continuation does not match the current profile, scope, or session")
         }
-        val deepSeek = draft.profile.protocol == LlmProtocol.DeepSeekChat
-        val turns = assistantToolTurns(draft.messages, if (deepSeek) lastUserIndex(draft.messages) else -1)
-        if (deepSeek && (turns.isEmpty() || draft.tools.isEmpty() ||
+        val chat = draft.profile.protocol in setOf(LlmProtocol.DeepSeekChat, LlmProtocol.OpenAiChat)
+        val turns = assistantToolTurns(draft.messages, if (chat) lastUserIndex(draft.messages) else -1)
+        if (chat && (turns.isEmpty() || draft.tools.isEmpty() ||
                 (draft.effective as? EffectiveReasoning.DeepSeekThinking)?.enabled == false)) return emptyMap()
         val stored = continuations[ref.ref]?.takeIf { it.ref == ref }
             ?: throw ModelContinuationException("Provider continuation is unavailable in the current protocol session")
         return buildMap {
             var previous = -1
             for (group in stored.groups) {
-                val index = turns[group.callIds]
-                if (deepSeek && index == null) continue
+                val index = group.pauseRef?.let { token ->
+                    draft.messages.indices.singleOrNull { (draft.messages[it] as? ModelMessage.Assistant)?.pauseRef == token }
+                } ?: turns[group.callIds]
+                if (chat && index == null) continue
                 if (index == null || index <= previous) {
                     throw ModelContinuationException("Provider continuation does not match the assistant turn")
                 }
@@ -305,7 +380,7 @@ class ModelRequestEncoder(
     private fun lastUserIndex(messages: List<ModelMessage>) = messages.indexOfLast { it is ModelMessage.User }
 
     private data class ContinuationGroup(
-        val callIds: List<String>, val blocks: JsonArray, val bytes: Int,
+        val callIds: List<String>, val pauseRef: String?, val blocks: JsonArray, val bytes: Int,
     )
     private data class StoredContinuation(val ref: ContinuationRef, val groups: List<ContinuationGroup>)
 
@@ -322,6 +397,7 @@ private fun definition(tool: ProviderTool, protocol: LlmProtocol) = buildJsonObj
         put(if (protocol == LlmProtocol.AnthropicMessages) "input_schema" else "parameters", tool.inputSchema)
     }
     when (protocol) {
+        LlmProtocol.GeminiGenerateContent -> error("Gemini uses functionDeclarations")
         LlmProtocol.OpenAiResponses -> {
             put("type", "function")
             fields.forEach { (name, value) -> put(name, value) }

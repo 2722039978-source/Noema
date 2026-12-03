@@ -1,5 +1,9 @@
 package dev.noema.app
 
+import androidx.compose.ui.platform.LocalContext
+
+import androidx.compose.ui.res.stringResource
+
 import android.content.res.Configuration
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
@@ -84,7 +88,9 @@ internal fun ConversationComposer(
     onSelectModel: (String) -> Unit = {},
     onSubmitWithImages: (suspend (String, List<ConversationImage>) -> Boolean)? = null,
     cameraTrigger: Int = 0,
+    intake: ConversationIntake? = null,
 ) {
+    val labelContext = LocalContext.current
     var effortOpen by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     var restoreFocus by remember { mutableStateOf(false) }
@@ -94,8 +100,56 @@ internal fun ConversationComposer(
     val scope = rememberCoroutineScope()
     val compact = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val photos = if (onSubmitWithImages != null) {
-        rememberDraftPhotos(temporary, enabled && !busy && !sending, model?.supportsImages == true)
+        rememberDraftPhotos(temporary, enabled && !busy && !sending, model?.supportsImages == true, model)
     } else null
+    val request = intake?.pending
+    var shortcut by remember { mutableStateOf<EntryAction?>(null) }
+    var voiceMenu by remember { mutableStateOf(false) }
+    LaunchedEffect(request?.id) {
+        if (request == null || temporary) return@LaunchedEffect
+        try {
+            when (request.action) {
+                EntryAction.New -> {
+                    draft.edit { replace(0, length, "") }
+                    photos?.images = emptyList()
+                }
+                EntryAction.Photo -> shortcut = request.action
+                EntryAction.Voice -> voiceMenu = true
+                EntryAction.Draft -> {
+                    require(draft.text.length + request.text.length + (if (draft.text.isBlank()) 0 else 1) <= ConversationRuntime.MaxInputChars)
+                    if (request.uris.isNotEmpty()) {
+                        require(photos != null && !photos.loading && photos.images.size + request.uris.size <= dev.noema.storage.MaxTurnImages)
+                        photos.loading = true
+                        try {
+                            val files = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                request.uris.map { uri ->
+                                    if (labelContext.contentResolver.getType(uri)?.startsWith("image/") == true) importSharedImage(labelContext, uri)
+                                    else importConversationDocument(labelContext, uri)
+                                }
+                            }
+                            photos.images += files
+                        } finally { photos.loading = false }
+                    }
+                    if (request.text.isNotBlank()) draft.prefill(request.text)
+                }
+                EntryAction.Private -> Unit
+            }
+            intake?.consume(request.id)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (_: Exception) {
+            android.widget.Toast.makeText(labelContext, R.string.sys_share_bad, android.widget.Toast.LENGTH_SHORT).show()
+            intake?.consume(request.id)
+        }
+    }
+    if (shortcut == EntryAction.Photo) {
+        androidx.compose.material3.AlertDialog(onDismissRequest = { shortcut = null },
+            title = { Text(stringResource(R.string.sys_photo)) },
+            confirmButton = { androidx.compose.material3.TextButton(onClick = {
+                shortcut = null
+                photos?.takePicture?.invoke()
+            }) { Text(stringResource(R.string.sys_confirm_photo)) } },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = { shortcut = null }) { Text(stringResource(R.string.sys_dismiss)) } })
+    }
     var lastCameraTrigger by remember { mutableIntStateOf(cameraTrigger) }
     LaunchedEffect(cameraTrigger) {
         if (cameraTrigger != lastCameraTrigger) {
@@ -104,10 +158,11 @@ internal fun ConversationComposer(
         }
     }
     val pendingCrop = cropImage?.takeIf { photos?.images?.contains(it) == true }
-    val canSubmit = enabled && !busy && !sending && pendingCrop == null && photos?.loading != true &&
+    val canSubmit = enabled && (!busy || (draft.text.isNotBlank() && photos?.images.isNullOrEmpty())) && !sending && pendingCrop == null && photos?.loading != true &&
         (draft.text.isNotBlank() || photos?.images?.isNotEmpty() == true)
+    val allSupported = photos?.images.orEmpty().all { supportsUserAttachment(it.mime, model) }
     val submit: () -> Unit = {
-        if (canSubmit) {
+        if (canSubmit && allSupported) {
             val text = draft.text.toString()
             keyboard?.hide()
             if (onSubmitWithImages == null) {
@@ -166,8 +221,8 @@ internal fun ConversationComposer(
                 modifier = Modifier.focusRequester(effortFocus)
                     .sizeIn(minWidth = NoemaSpacing.TouchTarget, minHeight = NoemaSpacing.TouchTarget)
                     .semantics {
-                        contentDescription = "调节推理强度"
-                        stateDescription = effort.tier.name
+                        contentDescription = labelContext.getString(R.string.label_adjust_reasoning_effort)
+                        stateDescription = labelContext.getString(effort.tier.labelResource())
                     },
                 color = NoemaColors.Canvas,
                 shape = NoemaShapes.Pill,
@@ -179,20 +234,21 @@ internal fun ConversationComposer(
                     horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.ExtraSmall),
                 ) {
                     NavIcon(NavShape.Bolt, Modifier.size(16.dp), color = NoemaColors.Focus)
-                    Text(effort.tier.name, style = NoemaTypography.Action, color = NoemaColors.Focus, maxLines = 1)
+                    Text(labelContext.getString(effort.tier.labelResource()), style = NoemaTypography.Action, color = NoemaColors.Focus, maxLines = 1)
                 }
             }
         }
         val sendOrStopButton: @Composable () -> Unit = {
+            val showStop = busy && !canSubmit
             IconButton(
-                onClick = if (busy) onStop else submit,
-                enabled = busy || canSubmit,
+                onClick = if (showStop) onStop else submit,
+                enabled = busy || (canSubmit && allSupported),
                 modifier = Modifier.semantics {
-                    contentDescription = if (busy) "停止当前任务" else "发送任务"
+                    contentDescription = if (showStop) labelContext.getString(R.string.label_stop_current_task) else if (busy) labelContext.getString(R.string.label_add_a_steering_message) else labelContext.getString(R.string.label_send_task)
                 },
             ) {
                 val background = when {
-                    busy -> NoemaColors.Danger
+                    showStop -> NoemaColors.Danger
                     canSubmit -> NoemaColors.Ink
                     else -> NoemaColors.Hairline
                 }
@@ -201,7 +257,7 @@ internal fun ConversationComposer(
                     contentAlignment = Alignment.Center,
                 ) {
                     NavIcon(
-                        if (busy) NavShape.Stop else NavShape.Send,
+                        if (showStop) NavShape.Stop else NavShape.Send,
                         color = if (busy || canSubmit) NoemaColors.Canvas else NoemaColors.InkMuted,
                     )
                 }
@@ -209,11 +265,17 @@ internal fun ConversationComposer(
         }
         val photoButtons: @Composable () -> Unit = {
             if (photos != null) {
-                PhotoAction(NoemaIcon.Camera, "拍照", enabled && !busy && !sending, photos.takePicture)
-                PhotoAction(NoemaIcon.Gallery, "相册选图", enabled && !busy && !sending, photos.pickImages)
+                VoiceComposerAction(draft, photos, model, temporary, enabled && !busy && !sending, voiceMenu, { voiceMenu = it })
+                PhotoAction(NoemaIcon.Camera, labelContext.getString(R.string.label_take_photo), enabled && !busy && !sending, photos.takePicture)
+                PhotoAction(NoemaIcon.Document, labelContext.getString(R.string.label_attach_file), enabled && !busy && !sending, photos.pickDocument)
+                PhotoAction(NoemaIcon.Gallery, labelContext.getString(R.string.label_choose_photo), enabled && !busy && !sending, photos.pickImages)
             }
         }
         Column(container) {
+            if (!allSupported) Text(stringResource(R.string.sys_attach_unsupported), style = NoemaTypography.Micro)
+            if (draft.text.length >= ConversationRuntime.MaxInputChars * 9 / 10) {
+                Text("${draft.text.length} / ${ConversationRuntime.MaxInputChars}", style = NoemaTypography.Micro)
+            }
             if (photos != null) {
                 if (photos.images.isNotEmpty()) DraftImageStrip(
                     photos.images, enabled && !busy && !sending && !photos.loading, photos::remove,
@@ -222,7 +284,7 @@ internal fun ConversationComposer(
                         cropImage = image
                     },
                 )
-                val notice = if (photos.loading) "正在准备图片…" else photos.message
+                val notice = if (photos.loading) labelContext.getString(R.string.label_preparing_attachments) else photos.message
                 if (notice != null) Text(notice, Modifier.padding(NoemaSpacing.Small),
                     color = NoemaColors.InkMuted, style = NoemaTypography.BodySmall)
             }
@@ -251,8 +313,8 @@ internal fun ConversationComposer(
             EffortPopover(
                 effort = effort,
                 modelLabel = modelChoices.firstOrNull { it.profileId == profileId }?.title
-                    ?: model?.profile?.modelId ?: "未配置模型",
-                effectiveLabel = nextReasoningLabel(model, effort),
+                    ?: model?.profile?.modelId ?: labelContext.getString(R.string.label_no_model_configured),
+                effectiveLabel = nextReasoningLabel(labelContext, model, effort),
                 onEffortChange = onEffortChange,
                 onDismissRequest = {
                     restoreFocus = true
@@ -286,6 +348,7 @@ private fun DraftImageStrip(
     images: List<ConversationImage>, enabled: Boolean, onRemove: (ConversationImage) -> Unit,
     onCrop: (ConversationImage) -> Unit,
 ) {
+    val labelContext = LocalContext.current
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = NoemaSpacing.Small),
         horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         images.forEachIndexed { index, image ->
@@ -294,22 +357,23 @@ private fun DraftImageStrip(
                     { edge -> previewConversationImage(image.bytes, edge) }
                 }
                 Box(Modifier.size(96.dp).clip(RoundedCornerShape(12.dp))) {
-                    ImageTile("待发送图片 ${index + 1}", read, Modifier.fillMaxSize())
+                    if (!image.mime.startsWith("image/")) Text(image.displayName ?: labelContext.getString(R.string.label_file), Modifier.align(Alignment.Center), maxLines = 2)
+                    else ImageTile(labelContext.getString(R.string.detail_attachment, index + 1), read, Modifier.fillMaxSize())
                     IconButton(onClick = { onRemove(image) }, enabled = enabled, modifier = Modifier.align(Alignment.TopEnd)
-                        .semantics { contentDescription = "移除图片 ${index + 1}" }) {
+                        .semantics { contentDescription = labelContext.getString(R.string.detail_remove_attachment, index + 1) }) {
                         Box(Modifier.size(27.dp).background(NoemaColors.Canvas, CircleShape), contentAlignment = Alignment.Center) {
                             IconGlyph(NoemaIcon.Close, color = NoemaColors.InkMuted)
                         }
                     }
-                    Surface(
+                    if (image.mime.startsWith("image/")) Surface(
                         onClick = { onCrop(image) }, enabled = enabled,
                         modifier = Modifier.align(Alignment.BottomStart).padding(NoemaSpacing.ExtraSmall)
                             .sizeIn(minWidth = NoemaSpacing.TouchTarget, minHeight = NoemaSpacing.TouchTarget)
-                            .semantics { contentDescription = "裁切图片 ${index + 1}" },
+                            .semantics { contentDescription = labelContext.getString(R.string.detail_crop_image, index + 1) },
                         shape = NoemaShapes.Pill, color = NoemaColors.Canvas,
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Text("裁切", color = NoemaColors.Ink, style = NoemaTypography.Action)
+                            Text(stringResource(R.string.ui_crop), color = NoemaColors.Ink, style = NoemaTypography.Action)
                         }
                     }
                 }
@@ -327,8 +391,9 @@ private fun ComposerInput(
     onSubmit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val label = if (temporary) "输入临时任务" else "输入任务"
-    val hint = if (temporary) "临时对话…" else "说一句，剩下的交给我…"
+    val labelContext = LocalContext.current
+    val label = if (temporary) labelContext.getString(R.string.label_temporary_task_input) else labelContext.getString(R.string.label_task_input)
+    val hint = if (temporary) labelContext.getString(R.string.label_temporary_chat_3501) else labelContext.getString(R.string.label_what_would_you_like_to_do)
     BasicTextField(
         state = draft,
         modifier = modifier.semantics { contentDescription = label },
@@ -361,16 +426,17 @@ private fun ComposerInput(
     )
 }
 
-private fun nextReasoningLabel(model: ModelCapabilities?, effort: ReasoningEffort): String {
-    if (model == null) return "选择模型后显示有效参数"
-    if (model.reasoning == ReasoningSupport.DeepSeek(DeepSeekReasoning.Fixed)) return "模型固定"
-    return model.effective(effort)?.let(::reasoningLabel) ?: "当前输出预算不足"
+private fun nextReasoningLabel(context: android.content.Context, model: ModelCapabilities?, effort: ReasoningEffort): String {
+    if (model == null) return context.getString(R.string.state_choose_a_model_to_see_effective_parameters)
+    if (model.reasoning == ReasoningSupport.DeepSeek(DeepSeekReasoning.Fixed)) return context.getString(R.string.state_fixed_by_model)
+    return model.effective(effort)?.let { reasoningLabel(it, context) } ?: context.getString(R.string.state_insufficient_output_budget)
 }
 
-internal fun reasoningLabel(reasoning: EffectiveReasoning): String = when (reasoning) {
-    EffectiveReasoning.EndpointDefault -> "端点默认"
+internal fun reasoningLabel(reasoning: EffectiveReasoning, context: android.content.Context): String = when (reasoning) {
+    EffectiveReasoning.EndpointDefault -> context.getString(R.string.state_endpoint_default)
     is EffectiveReasoning.OpenAiEffort -> reasoning.value
-    is EffectiveReasoning.DeepSeekThinking -> reasoning.effort ?: if (reasoning.enabled) "推理已启用" else "推理已停用"
+    is EffectiveReasoning.DeepSeekThinking -> reasoning.effort ?: if (reasoning.enabled) context.getString(R.string.state_reasoning_enabled) else context.getString(R.string.state_reasoning_disabled)
+    is EffectiveReasoning.GeminiThinking -> "${reasoning.tokens} tokens"
     is EffectiveReasoning.AnthropicBudget -> "${reasoning.tokens} tokens"
     is EffectiveReasoning.AnthropicAdaptive -> reasoning.effort
 }

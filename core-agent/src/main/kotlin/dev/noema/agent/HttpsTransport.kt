@@ -31,22 +31,29 @@ class HttpsTransport(base: OkHttpClient? = null) {
         .retryOnConnectionFailure(false)
         .cookieJar(CookieJar.NO_COOKIES)
         .cache(null)
+        .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .build()
 
     suspend fun newCall(request: Request, observer: EventListener = EventListener.NONE): Call =
-        newCall(request, observer, null)
+        newCall(request, observer, null, modelReadTimeoutSeconds = null, allowLocalModel = false)
 
-    internal suspend fun newCall(request: Request, networkInterceptor: Interceptor): Call =
-        newCall(request, EventListener.NONE, networkInterceptor)
+    internal suspend fun catalogCall(request: Request, profile: ModelProfile, networkInterceptor: Interceptor): Call =
+        newCall(request, EventListener.NONE, networkInterceptor, modelReadTimeoutSeconds = null, allowLocalModel = profile.allowLocalLoopback)
 
-    private suspend fun newCall(request: Request, observer: EventListener, networkInterceptor: Interceptor?): Call = withContext(Dispatchers.IO) {
-        require(request.url.isHttps && request.body?.isOneShot() != false)
+    internal suspend fun modelCall(request: Request, profile: ModelProfile, effort: ReasoningEffort): Call =
+        newCall(request, EventListener.NONE, null, if (effort.tier == EffortTier.Ultra) 360 else 120, profile.allowLocalLoopback)
+
+    private suspend fun newCall(request: Request, observer: EventListener, networkInterceptor: Interceptor?, modelReadTimeoutSeconds: Long?, allowLocalModel: Boolean): Call = withContext(Dispatchers.IO) {
+        val localModel = allowLocalModel &&
+            request.url.toUri().isModelLoopback()
+        require((request.url.isHttps || localModel) && request.body?.isOneShot() != false)
         val selector = configuredSelector ?: ProxySelector.getDefault()
         // Honor the OS preference, including explicit bypasses. Pin that route for the call so an
         // offered DIRECT fallback or an old pooled direct connection cannot bypass a chosen proxy.
-        val route = selector?.select(request.url.toUri())?.firstOrNull() ?: Proxy.NO_PROXY
+        val route = if (localModel) Proxy.NO_PROXY else selector?.select(request.url.toUri())?.firstOrNull() ?: Proxy.NO_PROXY
         val routedClient = client.newBuilder().proxy(route).eventListener(observer)
+        modelReadTimeoutSeconds?.let { routedClient.readTimeout(it, TimeUnit.SECONDS).callTimeout(0, TimeUnit.SECONDS) }
         networkInterceptor?.let(routedClient::addNetworkInterceptor)
         routedClient.build().newCall(request)
     }

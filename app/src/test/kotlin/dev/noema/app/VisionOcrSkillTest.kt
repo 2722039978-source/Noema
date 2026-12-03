@@ -38,8 +38,9 @@ class VisionOcrSkillTest {
         ModelCapabilities(profile, 100_000, 4096, true), ModelCredentialProvider { "test-token" },
     )
     private val image = ModelAttachment("photo", "image/png", setOf("user-photo"))
+    private val labels = toolTestStrings()
     private val declaration = AppSkillRuntime().apply {
-        installVisionOcr { _, _, _ -> error("An unapproved or changed input cannot create an OCR artifact") }
+        installVisionOcr(labels) { _, _, _ -> error("An unapproved or changed input cannot create an OCR artifact") }
     }
     private val disclosure = ModelDisclosureScope(owner, profile) { 0 }.apply {
         register("user-photo", ModelDisclosure.AlreadyAuthorized, permitsOtherDestinations = false)
@@ -50,7 +51,7 @@ class VisionOcrSkillTest {
         assertTrue(noVision.tools().none { it.key.skillId == VisionOcrSkillId })
         assertFalse(noVision.systemMessage()?.text.orEmpty().contains(VisionOcrSkillId))
         val vision = VisionOcrTurn(owner, connection, profile.endpoint, listOf(image), { _, _ -> byteArrayOf(1, 2) },
-            null, emptySet(), { null })
+            null, emptySet(), labels, { null })
         val session = declaration.session(owner, "请识别图片", disclosure, emptySet(), null, visionOcr = vision) { 0 }
         checkNotNull(session.systemMessage())
         val tool = session.tools().single { it.key.skillId == VisionOcrSkillId }
@@ -66,6 +67,69 @@ class VisionOcrSkillTest {
         assertTrue(permission.evaluate(preparation.request, challenge.challenge.id) is PermissionDecision.Deny)
     }
 
+    @Test fun vlmChoiceBindsTheSelectedVisionModelAndEndpoint() = runBlocking {
+        val selected = ModelProfile("vision", "1", "gpt-5.4", URI("https://api.openai.com/v1/responses"), LlmProtocol.OpenAiResponses)
+        val vlm = ConversationModelConnection(ModelCapabilities(selected, 65000, 4096, true, supportsImages = true),
+            ModelCredentialProvider { "test" })
+        val vision = VisionOcrTurn(owner, connection, selected.endpoint, listOf(image), { _, _ -> byteArrayOf(1, 2) },
+            null, emptySet(), labels, { null }).apply { visionModel = vlm }
+        val prepared = requireNotNull(vision.prepare(VisionOcrArgs(attachmentIndex = 1, engine = "vlm")))
+        assertEquals(selected.endpoint, prepared.destination)
+        assertEquals(selected.modelId, prepared.vlmId)
+        assertTrue(prepared.fingerprint(vision.modelOrigin).contains(selected.modelId))
+        val official = requireNotNull(vision.prepare(VisionOcrArgs(attachmentIndex = 1, engine = "deepseek")))
+        assertEquals(dev.noema.agent.DeepSeekOcrEndpoint, official.destination)
+        vision.visionModel = null
+        assertEquals(null, vision.prepare(VisionOcrArgs(attachmentIndex = 1, engine = "vlm")))
+    }
+
+    @Test fun switchingLanguagesChangesTheApprovalTextButNotTheSourceOrDestinationBinding() = runBlocking {
+        suspend fun upload(labels: ToolStrings): PreparedVisionOcr {
+            val turn = VisionOcrTurn(owner, connection, profile.endpoint, listOf(image), { _, _ -> byteArrayOf(1, 2) },
+                null, emptySet(), labels) { null }
+            return requireNotNull(turn.prepare(VisionOcrArgs(attachmentIndex = 1)))
+        }
+        val en = upload(toolTestStrings("values"))
+        val zh = upload(labels)
+        assertEquals(en.fingerprint("https://model.test"), zh.fingerprint("https://model.test"))
+        val english = en.approvalTarget("https://model.test")
+        val chinese = zh.approvalTarget("https://model.test")
+        assertTrue(english.contains("Image 1 in this turn"))
+        assertTrue(chinese.contains("第 1 张图片"))
+        for (summary in listOf(english, chinese)) {
+            assertTrue(summary.contains(en.destination.toASCIIString()))
+            assertTrue(summary.contains(en.fileSha256))
+            assertTrue(summary.contains("https://model.test"))
+        }
+        val file = en.copy(source = VisionOcrSource.Workspace(WorkspaceFileRef("root", "document")), label = "a\u202eb.pdf")
+        assertTrue(file.approvalTarget("https://model.test").contains("a\\u202eb.pdf"))
+        assertFalse(file.approvalTarget("https://model.test").contains('\u202e'))
+        assertTrue(file.fingerprint("https://model.test") != en.fingerprint("https://model.test"))
+    }
+
+    @Test fun explicitLoopbackVisionUsesModelEgressWhileToolEgressStaysHttpsOnly() = runBlocking {
+        val local = ModelProfile("loopback", "rev", "local-vlm", URI("http://127.0.0.1:9000/v1/responses"),
+            LlmProtocol.OpenAiResponses, allowLocalLoopback = true)
+        val conn = ConversationModelConnection(ModelCapabilities(local, 32000, 4096, true, supportsImages = true),
+            ModelCredentialProvider { "unit-test" }, dev.noema.agent.ModelDestinationPolicy(setOf(local)))
+        val turn = VisionOcrTurn(owner, connection, local.endpoint, listOf(image), { _, _ -> byteArrayOf(1, 2) },
+            null, emptySet(), labels, { null }).apply { visionModel = conn }
+        val upload = requireNotNull(turn.prepare(VisionOcrArgs(attachmentIndex = 1, engine = "vlm")))
+        assertEquals("http://127.0.0.1:9000", turn.modelOrigin)
+        turn.bindPermissions(LocalPermissionEngine(PermissionFactsProvider(turn::permissionFacts)))
+        val refs = setOf("user-photo")
+        val key = dev.noema.skills.SkillKey(VisionOcrSkillId, "v2", "a".repeat(64))
+        val ctx = dev.noema.skills.ToolExecutionContext(owner, "call", key, dev.noema.skills.ExecutionGrantRef("grant","call",0), 0, null)
+        val invocation = VisionOcrInvocation(turn, upload, ctx, refs, { true }, { true })
+        val hash = "b".repeat(64)
+        val draft = dev.noema.agent.ModelRequestDraft("request", owner, local, dev.noema.agent.ReasoningEffort(),
+            dev.noema.agent.EffectiveReasoning.EndpointDefault, 4096, listOf(dev.noema.agent.ModelMessage.User("ocr", refs)), emptyList(), "session")
+        assertFalse(invocation.authorize(local.endpoint, hash, hash))
+        assertFalse(invocation.authorizeModel(draft, "c".repeat(64), hash))
+        assertTrue(invocation.authorizeModel(draft, hash, hash))
+        assertFalse(invocation.authorizeModel(draft, hash, hash))
+    }
+
     @Test fun changedWorkspaceBytesFailBeforeTheRecognizeRequest() = runBlocking {
         val file = WorkspaceFileRef("root", "stable-resource-id")
         var contents = "%PDF-fixture-1".encodeToByteArray()
@@ -76,7 +140,7 @@ class VisionOcrSkillTest {
                 error("OCR is a read-only workspace tool")
         }
         val vision = VisionOcrTurn(owner, connection, profile.endpoint, emptyList(), { _, _ -> null }, workspace,
-            setOf("root")) { ref -> WorkspaceEntry(ref.resourceId, "fixture.pdf", false, contents.size.toLong()) }
+            setOf("root"), labels) { ref -> WorkspaceEntry(ref.resourceId, "fixture.pdf", false, contents.size.toLong()) }
         val session = declaration.session(owner, "ocr", disclosure, setOf("root"), workspace,
             verifyWorkspaceSource = { true }, visionOcr = vision) { 0 }
         checkNotNull(session.systemMessage())

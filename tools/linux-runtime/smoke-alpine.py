@@ -7,6 +7,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import shutil
 import socket
@@ -144,7 +145,10 @@ def assert_guest(work: Path, port: int, qmp, share: bool, check_egress: bool) ->
             stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=check,
         )
 
-    ssh("test -z \"$(ip -4 route show default)\" && test ! -s /etc/resolv.conf && "
+    offline = ('test -z "$(ip -4 route show default)" && test -z "$(ip -6 route show default)" '
+               '&& ! ip -6 addr show scope global | grep -q fd42:4e6f:656d:6100: '
+               '&& test ! -s /etc/resolv.conf')
+    ssh(offline + " && "
         "test \"$(ss -H -ltn 'sport = :22' | awk '{print $4}')\" = 10.0.2.15:22")
     (work / "from-host.txt").write_text("noema-smoke\n", encoding="ascii", newline="\n")
     if share:
@@ -167,6 +171,25 @@ matplotlib.use('Agg')
 from matplotlib import pyplot as plt
 import openpyxl
 from PIL import Image
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+import subprocess
+class Fixture(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"preview")
+with HTTPServer(("127.0.0.1", 0), Fixture) as preview:
+    thread = Thread(target=preview.serve_forever, daemon=True)
+    thread.start()
+    helper = ["/usr/bin/python3", "-I", "/usr/libexec/noema-preview.py"]
+    port = str(preview.server_address[1])
+    assert subprocess.check_output(helper + ["probe", port]) == b"NOEMA_HTTP_PREVIEW_1\n"
+    assert subprocess.check_output(helper + ["read", port], input=b"GET /\n") == b"text/plain 7\npreview"
+    assert subprocess.run(helper + ["read", port], input=b"CONNECT /other\n").returncode != 0
+    preview.shutdown()
+    thread.join()
 Image.new('RGB', (8, 8), 'blue').save('smoke.png')
 assert Image.open('smoke.png').size == (8, 8)
 book = openpyxl.Workbook()
@@ -194,29 +217,87 @@ printf 'NOEMA_TOOLS_OK\n'
     print("Verified pinned SSH and SFTP workspace round trip", flush=True)
 
     if check_egress:
+        ssh("printf '%s\\n' 'nameserver 10.0.3.3' 'nameserver fd42:4e6f:656d:6100::3' > /run/noema-lease-resolv")
         qmp_call(qmp, "set_link", name="noema-network", up=True)
         wait_for(lambda: ssh("ip -4 route show default | grep -q '^default via 10.0.3.2 '"
                              " && grep -qx 'nameserver 10.0.3.3' /etc/resolv.conf",
                              check=False).returncode == 0, 30, "guest DHCP lease")
+        wait_for(lambda: ssh("ip -6 route show default | grep -q '^default' "
+                             "&& ip -6 addr show scope global | grep -q fd42:4e6f:656d:6100: "
+                             "&& grep -qx 'nameserver fd42:4e6f:656d:6100::3' /etc/resolv.conf",
+                             check=False).returncode == 0, 30, "IPv6 route, address and resolver")
+        # Exercise the guest IPv6 data plane even on IPv4-only CI hosts. The slirp
+        # virtual resolver forwards the query over the host's available upstream.
+        probe = Path(__file__).with_name("ipv6_dns_probe.py").read_text(encoding="ascii")
+        ssh("python3 - <<'PY'\n" + probe + "\nPY")
         ssh("set -e; curl --fail --silent --show-error --max-time 20 "
             "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/"
             "alpine-minirootfs-3.24.4-aarch64.tar.gz.sha256 -o /tmp/minirootfs.sha256; "
             "grep -q alpine-minirootfs /tmp/minirootfs.sha256")
         qmp_call(qmp, "set_link", name="noema-network", up=False)
-        wait_for(lambda: ssh("test -z \"$(ip -4 route show default)\" && test ! -s /etc/resolv.conf",
-                             check=False).returncode == 0, 20, "route and resolver removal")
-        print("Verified DHCP and HTTPS on the approved link, then route and resolver removal", flush=True)
+        wait_for(lambda: ssh(offline, check=False).returncode == 0, 20, "route, IPv6 address and resolver removal")
+        print("Verified IPv6 DNS, DHCP and HTTPS on the approved link, then offline state", flush=True)
 
     result = ssh("sh /workspace/guest-smoke.sh", timeout=180)
     if result.stdout.strip() != b"NOEMA_TOOLS_OK":
         raise ValueError(f"guest tool test did not finish: {result.stdout} {result.stderr}")
     print("Verified guest venv, image, workbook, PDF and C executable", flush=True)
-    ssh("poweroff", check=False)
+    # Exercise the actual external-SSH cleanup on Linux. A temporary HOME contains
+    # both the private run and an unrelated file reached by a symlink inside it.
+    cleanup = (Path(__file__).resolve().parents[2] /
+               "app/src/full/resources/dev/noema/app/retire-ssh-workspace.sh").read_text()
+    ssh(r"""set -eu
+home=$(mktemp -d)
+HOME="$home/test home"
+export HOME
+workspace=w-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+run=run-bbbbbbbbbbbbbbbb
+scope="$HOME/.noema-workspace/$workspace"
+mkdir -p "$scope/$run" "$scope/another-run"
+touch "$HOME/keep" "$scope/another-run/keep"
+ln -s "$HOME" "$scope/$run/outside"
+touch "$scope/$run/name*?"
+i=0
+while [ "$i" -lt 1026 ]; do touch "$scope/$run/f$i"; i=$((i+1)); done
+set -- "$scope" "$workspace" "$run"
+(""" + cleanup + r""")
+test ! -e "$scope/$run" && test -f "$HOME/keep" && test -f "$scope/another-run/keep"
+set -- "$HOME" "$workspace" "$run"
+if (""" + cleanup + r"""); then exit 1; fi
+test -f "$HOME/keep"
+""", timeout=90)
+    print("Verified external workspace cleanup with oversized listings, special names and symlinks", flush=True)
+    # Exercise the app's actual guest fences, including a prior release mirror and an
+    # invalid, oversized tree which cannot be enumerated with the bounded SFTP parser.
+    if share:
+        ssh("mkdir -p /mnt/noema-exchange && mount -o move /workspace /mnt/noema-exchange")
+    lease = (Path(__file__).resolve().parents[2] / "toolpack-linux/src/main/resources/dev/noema/linux/workspace-lease.sh").read_text()
+    ssh("mkdir -p /workspace/w-old && touch /workspace/w-old/secret")
+    ssh("set -- prepare\n" + lease)
+    ssh("test ! -e /workspace/w-old && mkdir /workspace/w-current && "
+        "cd /workspace/w-current && ln -s /etc/passwd link && touch 'invalid:name' && "
+        "i=0; while [ $i -lt 1025 ]; do touch f$i; i=$((i+1)); done")
+    ssh("cp /workspace/w-current/invalid:name /root/lease-private && test -f /root/lease-private && sync")
+    qmp_call(qmp, "stop")
+    if qmp_call(qmp, "query-status").get("status") != "paused":
+        raise ValueError("guest did not enter standby")
+    qmp_call(qmp, "cont")
+    if qmp_call(qmp, "query-status").get("status") != "running":
+        raise ValueError("guest did not resume before shutdown")
+    ssh("set -- reset\n" + lease)
+    ssh("test ! -e /workspace/w-current && test -f /etc/passwd && "
+        "umount /workspace && test ! -e /workspace/w-old && test ! -e /workspace/w-current")
+    ssh("sync && poweroff", check=False)
 
 
 def smoke(work: Path, qemu: str, qemu_img: str, share: bool, check_egress: bool, timeout: int) -> None:
     subprocess.run([qemu_img, "check", "-f", "qcow2", "alpine-base.qcow2"], cwd=work, check=True)
     subprocess.run([qemu_img, "create", "-f", "qcow2", "-F", "qcow2", "-b", "alpine-base.qcow2", "overlay.qcow2"], cwd=work, check=True)
+    installed_digest = sha256(work / "overlay.qcow2")
+    writable = "overlay.qcow2"
+    if not share:
+        writable = "lease.qcow2"
+        subprocess.run([qemu_img, "create", "-f", "qcow2", "-F", "qcow2", "-b", "overlay.qcow2", writable], cwd=work, check=True)
     subprocess.run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "256", "-N", "", "-f", "client"], cwd=work, check=True)
     key = (work / "client.pub").read_text(encoding="ascii").split()
     seed = f"NOEMA-SSH-PUBKEY-v1\n{key[0]} {key[1]}\n".encode("ascii").ljust(4096, b"\0")
@@ -230,11 +311,11 @@ def smoke(work: Path, qemu: str, qemu_img: str, share: bool, check_egress: bool,
         "-qmp", f"tcp:127.0.0.1:{qmp_port},server=on,wait=off",
         "-kernel", "vmlinuz-virt", "-initrd", "initramfs-virt",
         "-append", "root=/dev/vda rootfstype=ext4 rw console=ttyAMA0",
-        "-drive", "if=none,id=disk0,format=qcow2,file=overlay.qcow2", "-device", "virtio-blk-pci,drive=disk0",
+        "-drive", f"if=none,id=disk0,format=qcow2,file={writable}", "-device", "virtio-blk-pci,drive=disk0",
         "-drive", "if=none,id=seed0,format=raw,file=seed.raw,readonly=on", "-device", "virtio-blk-pci,drive=seed0",
         "-netdev", f"user,id=net0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:{ssh_port}-10.0.2.15:22",
         "-device", f"virtio-net-pci,netdev=net0,id=noema-host,mac={HOST_MAC},romfile=",
-        "-netdev", "user,id=net1,net=10.0.3.0/24,ipv6=off,dhcpstart=10.0.3.15",
+        "-netdev", "user,id=net1,net=10.0.3.0/24,ipv6=on,ipv6-prefix=fd42:4e6f:656d:6100::,ipv6-prefixlen=64,ipv6-dns=fd42:4e6f:656d:6100::3,dhcpstart=10.0.3.15",
         "-device", f"virtio-net-pci,netdev=net1,id=noema-network,mac={EGRESS_MAC},romfile=",
     ]
     if share:
@@ -249,6 +330,8 @@ def smoke(work: Path, qemu: str, qemu_img: str, share: bool, check_egress: bool,
                 qmp_call(qmp, "qmp_capabilities")
                 if qmp_call(qmp, "query-status")["running"]:
                     raise ValueError("guest started before its network policy was set")
+                if not share and os.name == "posix":
+                    (work / writable).unlink()
                 qmp_call(qmp, "set_link", name="noema-network", up=False)
                 qmp_call(qmp, "cont")
 
@@ -276,6 +359,8 @@ def smoke(work: Path, qemu: str, qemu_img: str, share: bool, check_egress: bool,
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=10)
+    if not share and installed_digest != sha256(work / "overlay.qcow2"):
+        raise ValueError("workspace guest modified the persistent system disk")
     print(f"Guest smoke passed with {'9p and SFTP' if share else 'SFTP fallback'}")
 
 

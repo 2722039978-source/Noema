@@ -75,14 +75,49 @@ data class SystemActionCommand(val systemAction: CuaSystemAction) : CuaScriptCom
     override val action get() = if (systemAction == CuaSystemAction.Back) "back" else "home"
 }
 
-class CuaScript(commands: List<CuaScriptCommand>) {
+class CuaScript(commands: List<CuaScriptCommand>, retries: Map<Int, Int> = emptyMap()) {
     val steps: List<CuaScriptCommand> = commands.toList()
-    init { require(steps.size in 1..30) }
+    val retries: Map<Int, Int> = retries.toMap()
+    init {
+        require(steps.size in 1..30)
+        require(retries.all { (index, count) -> index in steps.indices && count in 1..2 &&
+            steps[index].target is CuaScriptTarget.Element })
+    }
 
-    internal fun withReplayTargets(resolve: (String) -> ElementSelector?): CuaScript? {
-        val replay = steps.map { step ->
-            val target = step.target as? CuaScriptTarget.Node ?: return@map step
-            val stable = CuaScriptTarget.Element(resolve(target.nodeId) ?: return null)
+    val parameterNames: Set<String> get() = steps.filterIsInstance<InputTextCommand>().flatMap { step ->
+        parameter.findAll(step.text).map { it.groupValues[1] }.toList()
+    }.toSet()
+
+    fun bindInputs(values: Map<String, String>): CuaScript? {
+        if (values.keys != parameterNames || values.size > 12) return null
+        if (values.values.any { !CuaNodePolicy.ordinaryText(it) || "{{" in it || "}}" in it }) return null
+        return CuaScript(steps.map { step ->
+            if (step !is InputTextCommand) return@map step
+            val value = parameter.replace(step.text) { values.getValue(it.groupValues[1]) }
+            if ("{{" in value || "}}" in value || value.length > 1_000) return null
+            InputTextCommand(step.target, value)
+        }, retries)
+    }
+
+    fun parameterizeInputs(names: Map<Int, String>): CuaScript? {
+        if (names.size > 12 || names.any { (index, name) ->
+                steps.getOrNull(index) !is InputTextCommand || !parameterName.matches(name)
+            }) return null
+        return CuaScript(steps.mapIndexed { index, step ->
+            if (step is InputTextCommand && index in names) InputTextCommand(step.target, "{{${names.getValue(index)}}}")
+            else step
+        }, retries)
+    }
+
+    private companion object {
+        val parameterName = Regex("[a-zA-Z][a-zA-Z0-9_]{0,31}")
+        val parameter = Regex("""\{\{([a-zA-Z][a-zA-Z0-9_]{0,31})}}""")
+    }
+
+    internal fun withReplayTargets(resolve: (Int, String) -> ElementSelector?): CuaScript? {
+        val replay = steps.mapIndexed { index, step ->
+            val target = step.target as? CuaScriptTarget.Node ?: return@mapIndexed step
+            val stable = CuaScriptTarget.Element(resolve(index, target.nodeId) ?: return null)
             when (step) {
                 is TapOnElementCommand -> step.copy(target = stable)
                 is InputTextCommand -> InputTextCommand(stable, step.text)
@@ -91,7 +126,7 @@ class CuaScript(commands: List<CuaScriptCommand>) {
                 is SystemActionCommand, is WaitCommand -> return null
             }
         }
-        return CuaScript(replay)
+        return CuaScript(replay, retries)
     }
 }
 

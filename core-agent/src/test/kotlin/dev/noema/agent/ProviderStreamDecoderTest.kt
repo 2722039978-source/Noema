@@ -4,6 +4,7 @@ import dev.noema.skills.SessionScope
 import dev.noema.skills.SkillKey
 import dev.noema.skills.TurnRef
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -208,6 +209,70 @@ class ProviderStreamDecoderTest {
 
         assertEquals((0 until 40).map { "call-$it" }, maximum.sealedCalls.map(ProviderCall::callId))
         assertEquals(LlmStreamEvent.Failed(StreamFailure.Malformed), decode(LlmProtocol.OpenAiChat, stream(41)).single())
+    }
+
+    @Test fun geminiDeliversLastFrameTextAndUsageAndRejectsBlockedInput() {
+        val protocol = LlmProtocol.GeminiGenerateContent
+        val stream = events("""{"candidates":[{"content":{"parts":[{"text":"private","thought":true},{"text":"answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":23,"candidatesTokenCount":4,"thoughtsTokenCount":7,"cachedContentTokenCount":8}}""")
+        assertEquals(listOf(LlmStreamEvent.TextDelta("answer"), LlmStreamEvent.Completed(emptyList(), usage = ModelUsage(23,4,8,7))),
+            decode(protocol, stream))
+        assertEquals(listOf(LlmStreamEvent.Failed(StreamFailure.Filtered)), decode(protocol, events(
+            """{"promptFeedback":{"blockReason":"SAFETY"}}""")))
+    }
+
+    @Test fun chatTrailingUsageAcceptsMissingChoicesOnlyAfterFinish() {
+        val usage = """{"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":30},"completion_tokens_details":{"reasoning_tokens":5}}}"""
+        val protocol = LlmProtocol.OpenAiChat
+        val good = events("""{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}""", usage, "[DONE]")
+        assertEquals(listOf(LlmStreamEvent.Completed(emptyList(), usage = ModelUsage(100,20,30,5))), decode(protocol, good))
+        assertEquals(listOf(LlmStreamEvent.Failed(StreamFailure.Malformed)), decode(protocol, events(usage)))
+    }
+
+    @Test fun anthropicPauseTurnRetainsVerifiedServerBlocksWithoutDispatchingALocalTool() {
+        val result = """{"type":"web_search_tool_result","tool_use_id":"srvtoolu-1","content":[]}"""
+        val received = mutableListOf<JsonArray>()
+        val frames = events(
+            """{"type":"message_start","message":{"content":[],"usage":{"input_tokens":10,"output_tokens":1}}}""",
+            """{"type":"content_block_start","index":0,"content_block":$result}""",
+            """{"type":"content_block_stop","index":0}""",
+            """{"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"output_tokens":6}}""",
+            """{"type":"message_stop"}""",
+        )
+        val done = decode(LlmProtocol.AnthropicMessages, frames) { received.add(it); null }.single() as LlmStreamEvent.Completed
+        assertTrue(done.pausedByProvider)
+        assertTrue(done.sealedCalls.isEmpty())
+        assertEquals(ModelUsage(10, 6), done.usage)
+        assertEquals(result, received.single().single().toString())
+    }
+
+    @Test fun geminiReplaysSignedThoughtAndPublicTextInOrder() {
+        val frames = events("""{"candidates":[{"content":{"parts":[{"thought":true,"text":"private","thoughtSignature":"s"},{"text":"public"},{"text":"body","thoughtSignature":"s2"},{"functionCall":{"name":"noema_t0001","args":{}}}]},"finishReason":"STOP"}]}""")
+        val retained = mutableListOf<JsonArray>()
+        val events = decode(LlmProtocol.GeminiGenerateContent, frames) { retained.add(it); null }
+        assertEquals(LlmStreamEvent.TextDelta("publicbody"), events.first())
+        assertEquals(listOf("private", "public", "body"), retained.single().mapNotNull { (it as JsonObject)["text"]?.toString()?.trim('"') })
+    }
+
+    @Test fun anthropicEndTurnWithSignedThoughtAndMultibyteTextCompletesWithoutPause() {
+        val chunk = "界".repeat(90_000)
+        val frames = listOf(
+            """{"type":"message_start","message":{"content":[]}}""",
+            """{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"private","signature":"s"}}""",
+            """{"type":"content_block_stop","index":0}""",
+            """{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}""",
+        ) + List(4) { """{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"$chunk"}}""" } + listOf(
+            """{"type":"content_block_stop","index":1}""",
+            """{"type":"message_delta","delta":{"stop_reason":"end_turn"}}""",
+            """{"type":"message_stop"}""",
+        )
+        val events = runBlocking {
+            buildList {
+                decodeProviderStream(ByteArrayInputStream(events(*frames.toTypedArray()).encodeToByteArray()),
+                    request(LlmProtocol.AnthropicMessages), { _, _ -> error("end_turn retained pause state") }) { add(it) }
+            }
+        }
+        assertEquals(360_000, events.filterIsInstance<LlmStreamEvent.TextDelta>().sumOf { it.text.length })
+        assertEquals(LlmStreamEvent.Completed(emptyList()), events.last())
     }
 
     private fun decode(

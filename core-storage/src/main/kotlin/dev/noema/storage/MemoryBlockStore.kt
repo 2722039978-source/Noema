@@ -10,6 +10,8 @@ import androidx.room.Upsert
 import androidx.room.migration.AutoMigrationSpec
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
+import android.content.res.Resources
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.Flow
 import java.util.UUID
 
@@ -50,13 +52,35 @@ interface MemoryBlockDao {
 }
 
 /** This store is assembled only into ordinary, persistent conversations and their settings. */
-class RoomMemoryBlockStore(private val database: NoemaDatabase, private val clock: () -> Long = System::currentTimeMillis) {
+class RoomMemoryBlockStore(
+    private val database: NoemaDatabase, private val displayResources: (() -> Resources)? = null,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
     private val dao = database.memoryBlockDao()
-    val blocks: Flow<List<MemoryBlockEntity>> get() = dao.observe()
+    val blocks: Flow<List<MemoryBlockEntity>> get() = dao.observe().map { rows -> rows.map(::display) }
 
-    suspend fun list(): List<MemoryBlockEntity> = dao.list()
+    private fun display(block: MemoryBlockEntity): MemoryBlockEntity {
+        if (block.blockId != block.key) return block
+        val resources = displayResources?.invoke() ?: return block
+        val (label, legacy) = when (block.key) {
+            "personal-preferences" -> R.string.memory_seed_preferences to R.string.legacy_seed_preferences
+            "long-term-project" -> R.string.memory_seed_project to R.string.legacy_seed_project
+            else -> return block
+        }
+        return if (block.title == block.key || block.title == resources.getString(legacy))
+            block.copy(title = resources.getString(label)) else block
+    }
 
-    suspend fun enabled(): List<MemoryBlockEntity> = dao.enabled().filter { it.content.isNotBlank() }
+    suspend fun search(query: String): List<MemoryBlockEntity> {
+        val found = database.searchDao().memory(query, MaxBlocks, 0).map(::display)
+        val presets = listOf("personal-preferences", "long-term-project").mapNotNull { dao.byKey(it) }
+            .map(::display).filter { it.title.contains(query, ignoreCase = true) }
+        return (found + presets).distinctBy { it.blockId }.take(MaxBlocks)
+    }
+
+    suspend fun list(): List<MemoryBlockEntity> = dao.list().map(::display)
+
+    suspend fun enabled(): List<MemoryBlockEntity> = dao.enabled().filter { it.content.isNotBlank() }.map(::display)
 
     suspend fun upsert(key: String, title: String, content: String): MemoryBlockEntity? {
         val label = title.trim()
@@ -64,10 +88,11 @@ class RoomMemoryBlockStore(private val database: NoemaDatabase, private val cloc
         return database.withTransaction {
             val previous = dao.byKey(key)
             if (previous == null && dao.count() >= MaxBlocks) return@withTransaction null
-            val block = MemoryBlockEntity(previous?.blockId ?: UUID.randomUUID().toString(), key, label, content,
+            val storedTitle = if (previous != null && display(previous).title == label) previous.title else label
+            val block = MemoryBlockEntity(previous?.blockId ?: UUID.randomUUID().toString(), key, storedTitle, content,
                 previous?.enabled ?: true, clock())
             dao.put(block)
-            dao.byKey(key)?.takeIf { it == block } ?: error("Memory block readback failed")
+            display(dao.byKey(key)?.takeIf { it == block } ?: error("Memory block readback failed"))
         }
     }
 
@@ -98,8 +123,8 @@ internal object SeedMemoryOnCreate : RoomDatabase.Callback() {
 
 private fun seedMemoryBlocks(db: SupportSQLiteDatabase) {
     val now = System.currentTimeMillis()
-    for ((key, title) in listOf("personal-preferences" to "个人偏好与习惯", "long-term-project" to "长期项目上下文")) {
+    for (key in listOf("personal-preferences", "long-term-project")) {
         db.execSQL("INSERT OR IGNORE INTO memory_block (blockId, `key`, title, content, enabled, updatedAt) VALUES (?, ?, ?, '', 1, ?)",
-            arrayOf<Any>(key, key, title, now))
+            arrayOf<Any>(key, key, key, now))
     }
 }

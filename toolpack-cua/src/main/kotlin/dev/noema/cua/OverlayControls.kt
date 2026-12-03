@@ -1,5 +1,6 @@
 package dev.noema.cua
 
+import android.content.res.Resources
 import android.view.MotionEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,15 +42,29 @@ import kotlin.math.abs
 
 @Composable
 internal fun OverlayControls(
+    resources: Resources,
     confirmed: Boolean,
     status: OverlayStatus,
-    stepLabel: String?,
+    stepLabel: CuaOverlayText?,
     availableHeight: Dp,
     onDrag: (Float, Float) -> Unit,
     onConfirm: () -> Unit,
     onReturn: () -> Unit,
     onStop: () -> Unit,
+    review: CuaOverlayReview?,
+    paused: Boolean,
+    stepNumber: Int,
+    collapsed: Boolean,
+    onReview: (String, Boolean) -> Unit,
+    onPause: (Boolean) -> Unit,
+    onToggle: () -> Unit,
 ) {
+    val step = stepLabel?.resolve(resources) ?: resources.getString(status.label)
+    val header = when {
+        !confirmed -> resources.getString(R.string.cua_overlay_confirm_controls)
+        stepNumber > 0 -> resources.getString(R.string.cua_overlay_progress, stepNumber, step)
+        else -> step
+    }
     Column(
         Modifier.fillMaxWidth()
             .heightIn(max = availableHeight)
@@ -70,30 +85,47 @@ internal fun OverlayControls(
         ) {
             Row(
                 Modifier.weight(1f).heightIn(min = NoemaSpacing.TouchTarget)
-                    .overlayHandle(onDrag).semantics { contentDescription = "拖动读屏悬浮窗" }
+                    .overlayHandle(onDrag).semantics { contentDescription = resources.getString(R.string.cua_overlay_drag) }
                     .padding(horizontal = NoemaSpacing.Small),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
             ) {
                 OverlayOrb()
                 Text(
-                    if (confirmed) stepLabel ?: status.label else "确认控制窗",
+                    header,
                     style = NoemaTypography.Action,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     color = NoemaColors.Ink,
                 )
             }
-            OverlayStop(onStop)
+            OverlayStop(resources, onStop)
         }
         Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())) {
             if (!confirmed) {
                 TextButton(onClick = onConfirm, modifier = Modifier.heightIn(min = NoemaSpacing.TouchTarget)) {
-                    Text("我已看到停止键", style = NoemaTypography.Action)
+                    Text(resources.getString(R.string.cua_overlay_seen_stop), style = NoemaTypography.Action)
                 }
+            } else if (review != null) {
+                Text(review.packageName, style = NoemaTypography.Action)
+                Text(resources.getString(R.string.cua_overlay_review_action, review.actionLabel.resolve(resources), review.entityLabel), style = NoemaTypography.Action)
+                PhysicalOverlayButton(resources.getString(R.string.cua_overlay_approve_step), review.id) { accepted -> onReview(review.id, accepted) }
+                Row {
+                    TextButton(onClick = { onReview(review.id, false) }) { Text(resources.getString(R.string.cua_overlay_deny)) }
+                    TextButton(onClick = { onPause(true) }) { Text(resources.getString(R.string.cua_overlay_pause)) }
+                }
+            } else if (collapsed) {
+                TextButton(onClick = onToggle) { Text(resources.getString(R.string.cua_overlay_expand)) }
             } else {
+                Row {
+                    if ((status == OverlayStatus.Observing || status == OverlayStatus.ExecutingStep) && !paused) {
+                        TextButton(onClick = { onPause(true) }) { Text(resources.getString(R.string.cua_overlay_pause)) }
+                    }
+                    TextButton(onClick = onToggle) { Text(resources.getString(R.string.cua_overlay_collapse)) }
+                }
+                if (paused) PhysicalOverlayButton(resources.getString(R.string.cua_overlay_resume), "resume", requirePartialFlag = false) { if (it) onPause(false) }
                 TextButton(onClick = onReturn, modifier = Modifier.heightIn(min = NoemaSpacing.TouchTarget)) {
-                    Text("返回 Noema", style = NoemaTypography.Action)
+                    Text(resources.getString(R.string.cua_overlay_return), style = NoemaTypography.Action)
                 }
             }
         }
@@ -110,27 +142,27 @@ private fun OverlayOrb() {
 }
 
 @Composable
-private fun OverlayStop(onStop: () -> Unit) {
+private fun OverlayStop(resources: Resources, onStop: () -> Unit) {
     Surface(
         onClick = onStop,
         color = NoemaColors.Danger,
         contentColor = NoemaColors.Canvas,
         shape = NoemaShapes.Pill,
         modifier = Modifier.sizeIn(minWidth = NoemaSpacing.TouchTarget, minHeight = NoemaSpacing.TouchTarget)
-            .semantics { contentDescription = "立即停止读屏与操控" },
+            .semantics { contentDescription = resources.getString(R.string.cua_overlay_stop_description) },
     ) {
         Box(Modifier.padding(horizontal = 7.dp), contentAlignment = Alignment.Center) {
-            Text("停止", style = NoemaTypography.Action, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(resources.getString(R.string.cua_overlay_stop), style = NoemaTypography.Action, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
 private val OverlayStatus.label get() = when (this) {
-    OverlayStatus.Observing -> "观察中"
-    OverlayStatus.HandedOff -> "请在目标应用手动完成"
-    OverlayStatus.Completed -> "任务已完成"
-    OverlayStatus.ExecutingStep -> "正在执行"
-    OverlayStatus.Paused -> "已暂停"
+    OverlayStatus.Observing -> R.string.cua_overlay_observing
+    OverlayStatus.HandedOff -> R.string.cua_overlay_handed_off
+    OverlayStatus.Completed -> R.string.cua_overlay_completed
+    OverlayStatus.ExecutingStep -> R.string.cua_overlay_executing
+    OverlayStatus.Paused -> R.string.cua_overlay_paused
 }
 
 private class OverlayPointer {

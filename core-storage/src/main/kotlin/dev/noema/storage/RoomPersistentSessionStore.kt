@@ -17,12 +17,15 @@ import dev.noema.agent.ResumeStage
 import dev.noema.agent.RunCheckpoint
 import dev.noema.agent.RunFailure
 import dev.noema.agent.RunResumePoint
+import dev.noema.agent.canContinueWithReceipts
+import dev.noema.agent.VerifiedToolReceipt
 import dev.noema.agent.canRestartBeforeExecution
 import dev.noema.skills.CardIdentity
 import dev.noema.skills.CardReadResult
 import dev.noema.skills.SessionScope
 import dev.noema.skills.ToolEffectState
 import dev.noema.skills.TurnRef
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -59,6 +62,9 @@ data class StoredTurn(
     val attachments: List<ModelAttachment> = emptyList(),
     val toolsDisabled: Boolean = false,
     val memorySnapshotId: String? = null,
+    val assistantText: String? = null,
+    val workspaceId: String? = null,
+    val localBranchAnswer: Boolean = false,
 )
 
 data class StoredConversation(
@@ -66,6 +72,10 @@ data class StoredConversation(
     val title: String,
     val lastActiveAt: Long,
     val turns: List<StoredTurn>,
+)
+
+data class QuickConversationExcerpt(
+    val scope: SessionScope.Persistent, val title: String, val rows: List<QuickSourceRow>, val lastSeq: Long,
 )
 
 sealed interface PausedTurnReview {
@@ -83,11 +93,12 @@ class RoomPersistentSessionStore(
     private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : SessionStore.Persistent {
     private val dao = database.sessionDao()
+    private val blobs by lazy { WorkspaceBlobs(requireNotNull(database.privateFiles), database.workspaceDao()) }
 
     override suspend fun open(conversationId: String?): SessionScope.Persistent =
         openTurn(PersistentTurnInput(conversationId, "本地任务", "", ReasoningEffort(), null))
 
-    suspend fun openTurn(input: PersistentTurnInput): SessionScope.Persistent = database.withTransaction {
+    suspend fun openTurn(input: PersistentTurnInput): SessionScope.Persistent = database.fileTransaction {
         val now = wallClock()
         val conversationId = input.conversationId ?: id()
         val conversation = if (input.conversationId != null) requireNotNull(dao.conversation(conversationId)) { "Unknown conversation" }
@@ -99,13 +110,44 @@ class RoomPersistentSessionStore(
         dao.insert(TurnEntity(ref.turnId, conversationId, ordinal, now, intent, profile?.profileId, profile?.revision,
             profile?.let { SessionJournalCodec.model(it) }, input.effort.permille, input.toolsDisabled))
         dao.insert(MessageEntity(intent, ref.turnId, 0, "User", input.input, "Complete"))
-        if (input.images.isNotEmpty()) dao.insertImages(input.images.mapIndexed { ordinal, image ->
-            TurnImageEntity(image.attachmentId, ref.turnId, ordinal, image.mime, image.bytes)
-        })
+        for ((position, image) in input.images.withIndex()) {
+            val hash = blobs.save(image.bytes.copyOf())
+            dao.insertImageBlob(TurnImageBlobEntity(image.attachmentId, ref.turnId, position, image.mime, hash.hex))
+        }
         dao.insert(RunEntity(ref.runId, ref.turnId, "Input", null, null, 0, 0, 0,
             SessionJournalCodec.state(AgentTurnState.Input), null, now, null))
         dao.touch(conversationId, now)
         SessionScope.Persistent(ref)
+    }
+
+    /** Snapshot the visible conversation prefix. Executions, grants, attachments and effects stay with their original turn. */
+    suspend fun branchThrough(conversationId: String, throughTurnId: String, title: String): String? = database.withTransaction {
+        val end = dao.turn(throughTurnId)?.takeIf { it.conversationId == conversationId } ?: return@withTransaction null
+        val rows = dao.turns(conversationId).filter { it.ordinal <= end.ordinal }
+        require(title.isNotBlank() && title.length <= 160)
+        val now = wallClock()
+        val branch = id()
+        dao.insert(ConversationEntity(branch, now, now, title))
+        var localAnswers = false
+        for (original in rows) {
+            val sourceRun = requireNotNull(dao.runForTurn(original.turnId))
+            val sourceUser = requireNotNull(dao.input(original.userIntentRef, original.turnId))
+            val answer = dao.assistant(original.turnId)
+            // The new conversation has no authority over the original resources. Keep derived answers local.
+            localAnswers = localAnswers || original.userIntentRef.startsWith(LocalBranchPrefix) ||
+                original.memorySnapshotId != null || original.workspaceId != null ||
+                dao.invocationCount(sourceRun.runId) > 0 || dao.images(original.turnId).isNotEmpty() ||
+                dao.cards(original.turnId).isNotEmpty() || database.workspaceDao().turnOps(original.turnId).isNotEmpty()
+            val newTurn = id()
+            val inputId = (if (localAnswers) LocalBranchPrefix else "branch-") + original.turnId + "-" + id()
+            dao.insert(TurnEntity(newTurn, branch, original.ordinal, now, inputId, null, null, null, original.effortPermille, true))
+            dao.insert(sourceUser.copy(messageId = inputId, turnId = newTurn))
+            if (answer != null) dao.insert(answer.copy(messageId = id(), turnId = newTurn,
+                completionState = if (localAnswers) "BranchLocal" else answer.completionState))
+            val archived = AgentTurnState.Delivered(DeliveryOutcome.Completed, emptyList())
+            dao.insert(RunEntity(id(), newTurn, "Delivered", null, null, 0, 0, 0, SessionJournalCodec.state(archived), null, now, now))
+        }
+        branch
     }
 
     suspend fun readTurnImage(scope: SessionScope.Persistent, attachment: ModelAttachment): ByteArray? =
@@ -116,6 +158,9 @@ class RoomPersistentSessionStore(
                 ?: return@withTransaction null
             if (attachment != turnImageAttachment(image.attachmentId, image.mime) || image.byteCount !in 1..MaxTurnImageBytes) {
                 return@withTransaction null
+            }
+            dao.imageHash(turnId, image.attachmentId)?.let { hash ->
+                return@withTransaction blobs.read(Sha256(hash)).takeIf { it.size == image.byteCount }
             }
             // CursorWindow can be smaller than an allowed image on Android API 26.
             val bytes = ByteArray(image.byteCount)
@@ -175,6 +220,19 @@ class RoomPersistentSessionStore(
             }
         }
         if (reconciled.isEmpty()) return@withTransaction PausedTurnReview.NeedsReview
+        val completedTools = steps.filterIsInstance<ExecutionStep.Tool>().distinctBy { it.callId }
+        val recorded = events.filterIsInstance<AgentEvent.EffectRecorded>().associateBy { it.callId }
+        if (paused.canContinueWithReceipts() && completedTools.size in 1..40 && completedTools.size == steps.size &&
+            failedCalls.isEmpty() && operations.all { it.commitState == "AppliedVerified" } &&
+            completedTools.all { verifiedCalls[it.callId]?.externalRef != null &&
+                verifiedCalls[it.callId]?.externalRef == recorded[it.callId]?.receiptRef }) {
+            val outcomes = events.filterIsInstance<AgentEvent.ToolTiming>().associateBy { it.callId }
+            val verified = completedTools.map {
+                VerifiedToolReceipt(it.callId, requireNotNull(verifiedCalls.getValue(it.callId).externalRef), outcomes[it.callId]?.summary)
+            }
+            return@withTransaction PausedTurnReview.Restart(
+                RunResumePoint(scope, paused, current.lastSeq, current.epoch, current.attempt, verified))
+        }
         val delivered = AgentTurnState.Delivered(DeliveryOutcome.Partial, reconciled.toList())
         appendEvents(scope, current, listOf(AgentEvent.StateChanged(delivered)), RunCheckpoint(scope, delivered, null),
             wallClock(), monotonicClock())
@@ -261,6 +319,16 @@ class RoomPersistentSessionStore(
         }
     }
 
+    suspend fun conversationPage(before: ConversationEntity?, limit: Int = 32): List<ConversationEntity> {
+        require(limit in 1..128)
+        return if (before == null) dao.recent(limit, 0) else dao.before(before.lastActiveAt, before.conversationId, limit)
+    }
+
+    suspend fun bindWorkspace(scope: SessionScope.Persistent, workspaceId: String) = database.withTransaction {
+        require(owns(scope) && database.workspaceDao().root(workspaceId)?.grantState == "Granted")
+        dao.bindWorkspace(scope.turn.turnId, workspaceId)
+    }
+
     suspend fun history(limit: Int = 32, offset: Int = 0): List<StoredConversation> = database.withTransaction {
         require(limit in 1..128 && offset >= 0)
         dao.recent(limit, offset).map { readConversation(it) }
@@ -270,12 +338,38 @@ class RoomPersistentSessionStore(
         dao.conversation(id)?.let { readConversation(it) }
     }
 
+    suspend fun quickExcerpt(id: String): QuickConversationExcerpt? = database.withTransaction {
+        val chat = dao.conversation(id) ?: return@withTransaction null
+        val turn = dao.lastTurn(id) ?: return@withTransaction null
+        val run = dao.runForTurn(turn.turnId) ?: return@withTransaction null
+        if (run.state !in setOf("Delivered", "Cancelled", "Paused", "Failed")) return@withTransaction null
+        QuickConversationExcerpt(SessionScope.Persistent(TurnRef(id, turn.turnId, run.runId)),
+            chat.title, dao.quickSources(id), run.lastSeq)
+    }
+
+    suspend fun applyQuickResult(scope: SessionScope.Persistent, previousTitle: String, expectedSeq: Long, summary: Boolean, result: String): Boolean =
+        database.withTransaction {
+            val id = scope.turn.conversationId
+            if (dao.conversation(id)?.title != previousTitle || dao.lastTurn(id)?.turnId != scope.turn.turnId ||
+                run(scope)?.lastSeq != expectedSeq || result.isBlank()) return@withTransaction false
+            if (summary) result.length <= 2400 && dao.updateSummary(id, result) == 1
+            else result.length <= 160 && dao.renameConversation(id, result) == 1
+        }
+
+    suspend fun savedSummary(id: String): String? = dao.conversation(id)?.quickSummary
+
     suspend fun renameConversation(id: String, newTitle: String): Boolean {
         val trimmed = newTitle.trim()
         return trimmed.isNotEmpty() && trimmed.length <= 160 && dao.renameConversation(id, trimmed) == 1
     }
 
-    suspend fun deleteConversation(id: String): Boolean = database.withTransaction {
+    suspend fun deleteConversation(id: String): Boolean {
+        val deleted = database.workspaceGate.withLock { deleteConversationRows(id) }
+        if (deleted) StorageGc(database).collect()
+        return deleted
+    }
+
+    private suspend fun deleteConversationRows(id: String): Boolean = database.withTransaction {
         if (dao.conversation(id) == null || dao.hasInFlightWorkspaceEffect(id)) return@withTransaction false
         // Remove audit and turn resources in dependency order. The workspace's current files
         // have their own identities and remain available independently of chat history.
@@ -381,8 +475,8 @@ class RoomPersistentSessionStore(
     ) {
         val turn = scope.turn
         when (event) {
-            is AgentEvent.AssistantText -> if (dao.appendAssistant(turn.turnId, event.delta) == 0) {
-                dao.insert(MessageEntity(id(), turn.turnId, 1, "Assistant", event.delta, "Streaming"))
+            is AgentEvent.AssistantText -> {
+                if (dao.appendAssistantText(turn.turnId, event.delta) == 0) dao.insert(MessageEntity(id(), turn.turnId, 1, "Assistant", event.delta, "Streaming"))
             }
             is AgentEvent.PublicSummary -> dao.insert(ContextSummaryEntity(id(), turn.runId,
                 "${row.seq}", event.summary, "provider-public"))
@@ -406,7 +500,7 @@ class RoomPersistentSessionStore(
                 dao.upsert(invocation.copy(state = event.failure.effectState.name))
             }
             is AgentEvent.StateChanged -> projectState(current, event.state, row)
-            is AgentEvent.ToolTiming -> Unit
+            is AgentEvent.ToolTiming, is AgentEvent.Usage, is AgentEvent.UserSteering -> Unit
         }
     }
 
@@ -436,14 +530,15 @@ class RoomPersistentSessionStore(
 
     private suspend fun readConversation(entity: ConversationEntity): StoredConversation = StoredConversation(
         entity.conversationId, entity.title, entity.lastActiveAt,
-        dao.turns(entity.conversationId).mapNotNull { readTurn(it) },
+        dao.turns(entity.conversationId).mapNotNull { readTurn(it, projectTranscript = true) },
     )
 
-    private suspend fun readTurn(entity: TurnEntity): StoredTurn? {
+    private suspend fun readTurn(entity: TurnEntity, projectTranscript: Boolean = false): StoredTurn? {
         val run = dao.runForTurn(entity.turnId) ?: return null
         val scope = SessionScope.Persistent(TurnRef(entity.conversationId, entity.turnId, run.runId))
         val input = dao.input(entity.userIntentRef, entity.turnId)?.visibleBody ?: return null
-        val events = buildList {
+        val events = if (projectTranscript) dao.transcriptMetadata(run.runId).mapNotNull { decodeEvent(scope, it) }
+        else buildList {
             var cursor = 0L
             while (cursor < run.lastSeq) {
                 val batch = dao.events(run.runId, cursor, PAGE_SIZE)
@@ -458,10 +553,26 @@ class RoomPersistentSessionStore(
         val profile = entity.modelProfileJson?.let { stored -> runCatching { SessionJournalCodec.model(stored) }.getOrNull() }
         val attachments = dao.images(entity.turnId).map { turnImageAttachment(it.attachmentId, it.mime) }
         return StoredTurn(scope, input, ReasoningEffort(entity.effortPermille / 1000f), profile,
-            decodeCheckpoint(run, scope), events, cards, attachments, entity.toolsDisabled, entity.memorySnapshotId)
+            decodeCheckpoint(run, scope), events, cards, attachments, entity.toolsDisabled, entity.memorySnapshotId,
+            if (projectTranscript) dao.assistant(entity.turnId)?.visibleBody.orEmpty() else null, entity.workspaceId,
+            entity.userIntentRef.startsWith(LocalBranchPrefix))
+    }
+
+    fun cardsOfKinds(vararg kinds: dev.noema.skills.PayloadKind): Flow<List<Pair<String, CardReadResult.Available>>> = dao.cardsOfKinds(kinds.map { it.name }).map { rows ->
+        rows.mapNotNull { row ->
+            val identity = CardIdentity(row.cardId, row.turnId, row.runId, row.callId)
+            (SessionJournalCodec.card(row.payloadJson, identity) as? CardReadResult.Available)?.let { row.title to it }
+        }
+    }
+
+    suspend fun latestCard(id: String): dev.noema.skills.CardReadResult? {
+        val row = dao.card(id) ?: return null
+        val run = dao.runForTurn(row.turnId) ?: return null
+        return SessionJournalCodec.card(row.payloadJson, CardIdentity(row.cardId, row.turnId, run.runId, row.callId))
     }
 
     private companion object {
+        const val LocalBranchPrefix = "branch-local-"
         const val PAGE_SIZE = 64
         val UncertainWorkspaceStates = setOf("Applying", "Undoing", "EffectUnknown")
         fun id(): String = UUID.randomUUID().toString()

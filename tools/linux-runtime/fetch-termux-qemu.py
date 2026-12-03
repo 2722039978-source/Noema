@@ -220,6 +220,14 @@ def verify_apk(apk_path: Path) -> None:
         if provenance != known:
             raise ValueError("APK provenance does not match the freshly verified runtime")
         binaries = provenance["binaries"]
+        arm64 = [item for item in apk.infolist() if item.filename.startswith("lib/arm64-v8a/") and not item.is_dir()]
+        if not arm64 or len({item.filename for item in arm64}) != len(arm64):
+            raise ValueError("Missing or duplicate ARM64 objects")
+        for item in arm64:
+            try:
+                read_elf(apk.read(item))
+            except ValueError as failure:
+                raise ValueError(f"{item.filename}: {failure}") from failure
         for filename, metadata in binaries.items():
             entry = f"lib/arm64-v8a/{filename}"
             if file_metadata(apk.read(entry)) != {key: metadata[key] for key in ("size", "sha256")}:
@@ -227,7 +235,7 @@ def verify_apk(apk_path: Path) -> None:
         for filename, metadata in provenance["licenses"].items():
             if file_metadata(apk.read(f"assets/noema-linux/{filename}")) != metadata:
                 raise ValueError(f"APK changed or truncated {filename}")
-    print(f"Verified {len(binaries)} ELF objects and {len(provenance['licenses'])} license files in {apk_path}")
+    print(f"Verified 16 KiB PT_LOAD alignment for {len(arm64)} ARM64 ELF objects, {len(binaries)} runtime hashes and {len(provenance['licenses'])} license files in {apk_path}")
 
 
 def main() -> None:

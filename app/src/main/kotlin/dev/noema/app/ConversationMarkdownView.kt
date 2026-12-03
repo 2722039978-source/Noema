@@ -1,5 +1,7 @@
 package dev.noema.app
 
+import androidx.compose.ui.platform.LocalContext
+
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,6 +17,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,7 +50,7 @@ import dev.noema.design.NoemaTypography
 import dev.noema.design.StatusTone
 
 @Composable
-internal fun ConversationMarkdownView(source: String, onCopy: ((String) -> Unit)?) {
+internal fun ConversationMarkdownView(source: String, onCopy: ((String) -> Unit)?, persistentTurnId: String? = null) {
     val blocks = remember(source) { parseConversationMarkdown(source) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         blocks.forEach { block ->
@@ -71,7 +80,19 @@ internal fun ConversationMarkdownView(source: String, onCopy: ((String) -> Unit)
                         .conversationLeadingRule(NoemaColors.Hairline).padding(start = NoemaSpacing.Medium),
                     color = NoemaColors.InkMuted,
                 )
-                is ConversationMarkdownBlock.Code -> CodeFence(block, onCopy)
+                is ConversationMarkdownBlock.Code -> CodeFence(block, onCopy, persistentTurnId)
+                ConversationMarkdownBlock.Divider -> HorizontalDivider(color = NoemaColors.Hairline)
+                is ConversationMarkdownBlock.Math -> Text(basicMath(block.expression), style = NoemaTypography.Code, color = NoemaColors.Ink)
+                is ConversationMarkdownBlock.Table -> Column(Modifier.horizontalScroll(androidx.compose.foundation.rememberScrollState())) {
+                    val columns = block.rows.first().size
+                    block.rows.forEachIndexed { index, cells ->
+                        Row { repeat(columns) { column ->
+                            MarkdownText(cells.getOrNull(column).orEmpty(), Modifier.width(144.dp).padding(NoemaSpacing.Small),
+                                if (index == 0) NoemaTypography.Action else NoemaTypography.BodySmall)
+                        } }
+                        HorizontalDivider(Modifier.width(144.dp * columns), color = NoemaColors.Hairline)
+                    }
+                }
             }
         }
     }
@@ -84,7 +105,11 @@ private fun MarkdownText(
     style: TextStyle = NoemaTypography.Body,
     color: Color = NoemaColors.Ink,
 ) {
-    val text = remember(source) {
+    var pending by remember(source) { mutableStateOf<java.net.URI?>(null) }
+    pending?.let { url -> ExternalLinkConfirmation(url) { pending = null } }
+    val palette = NoemaColors
+    val codeBackground = StatusTone.Neutral.background
+    val text = remember(source, palette, codeBackground) {
         buildAnnotatedString {
             parseConversationMarkdownSpans(source).forEach { span ->
                 withStyle(SpanStyle(
@@ -92,10 +117,33 @@ private fun MarkdownText(
                     fontSynthesis = if (span.bold) FontSynthesis.Weight else null,
                     fontFamily = if (span.code) NoemaTypography.JetBrainsMono else null,
                     fontSize = if (span.code) NoemaTypography.Code.fontSize else androidx.compose.ui.unit.TextUnit.Unspecified,
-                    background = if (span.code) StatusTone.Neutral.background else Color.Unspecified,
+                    background = if (span.code) codeBackground else Color.Unspecified,
                 )) {
                     if (span.code) append('\u2009')
-                    append(span.text)
+                    if (span.link != null) withLink(LinkAnnotation.Clickable(span.link.toASCIIString(), linkInteractionListener = { pending = span.link })) {
+                        withStyle(SpanStyle(color = palette.Focus, textDecoration = TextDecoration.Underline)) { append(span.text) }
+                    } else if (span.code || span.literal) append(span.text) else {
+                        var offset = 0
+                        for (token in richInline.findAll(span.text)) {
+                            append(span.text.substring(offset, token.range.first))
+                            val href = token.groups["url"]?.value?.let(::webLink)
+                            when {
+                                href != null -> withLink(LinkAnnotation.Clickable(href.toASCIIString(), linkInteractionListener = { pending = href })) {
+                                    withStyle(SpanStyle(color = palette.Focus, textDecoration = TextDecoration.Underline)) {
+                                        append(token.groups["label"]!!.value)
+                                    }
+                                }
+                                token.groups["deleted"] != null -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { append(token.groups["deleted"]!!.value) }
+                                token.groups["math"] != null -> append(basicMath(token.groups["math"]!!.value))
+                                token.groups["italic"] != null || token.groups["em"] != null -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                                    append((token.groups["italic"] ?: token.groups["em"])!!.value)
+                                }
+                                else -> append(token.value)
+                            }
+                            offset = token.range.last + 1
+                        }
+                        append(span.text.substring(offset))
+                    }
                     if (span.code) append('\u2009')
                 }
             }
@@ -105,31 +153,76 @@ private fun MarkdownText(
 }
 
 @Composable
-private fun CodeFence(block: ConversationMarkdownBlock.Code, onCopy: ((String) -> Unit)?) {
+internal fun ExternalLinkConfirmation(url: java.net.URI, dismiss: () -> Unit) {
+    val handler = androidx.compose.ui.platform.LocalUriHandler.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    TrustedAlertDialog(url, onInvalidated = dismiss,
+        title = { Text(stringResource(R.string.open_site, url.host)) },
+        text = { Text(url.toASCIIString()) },
+        confirmButton = { ticket -> dev.noema.design.NoemaAction(stringResource(R.string.open_link), {
+            ticket.approve {
+                dismiss()
+                try { handler.openUri(url.toASCIIString()) }
+                catch (_: IllegalArgumentException) {
+                    android.widget.Toast.makeText(context, context.getString(R.string.action_failed), android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }) }, dismissButton = { ticket -> dev.noema.design.NoemaAction(stringResource(R.string.cancel_action), ticket::invalidate) })
+}
+
+@Composable
+private fun CodeFence(block: ConversationMarkdownBlock.Code, onCopy: ((String) -> Unit)?, turnId: String?) {
+    val labelContext = LocalContext.current
     val horizontal = remember { ScrollState(0) }
+    var wrap by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    if (saving && turnId != null) SaveCodeDraft(turnId, block) { saving = false }
+    val palette = NoemaColors
+    val highlighted = remember(block, palette) { buildAnnotatedString {
+        append(block.text)
+        for (token in syntaxTokens(block.text, block.language)) {
+            val ink = when (token.kind) {
+                SyntaxKind.Keyword -> palette.Focus
+                SyntaxKind.StringValue -> palette.DiffAddInk
+                SyntaxKind.Number -> palette.Attention
+                SyntaxKind.Comment -> palette.InkMuted
+            }
+            addStyle(SpanStyle(color = ink), token.start, token.end)
+        }
+    } }
     Column(
         Modifier.fillMaxWidth().clip(NoemaShapes.Card).background(NoemaColors.Surface)
             .border(NoemaSpacing.Hairline, NoemaColors.Hairline, NoemaShapes.Card),
     ) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = NoemaSpacing.TouchTarget)
-                .padding(start = NoemaSpacing.Medium, end = NoemaSpacing.ExtraSmall),
-            horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconGlyph(NoemaIcon.Code, Modifier.size(16.dp))
-            Text(block.language ?: "代码", Modifier.weight(1f), style = NoemaTypography.Hash, color = NoemaColors.InkMuted)
-            if (onCopy != null && block.text.isNotEmpty()) {
-                ConversationIconButton(NoemaIcon.Clipboard, "复制代码") { onCopy(block.text) }
+        androidx.compose.foundation.text.selection.DisableSelection {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = NoemaSpacing.TouchTarget)
+                    .padding(start = NoemaSpacing.Medium, end = NoemaSpacing.ExtraSmall),
+                horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconGlyph(NoemaIcon.Code, Modifier.size(16.dp))
+                Text(block.language ?: labelContext.getString(R.string.label_code), Modifier.weight(1f), style = NoemaTypography.Hash, color = NoemaColors.InkMuted)
+                if (onCopy != null && block.text.isNotEmpty()) {
+                    ConversationIconButton(NoemaIcon.Clipboard, labelContext.getString(R.string.label_copy_code)) { onCopy(block.text) }
+                }
+            }
+            HorizontalDivider(color = NoemaColors.Hairline)
+            androidx.compose.foundation.layout.FlowRow(
+                modifier = Modifier.padding(NoemaSpacing.Small),
+                horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
+                verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
+            ) {
+                dev.noema.design.NoemaAction(stringResource(if (wrap) R.string.no_wrap else R.string.wrap_code), { wrap = !wrap })
+                if (turnId != null) dev.noema.design.NoemaAction(stringResource(R.string.save_workspace), { saving = true })
             }
         }
-        HorizontalDivider(color = NoemaColors.Hairline)
         Text(
-            block.text,
-            Modifier.fillMaxWidth().horizontalScroll(horizontal).padding(NoemaSpacing.Medium),
+            highlighted,
+            Modifier.fillMaxWidth().then(if (wrap) Modifier else Modifier.horizontalScroll(horizontal)).padding(NoemaSpacing.Medium),
             color = NoemaColors.Ink,
             style = NoemaTypography.Code,
-            softWrap = false,
+            softWrap = wrap,
         )
     }
 }

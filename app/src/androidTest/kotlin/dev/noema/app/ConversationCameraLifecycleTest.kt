@@ -51,8 +51,8 @@ class ConversationCameraLifecycleTest {
         val content = conversation(temporary = false)
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { it.setContent(content = content) }
-            compose.onNodeWithContentDescription("新对话").performClick()
-            compose.onNodeWithContentDescription("拍照").performClick()
+            compose.onNodeWithContentDescription(testLabel(R.string.ui_new_chat)).performClick()
+            compose.onNodeWithContentDescription(testLabel(R.string.label_take_photo)).performClick()
             val output = requireNotNull(IntentCompat.getParcelableExtra(
                 camera.intent, MediaStore.EXTRA_OUTPUT, android.net.Uri::class.java,
             ))
@@ -88,7 +88,7 @@ class ConversationCameraLifecycleTest {
         val initialFiles = cameraCache.list()?.toSet().orEmpty()
         ActivityScenario.launch(TemporaryChatActivity::class.java).use { scenario ->
             scenario.onActivity { it.setContent(content = content) }
-            compose.onNodeWithContentDescription("拍照").performClick()
+            compose.onNodeWithContentDescription(testLabel(R.string.label_take_photo)).performClick()
             assertEquals(MediaStore.ACTION_IMAGE_CAPTURE, camera.intent.action)
             assertFalse(camera.intent.hasExtra(MediaStore.EXTRA_OUTPUT))
             assertNull(camera.intent.clipData)

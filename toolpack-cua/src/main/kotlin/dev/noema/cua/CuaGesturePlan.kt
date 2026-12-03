@@ -28,15 +28,16 @@ internal data class CuaActionTarget(
     val candidate: LocalWindow.Candidate? = null,
     val gesture: CuaGesturePlan? = null,
     val nodeClick: Boolean = false,
+    val destination: LocalWindow.Candidate? = null,
+    val boundEditor: Boolean = false,
 ) {
-    val label: String get() = candidate?.label?.takeIf(String::isNotBlank) ?: when (effect) {
-        CuaActionClass.Handoff -> "敏感控件"
-        else -> "当前窗口"
-    }
+    val label: String get() = destination?.let { candidate?.label.orEmpty() + " → " + it.label } ?: candidate?.label?.takeIf(String::isNotBlank) ?: ""
+
+    val needsUrlApproval get() = effect == CuaActionClass.Edit && candidate?.addressField == true
 
     fun matches(other: CuaActionTarget): Boolean =
-        effect == other.effect && gesture == other.gesture && nodeClick == other.nodeClick &&
-            candidate?.fingerprint == other.candidate?.fingerprint
+        effect == other.effect && boundEditor == other.boundEditor && gesture == other.gesture && nodeClick == other.nodeClick &&
+            candidate?.fingerprint == other.candidate?.fingerprint && destination?.fingerprint == other.destination?.fingerprint
 }
 
 internal object CuaGesturePolicy {
@@ -44,10 +45,12 @@ internal object CuaGesturePolicy {
     private val manual = CuaActionTarget(CuaActionClass.Handoff)
 
     fun evaluate(
-        operation: CuaOperation, observed: LocalWindow.Collection, obstructions: List<NodeBounds>,
+        operation: CuaOperation, observed: LocalWindow.Collection, obstructions: List<NodeBounds>, continuingDrag: Boolean = false,
     ): CuaActionTarget {
         val named = operation.nodeRef?.let { observed.candidates[it] ?: return unknown }
         return when (operation) {
+            CuaOperation.Recents -> manual
+            is CuaOperation.NodeGesture -> nodeGesture(operation, named, observed, obstructions, continuingDrag)
             is CuaOperation.Tap -> {
                 val point = operation.point?.let { observed.snapshot.displayBounds?.pixel(it) }
                     ?: named?.bounds?.center ?: return unknown
@@ -58,17 +61,59 @@ internal object CuaGesturePolicy {
                     ?: named?.bounds?.center ?: return unknown
                 val field = named ?: observed.hitCandidates.filter { it.editable && it.bounds?.contains(point) == true }
                     .maxByOrNull { it.path.size }
+                if (field?.addressField == true && !CuaNodePolicy.reviewableUrl(operation.value)) return manual
+                if (field?.ordinaryField == true && !field.editable) {
+                    if (named == null || !field.focused || !field.canBindEditor || !observed.proofComplete ||
+                        observed.hasSensitiveContent || observed.screenHazard != null || field.label.isBlank() ||
+                        !CuaNodePolicy.ordinaryText(operation.value, field.resourceId)) return manual
+                    val checked = tap(point, field, observed, obstructions, forText = true)
+                    if (checked.effect != CuaActionClass.Select) return manual
+                    return CuaActionTarget(CuaActionClass.Edit, field, nodeClick = true, boundEditor = true)
+                }
                 val target = tap(point, field, observed, obstructions, forText = true)
                 when {
                     target.effect != CuaActionClass.Select -> target
                     field?.editable != true -> unknown
-                    CuaNodePolicy.ordinaryText(operation.value) -> target.copy(effect = CuaActionClass.Edit)
+                    CuaNodePolicy.ordinaryText(operation.value, listOfNotNull(field.resourceId, field.label).joinToString(" ")) -> target.copy(effect = CuaActionClass.Edit)
                     else -> manual
                 }
             }
             is CuaOperation.Swipe -> swipe(operation, named, observed, obstructions)
             is CuaOperation.SystemAction -> CuaActionTarget(observed.screenHazard ?: CuaActionClass.Select)
-            CuaOperation.Observe, CuaOperation.LaunchTarget -> CuaActionTarget(CuaActionClass.Observe)
+            CuaOperation.Observe, CuaOperation.LaunchTarget, is CuaOperation.SwitchApp -> CuaActionTarget(CuaActionClass.Observe)
+        }
+    }
+
+    private fun nodeGesture(
+        operation: CuaOperation.NodeGesture, node: LocalWindow.Candidate?, tree: LocalWindow.Collection, covers: List<NodeBounds>, continuingDrag: Boolean,
+    ): CuaActionTarget {
+        if (node == null || node.label.isBlank() || !node.isLeaf || !tree.proofComplete) return unknown
+        if (tree.hasSensitiveContent || tree.screenHazard != null) return manual
+        val center = node.bounds?.center ?: return unknown
+        val current = tap(center, node, tree, covers, forText = operation.kind in setOf(CuaNodeGesture.ImeAction, CuaNodeGesture.ImeNext, CuaNodeGesture.ImePrevious))
+        if (current.effect != CuaActionClass.Select) return manual
+        return when (operation.kind) {
+            CuaNodeGesture.LongPress -> if (node.longClickable && !node.ordinaryField)
+                CuaActionTarget(CuaActionClass.Select, node, nodeClick = true) else manual
+            CuaNodeGesture.ImeNext, CuaNodeGesture.ImePrevious -> if (node.focused && node.ordinaryField && node.canBindEditor)
+                CuaActionTarget(CuaActionClass.Edit, node, nodeClick = true, boundEditor = true) else manual
+            CuaNodeGesture.ImeAction -> if (node.focused && node.ordinaryField && node.canIme)
+                CuaActionTarget(CuaActionClass.Send, node, nodeClick = true) else manual
+            CuaNodeGesture.DoubleTap -> {
+                if (!node.clickable || node.publicPixelBounds?.contains(center) != true || !tree.coordinateWindowProven ||
+                    tree.pixelOnlyMasks.any { it.contains(center) } || tree.hitCandidates.any {
+                        it !== node && it.isLeaf && it.bounds?.contains(center) == true
+                    }) manual
+                else CuaActionTarget(CuaActionClass.Select, node, CuaGesturePlan(center, center))
+            }
+            CuaNodeGesture.DragDrop -> {
+                val dest = tree.candidates[operation.destination] ?: return unknown
+                val end = dest.bounds?.center ?: return unknown
+                val receiver = tap(end, dest, tree, covers)
+                if ((!continuingDrag && !node.canDrag) || (continuingDrag && !dest.canDrop) || node.ordinaryField || dest.ordinaryField || dest.label.isBlank() || !dest.isLeaf ||
+                    receiver.effect != CuaActionClass.Select || center == end) manual
+                else CuaActionTarget(CuaActionClass.Select, node, nodeClick = true, destination = dest)
+            }
         }
     }
 
@@ -99,7 +144,7 @@ internal object CuaGesturePolicy {
         val nodeClick = !forText && hit?.clickable == true && (named != null || (omitted && hits.none {
             it.clickable && it.path != hit.path && !it.path.isAncestorOf(hit.path) && !hit.path.isAncestorOf(it.path)
         }))
-        val focusedEdit = forText && hit?.editable == true && hit.focused
+        val focusedEdit = forText && hit != null && (hit.editable || hit.ordinaryField) && hit.focused
         if (omitted && !nodeClick && !focusedEdit) return unknown
         val gesture = if (nodeClick || focusedEdit) null else CuaGesturePlan(point, point)
         return CuaActionTarget(CuaActionClass.Select, hit, gesture, nodeClick)

@@ -69,20 +69,24 @@ class ModelTurnPreparer(
         if (!atRunBoundary(RunDiagnostic.SourceValidation) { revalidateSources(draft.requiredSourceRefs) }) {
             return ModelPreparation.Pause(PauseReason.MissingGrant)
         }
-        val digest = atRunBoundary(RunDiagnostic.RequestEncoding) {
+        val hashes = mutableMapOf<ModelAttachment, String>()
+        val bytes = atRunBoundary(RunDiagnostic.RequestEncoding) {
             try {
-                withContext(Dispatchers.IO) { encoder.bodyDigest(draft) }
+                withContext(Dispatchers.IO) { encoder.encode(draft, hashes) }
             } catch (_: ModelContinuationException) {
                 return ModelPreparation.Pause(PauseReason.ModelContinuationUnavailable)
+            } catch (_: java.nio.charset.CharacterCodingException) {
+                return ModelPreparation.Pause(PauseReason.ModelRequestEncoding)
             } catch (_: IllegalArgumentException) {
                 return ModelPreparation.Pause(PauseReason.ModelRequestEncoding)
             }
         }
+        val digest = hashModelBody(bytes)
         val egress = modelEgressPermission(prompt.scope, profile, draft.requestId, draft.requiredSourceRefs, digest, prompt.epoch)
         return when (val result = atRunBoundary(RunDiagnostic.SourceValidation) { permission.evaluate(egress, approvalId) }) {
             is PermissionDecision.Allow -> ModelPreparation.Ready(draft.withGrant(EgressGrantRef(
                 result.grant.id, draft.requestId, profile.endpoint, draft.requiredSourceRefs, digest,
-            )))
+            )).bindEncodedBody(bytes, hashes))
             is PermissionDecision.Ask -> ModelPreparation.Ask(result.challenge)
             is PermissionDecision.Deny -> ModelPreparation.Pause(PauseReason.MissingGrant)
         }
@@ -121,10 +125,10 @@ class ModelTurnPreparer(
             if (inToolGroup && (message is ModelMessage.ToolReply || toolResultImage)) last.add(message)
             else result.add(mutableListOf(message))
         }
-        val deepSeek = protocol == LlmProtocol.DeepSeekChat
+        val chat = protocol in setOf(LlmProtocol.OpenAiChat, LlmProtocol.DeepSeekChat)
         val latestUserGroup = result.indexOfLast { group -> group.any { it is ModelMessage.User } }
         return result.mapIndexed { index, messages ->
-            val protectedContinuation = if (deepSeek) index > latestUserGroup else prompt.continuation != null
+            val protectedContinuation = if (chat) index > latestUserGroup else prompt.continuation != null
             val essential = protectedContinuation || index == result.lastIndex ||
                 messages.any { it is ModelMessage.User || it is ModelMessage.System }
             ContextGroup(messages.toList(), essential)

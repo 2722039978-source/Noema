@@ -1,0 +1,22 @@
+<resources>
+    <string name="lin_input_paths">Workspace paths are ambiguous, unsupported, or over the entry limit.</string>
+    <string name="lin_upload_hash">The uploaded workspace failed read-back verification.</string>
+    <string name="lin_sync_bounds">The workspace exceeds the synchronization boundary.</string>
+    <string name="lin_sync_path">Invalid relative workspace path.</string>
+    <string name="lin_sync_hash">The workspace file failed SHA-256 read-back verification.</string>
+    <string name="lin_share_unmounted">The 9p workspace is unavailable in the guest.</string>
+    <string name="lin_collect_path">The returned path is outside this workspace.</string>
+    <string name="lin_collect_size">The returned workspace exceeds the size limit.</string>
+    <string name="lin_cleanup_bounds">The temporary directory exceeds the cleanup limit.</string>
+    <string name="lin_export_limit">Export limit reached. The original remains in the workspace: %1$s</string>
+    <string name="lin_export_missing">Could not export %1$s</string>
+    <string name="lin_nonzero">The command exited unsuccessfully. Only diagnostic drafts or exports were retained.</string>
+    <string name="lin_skip_link">Skipped a link or special file: %1$s</string>
+    <string name="lin_delete_skipped">Deletion was not applied to the workspace: %1$s</string>
+    <string name="lin_file_limit">File exceeds the recovery limit: %1$s</string>
+    <string name="lin_local_changed">The local version changed. The original was retained: %1$s</string>
+    <string name="lin_external_changed">The external version changed. The original was retained: %1$s</string>
+    <string name="lin_needs_foreground">Keep Noema visible or use a running foreground task.</string>
+    <string name="lin_input_limit">The file exceeds the Linux input size limit.</string>
+    <string name="lin_idle_save_failed">Could not save standby settings.</string>
+</resources>

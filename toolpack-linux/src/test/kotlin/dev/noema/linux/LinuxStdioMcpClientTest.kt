@@ -68,6 +68,15 @@ class LinuxStdioMcpClientTest {
         }
     }
 
+    @Test fun `plain text remains readable for servers advertising structured output`() = runBlocking {
+        LinuxStdioMcpClient(standardPeer("""{"content":[{"type":"text","text":"plain reply"}]}""")).use { client ->
+            client.discover()
+            val result = client.call("measure", argument) as LinuxMcpCallResult.Complete
+            assertEquals(1, result.content.size)
+            assertTrue(result.content.single().toString().contains("plain reply"))
+        }
+    }
+
     @Test fun `rejects a response violating the advertised output schema`() = runBlocking {
         LinuxStdioMcpClient(standardPeer("""{"structuredContent":{"done":"not boolean"}}""")).use { client ->
             client.discover()

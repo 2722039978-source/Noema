@@ -6,9 +6,13 @@ internal sealed interface ConversationMarkdownBlock {
     data class ListItem(val marker: String, val depth: Int, val text: String) : ConversationMarkdownBlock
     data class Quote(val depth: Int, val text: String) : ConversationMarkdownBlock
     data class Code(val language: String?, val text: String) : ConversationMarkdownBlock
+    data object Divider : ConversationMarkdownBlock
+    data class Table(val rows: List<List<String>>) : ConversationMarkdownBlock
+    data class Math(val expression: String) : ConversationMarkdownBlock
 }
 
-internal data class ConversationMarkdownSpan(val text: String, val bold: Boolean = false, val code: Boolean = false)
+internal data class ConversationMarkdownSpan(val text: String, val bold: Boolean = false, val code: Boolean = false,
+    val link: java.net.URI? = null, val literal: Boolean = false)
 
 private val codeFence = Regex("""^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*).*$""")
 private val languageId = Regex("""[a-zA-Z0-9_+.#-]{1,24}""")
@@ -31,6 +35,36 @@ internal fun parseConversationMarkdown(source: String): List<ConversationMarkdow
     var index = 0
     while (index < lines.size) {
         val line = lines[index++]
+        if (line.trim().matches(horizontalRule)) {
+            flushParagraph()
+            add(ConversationMarkdownBlock.Divider)
+            continue
+        }
+        if ('|' in line && index < lines.size && tableCells(lines[index]).let { cells ->
+                cells.isNotEmpty() && cells.size == tableCells(line).size && cells.all { it.matches(tableDelimiter) }
+            }) {
+            flushParagraph()
+            val rows = mutableListOf(tableCells(line))
+            index++
+            while (index < lines.size && '|' in lines[index] && lines[index].isNotBlank()) rows += tableCells(lines[index++])
+            add(ConversationMarkdownBlock.Table(rows))
+            continue
+        }
+        val trimmed = line.trim()
+        if (trimmed.length > 4 && trimmed.startsWith("$$") && trimmed.endsWith("$$")) {
+            flushParagraph()
+            add(ConversationMarkdownBlock.Math(trimmed.substring(2, trimmed.length - 2)))
+            continue
+        }
+        if (trimmed == "$$") {
+            val end = (index until lines.size).firstOrNull { lines[it].trim() == "$$" }
+            if (end != null) {
+                flushParagraph()
+                add(ConversationMarkdownBlock.Math(lines.subList(index, end).joinToString("\n")))
+                index = end + 1
+                continue
+            }
+        }
         if (line.isBlank()) {
             flushParagraph()
             continue
@@ -42,7 +76,9 @@ internal fun parseConversationMarkdown(source: String): List<ConversationMarkdow
             val indent = indentation.fold(0) { count, char -> if (char == '\t') (count / 4 + 1) * 4 else count + 1 }
             while (listIndents.lastOrNull()?.let { it > indent } == true) listIndents.removeAt(listIndents.lastIndex)
             if (listIndents.lastOrNull() != indent) listIndents.add(indent)
-            add(ConversationMarkdownBlock.ListItem(if (marker.length == 1) "•" else marker, listIndents.lastIndex, text))
+            val task = taskMarker.matchEntire(text)
+            val bullet = if (task != null) if (task.groupValues[1].isBlank()) "☐" else "☑" else if (marker.length == 1) "•" else marker
+            add(ConversationMarkdownBlock.ListItem(bullet, listIndents.lastIndex, task?.groupValues?.get(2) ?: text))
             continue
         }
         listIndents.clear()
@@ -84,6 +120,12 @@ internal fun parseConversationMarkdown(source: String): List<ConversationMarkdow
     flushParagraph()
 }
 
+private val horizontalRule = Regex("""(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}""")
+private val tableDelimiter = Regex(""":?-{3,}:?""")
+private val taskMarker = Regex("""\[([ xX])]\s+(.*)""")
+private fun tableCells(line: String) = line.trim().removePrefix("|").removeSuffix("|")
+    .split(Regex("""(?<!\\)\|""")).map { it.trim().replace("\\|", "|") }
+
 private fun MatchResult.quoteDepth(): Int = groupValues[1].count { it == '>' }
 
 private fun String.closesFence(marker: String): Boolean {
@@ -91,7 +133,8 @@ private fun String.closesFence(marker: String): Boolean {
     return length - content.length <= 3 && content.startsWith(marker) && content.trimStart(marker.first()).isBlank()
 }
 
-private val inlineMarker = Regex("""\\[\\`*_]|`+|\*\*|__""")
+private val linkMarker = Regex("""\[([^\]\n]{1,256})]\((https://[^)\s]{1,4096})\)""")
+private val inlineMarker = Regex("""\\[\\`*_]|\[|`+|\*\*|__""")
 private val backticks = Regex("`+")
 
 internal fun parseConversationMarkdownSpans(source: String): List<ConversationMarkdownSpan> {
@@ -106,9 +149,9 @@ internal fun parseConversationMarkdownSpans(source: String): List<ConversationMa
     val emphasized = mutableListOf<ConversationMarkdownSpan>()
     var boldMarker: String? = null
     val plain = StringBuilder()
-    fun addSpan(text: String, code: Boolean = false) {
+    fun addSpan(text: String, code: Boolean = false, literal: Boolean = false) {
         val bold = boldMarker != null
-        (if (bold) emphasized else spans).add(ConversationMarkdownSpan(text, bold, code))
+        (if (bold) emphasized else spans).add(ConversationMarkdownSpan(text, bold, code, literal = literal))
     }
     fun flushPlain() {
         if (plain.isNotEmpty()) {
@@ -126,7 +169,21 @@ internal fun parseConversationMarkdownSpans(source: String): List<ConversationMa
         plain.append(source, index, start)
         index = end
         when (marker.first()) {
-            '\\' -> plain.append(marker.last())
+            '\\' -> {
+                flushPlain()
+                addSpan(marker.last().toString(), literal = true)
+            }
+            '[' -> {
+                val matchLink = linkMarker.matchAt(source, start)
+                val link = matchLink?.groupValues?.get(2)?.let(::webLink)
+                if (link == null) plain.append('[') else {
+                    flushPlain()
+                    val label = parseConversationMarkdownSpans(matchLink.groupValues[1])
+                    val destination = if (boldMarker != null) emphasized else spans
+                    destination += label.map { it.copy(bold = boldMarker != null || it.bold, link = link) }
+                    index = matchLink.range.last + 1
+                }
+            }
             '`' -> {
                 val close = closingTicks[start]
                 if (close != null) {
@@ -162,7 +219,7 @@ internal fun parseConversationMarkdownSpans(source: String): List<ConversationMa
         var previous: ConversationMarkdownSpan? = null
         for (span in spans) {
             val last = previous
-            if (last != null && (last.bold != span.bold || last.code || span.code)) {
+            if (last != null && (last.bold != span.bold || last.code || span.code || last.link != span.link || last.literal != span.literal)) {
                 add(last.copy(text = combined.toString()))
                 combined.clear()
             }

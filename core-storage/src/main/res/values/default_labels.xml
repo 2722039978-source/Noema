@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="default_managed_workspace">My workspace</string>
+    <string name="memory_seed_preferences">Personal preferences and habits</string>
+    <string name="memory_seed_project">Long-term project context</string>
+    <string name="legacy_seed_preferences" translatable="false">个人偏好与习惯</string>
+    <string name="legacy_seed_project" translatable="false">长期项目上下文</string>
+</resources>

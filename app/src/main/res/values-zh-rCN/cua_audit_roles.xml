@@ -1,0 +1,11 @@
+<resources>
+    <string name="audit_role_container">区域</string>
+    <string name="audit_role_scrollarea">滚动区域</string>
+    <string name="audit_role_text">文本</string>
+    <string name="audit_role_image">图像</string>
+    <string name="audit_role_action">按钮</string>
+    <string name="audit_role_choice">选择项</string>
+    <string name="audit_role_progress">进度</string>
+    <string name="audit_role_input">输入框</string>
+    <string name="audit_role_redacted">已裁剪</string>
+</resources>

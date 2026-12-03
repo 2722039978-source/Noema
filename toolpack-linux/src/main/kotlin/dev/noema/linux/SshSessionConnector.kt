@@ -107,6 +107,9 @@ class ExternalSshBackend(
 ) : LinuxSandboxBackend {
     init { require(!target.builtIn) }
 
+    suspend fun <T> withUserConsole(action: suspend (LinuxUserConsole) -> T): T =
+        withGuest(false) { (it as SshGuestExecutor).withUserConsole(null, action) }
+
     override suspend fun <T> withGuest(network: Boolean, action: suspend (LinuxGuestExecutor) -> T): T {
         val credential = credentials() ?: throw LinuxTransportException(LinuxTransportFailure.CredentialsUnavailable)
         return credential.use { connector.withGuest(endpoint, pinnedFingerprint, it, action = action) }

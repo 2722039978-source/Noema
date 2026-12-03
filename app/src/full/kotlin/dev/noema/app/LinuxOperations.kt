@@ -9,18 +9,18 @@ import kotlinx.coroutines.job
 
 internal class LinuxOperations(
     private val visible: () -> Boolean,
-    private val runningService: () -> TaskServiceLease?,
+    private val runningService: () -> Set<TaskServiceLease>,
 ) {
     private val active = ConcurrentHashMap<Job, () -> Boolean>()
 
     fun allows(owner: SessionScope.Persistent? = null, standalone: TaskServiceLease? = null): Boolean =
-        visible() || runningService()?.let { it === standalone || (owner != null && it.owner == owner) } == true
+        visible() || runningService().any { it === standalone || (owner != null && it.owner == owner) }
 
     suspend fun <T> track(authorized: () -> Boolean = { allows() }, action: suspend () -> T): T = coroutineScope {
         val job = coroutineContext.job
         active[job] = authorized
         try {
-            check(authorized()) { "当前操作需要可见的 Noema 窗口或前台任务服务" }
+            if (!authorized()) throw LinuxForegroundRequired()
             action()
         } finally {
             active.remove(job)
@@ -35,3 +35,5 @@ internal class LinuxOperations(
 
     fun cancelAll() = active.keys.forEach(Job::cancel)
 }
+
+internal class LinuxForegroundRequired : IllegalStateException("Foreground operation required")

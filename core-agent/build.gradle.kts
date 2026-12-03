@@ -1,6 +1,7 @@
 plugins {
     `java-library`
     kotlin("jvm")
+    kotlin("plugin.serialization")
 }
 java {
     sourceCompatibility = JavaVersion.VERSION_17

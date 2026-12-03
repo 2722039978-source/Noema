@@ -52,12 +52,12 @@ class SkillRegistry : SkillCatalog {
         true
     }
 
-    fun discover(mode: SessionMode, text: String, explicit: Set<String> = emptySet()): List<SkillIndexEntry> {
+    fun discover(mode: SessionMode, text: String, explicit: Set<String> = emptySet(), available: (SkillIndexEntry) -> Boolean = { true }): List<SkillIndexEntry> {
         val candidates = synchronized(lock) {
             installed.values.filter { it.manifest.permits(mode) }.map { it.manifest.index }
         }
         var budget = 2_000
-        val ranked = candidates.sortedWith(
+        val ranked = candidates.filter(available).sortedWith(
             compareByDescending<SkillIndexEntry> { it.key.skillId in explicit }
                 .thenByDescending { entry -> entry.tags.count { token -> text.contains(token, ignoreCase = true) } }
                 .thenBy { it.key.skillId },

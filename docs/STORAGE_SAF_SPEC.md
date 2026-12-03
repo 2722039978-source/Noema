@@ -15,7 +15,7 @@
 | 系统与第三方效果 | 每项按授权及回执执行 | 禁日历、剪贴板读写、系统分享、工作区工具、记忆区块、CUA 服务与投屏、MCP。模型只使用核验过的官方地址或已逐项授权的兼容配置。可只读使用已有配置和凭据。目录授权或配置改动在普通设置完成。 |
 | UI、通知、输入与传输 | 普通轮可恢复页面、可用快捷回复 | 独立窗口启用 FLAG_SECURE，禁最近任务预览、内容捕获、自动填充、保存输入/导航参数到 Bundle、SavedStateHandle、rememberSaveable 和回退栈持久化。键盘请求不学习。前台通知只含常量文案/停止，无 RemoteInput、正文或持久业务 ID。网络禁磁盘 HTTP 缓存、body 日志、请求队列重放，OpenAI Responses 显式 store=false，不创建服务端会话对象。 |
 
-临时模式约束 Noema 及其受控组件的本地持久化。页面显示当前请求将发往的 HTTPS origin，服务端按实际服务商的政策保留数据。应用不向系统输入法主动提交历史。切换模式创建空会话。退出及进程死亡取消 Job、释放引用、关闭流，敏感可变字节尽力清零。旋转只保留进程内 ViewModel。进程重建时以 SQLite 只读方式加载已有模型设置，历史与仍在运行的任务都从空白开始。
+临时模式约束 Noema 及其受控组件的本地持久化。页面显示当前请求将发往的 HTTPS origin，服务端按实际服务商的政策保留数据。应用不向系统输入法主动提交历史。切换模式创建空会话。退出及进程死亡取消 Job、释放引用、关闭流，敏感可变字节尽力清零。旋转只保留进程内 ViewModel。进程重建时读取普通模式发布的模型配置快照，旧版回滚日志数据库支持只读兼容，历史与仍在运行的任务都从空白开始。
 
 **零落盘验证。** 在普通历史已存在和全新安装两种条件下，对提示、工具参数、图片/文件及模型片段植入不同标记。离线可控响应、旋转、后台、取消、强杀重启后，比较 Noema 的 databases（含 WAL/SHM）、files、cache、no_backup、shared_prefs、saved state、任务/通知载荷、日志和备份清单。再用测试构建的写入探针覆盖临时容器调用链及第三方临时文件创建，防止“写后删”逃过终态快照。不得以搜不到明文证明未写密文。重启后历史计数、最近项和临时凭据引用均无新增。
 
@@ -23,16 +23,24 @@
 
 ## 2. Room 数据字典
 
-应用首次进入普通对话时创建「我的工作区」。用户可以从工作区胶囊选择或新建自管项目。绑定与免逐次确认偏好按 `conversationId` 保存在应用私有设置。Home 的待绑定选择在第一轮成功登记时转为对话绑定。切换、解绑或调整确认开关后，旧绑定授权失效。
+应用首次进入普通对话时创建「我的工作区」。用户可以从工作区胶囊选择或新建自管项目。绑定与免逐次确认偏好保存在 Room 的 `conversation_workspace` 表中。升级后仅导入能匹配现有对话和自管工作区的旧设置。Home 的待绑定选择在第一轮成功登记时转为对话绑定。切换、解绑或调整确认开关后，旧绑定授权失效。
 
-外部 SAF 目录的「下一轮使用此工作区」从普通对话发起。授权只驻内存并绑定原页面和会话。只有该页面可见时发起并成功登记的下一轮才消费授权。通知回复、其他聊天、取消或离开页面均无此权限。登记后核对目录授权快照，撤权或重新选择目录使旧快照失效。
+外部 SAF 目录的首次选择绑定原页面和会话。页面可见且普通轮登记成功时，在 Room 保存目录 ID 与授权代际，后续从同一对话可复用。执行时核对当前绑定、系统 URI 权限与目录代际。解绑和重新授权使旧绑定失效。外部目录的审批始终按动作处理。
+
+Room v9 在 v8 上前向迁移。抽屉按最后活动时间和会话 ID 作游标，每页 32 条。打开对话后直接读消息正文和最新卡片，按事件种类索引取步骤、计时和公开摘要。完整事件序列在打开轮次审计时读取。正文首个 token 直接显示，后续 UI 更新按 40 毫秒合并。持久化流式文本按约 500 毫秒合并，并在摘要、工具、结束和中断前刷入 Journal。每批正文、事件和水位在同一事务提交。
+
+新图像先写内容寻址的私有 blob 并验证 SHA，再把 `turn_image_blob` 引用和轮次一并登记。旧 `turn_image` 继续分段读取。删除对话后，`StorageGc` 在与发布者互斥的窗口内移除无引用的 blob、文件操作草稿目录和已核验导出。自管项目删除后保留历史账本，当前文件与会话绑定随之移除。确认中或效果未知的文件操作须先完成对账。
+
+迁移会回填对话标题、消息正文、记忆标题及内容、产物名四组 FTS4 索引，后续增删改由 SQLite 触发器同步。DAO 通过绑定参数执行 MATCH 和字面子串检索，过滤已归档会话，按稳定业务 ID 分页。FTS 使用自己的 docid，正文在完成或中断后建立索引。
+
+普通模型配置修改前先撤销旧只读快照，Room 提交后原子发布不含密钥的启用配置。临时模式只读该快照。旧版 WAL 库可在升级后首次打开普通模式时建立快照。
 
 ID 默认为应用生成的 TEXT UUID，枚举存稳定 TEXT，毫秒/字节数/序号存 INTEGER，结构化公开数据用带版本的 UTF-8 JSON。`?` 允许 NULL。每个 `…Id` 指向相应父表，外部 provider/document/calendar ID 作为不透明字符串单独标识。时间用 UTC，展示时再转换。以下表仅接收普通轮。
 
 | 表与主键 | 主要字段、唯一性及用途 |
 |---|---|
 | conversation(conversationId) | createdAt, lastActiveAt, title, archivedAt?。索引 lastActiveAt 供 Drawer 分页。 |
-| turn(turnId) | conversationId, ordinal, createdAt, userIntentRef, profileId, profileVersion, effortPermille, memorySnapshotId?。内存中的记忆请求快照以 SHA-256 标识。UNIQUE(conversationId,ordinal)。 |
+| turn(turnId) | conversationId, ordinal, createdAt, userIntentRef, profileId, profileVersion, effortPermille, workspaceId?, memorySnapshotId?。内存中的记忆请求快照以 SHA-256 标识。UNIQUE(conversationId,ordinal)。 |
 | run(runId) | turnId UNIQUE, state, reason?, resumePhase?, attempt, epoch, lastSeq, checkpointJson, startedAt, endedAt?。检查点仅含可公开续跑事实、未完成 call/op ID 和已核验回执。 |
 | run_event(runId,seq) | 复合 PK。kind, occurredAt, safeDataJson, callId?。状态转换、快照和 seq 同事务。索引 (runId,kind,seq)。 |
 | message(messageId) / context_summary(summaryId) | message 存 turnId, ordinal, role, visibleBody, completionState。UNIQUE(turnId,ordinal)。摘要存 runId, sourceRange, text, estimatorVersion。不存原始私有推理。 |

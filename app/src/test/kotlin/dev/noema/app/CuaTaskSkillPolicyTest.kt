@@ -67,7 +67,7 @@ class CuaTaskSkillPolicyTest {
         assertFalse(fixture.engine.consumeTool(first.request, grant))
 
         val next = fixture.plan("cua.tap", "tap-2", JsonObject(emptyMap()), userRefs)
-        val nextGrant = (fixture.engine.evaluate(next.request, null) as PermissionDecision.Allow).grant
+        val nextGrant = fixture.approve(next.request)
         fixture.armed = false
         assertFalse(fixture.engine.consumeTool(next.request, nextGrant))
         assertTrue(next.execute(nextGrant) is SkillResult.Failure)
@@ -82,7 +82,7 @@ class CuaTaskSkillPolicyTest {
         assertTrue(fixture.disclosure.revalidateSources(refs))
         val ownEgress = modelEgressPermission(owner, profile, "reply", refs, "a".repeat(64), 1)
         val other = profile.copy(endpoint = URI("https://relay.example/v1/responses"))
-        assertTrue(fixture.engine.evaluate(ownEgress, null) is PermissionDecision.Allow)
+        fixture.approve(ownEgress)
         assertTrue(fixture.engine.evaluate(modelEgressPermission(owner, other, "reply", refs, "a".repeat(64), 1), null)
             is PermissionDecision.Deny)
         assertFalse(fixture.disclosure.canRequestExternalDisclosure(refs))
@@ -93,12 +93,12 @@ class CuaTaskSkillPolicyTest {
             put("content", captured.modelResult.facts)
         }
         val write = fixture.plan("workspace.write", "write-1", arguments, refs)
-        val written = fixture.execute(write) as SkillResult.Success
+        val written = fixture.execute(write, trustedApproval = true) as SkillResult.Success
         assertEquals(listOf(screen), fixture.workspace.contents)
         assertFalse(fixture.disclosure.canRequestExternalDisclosure(written.modelResult.sourceRefs.toSet()))
 
         val next = fixture.plan("workspace.write", "write-2", arguments, refs)
-        val grant = (fixture.engine.evaluate(next.request, null) as PermissionDecision.Allow).grant
+        val grant = fixture.approve(next.request)
         assertTrue(fixture.engine.consumeTool(next.request, grant))
         fixture.armed = false
         assertFalse(fixture.disclosure.revalidateSources(refs))
@@ -106,7 +106,16 @@ class CuaTaskSkillPolicyTest {
         assertEquals(listOf(screen), fixture.workspace.contents)
     }
 
-    private inner class Fixture {
+    @Test fun lowRiskDispatchThroughTheLiveSafetyInterceptorSurvivesTaint() = runBlocking {
+        val fixture = Fixture(intercepted = true)
+        fixture.disclosure.markUntrusted("untrusted-web:example")
+        val next = fixture.plan("cua.tap", "navigation", JsonObject(emptyMap()), userRefs)
+        assertTrue(fixture.engine.evaluate(next.request, null) is PermissionDecision.Allow)
+        fixture.armed = false
+        assertTrue(fixture.engine.evaluate(next.request, null) is PermissionDecision.Deny)
+    }
+
+    private inner class Fixture(intercepted: Boolean = false) {
         var armed = true
         var actions = 0
         val workspace = RecordingWorkspace()
@@ -116,7 +125,7 @@ class CuaTaskSkillPolicyTest {
                 "Uses only the live authorized target", AppToolPolicy(
                     "CuaTap", { _, _, scope -> "target@1".takeIf { armed && scope == owner } },
                     disclosure = ModelDisclosure.AlreadyAuthorized, resultPermitsOtherDestinations = false,
-                    scopeAvailable = { armed && it == owner }, userBoundDeviceTask = true,
+                    scopeAvailable = { armed && it == owner }, userBoundDeviceTask = true, usesCuaSafetyInterceptor = intercepted,
                     resultSourceCurrent = { source, scope -> armed && source == snapshotRef && scope == owner },
                 )) { key ->
                 object : SkillTool<JsonObject> {
@@ -155,8 +164,14 @@ class CuaTaskSkillPolicyTest {
             return session.resolve(ProviderCall(callId, tool.wireName, args, refs), tool, owner, 1) as ToolPreparation.Valid
         }
 
-        suspend fun execute(prepared: ToolPreparation.Valid): SkillResult {
-            val grant = (engine.evaluate(prepared.request, null) as PermissionDecision.Allow).grant
+        suspend fun approve(request: dev.noema.agent.PermissionRequest): dev.noema.skills.ExecutionGrantRef {
+            val ask = engine.evaluate(request, null) as PermissionDecision.Ask
+            assertTrue(engine.approveFromTrustedUi(ask.challenge.id, owner, request.epoch))
+            return (engine.evaluate(request, ask.challenge.id) as PermissionDecision.Allow).grant
+        }
+
+        suspend fun execute(prepared: ToolPreparation.Valid, trustedApproval: Boolean = false): SkillResult {
+            val grant = if (trustedApproval) approve(prepared.request) else (engine.evaluate(prepared.request, null) as PermissionDecision.Allow).grant
             assertTrue(engine.consumeTool(prepared.request, grant))
             return prepared.execute(grant)
         }

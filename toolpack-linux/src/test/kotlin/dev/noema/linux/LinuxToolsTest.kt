@@ -29,9 +29,24 @@ class LinuxToolsTest {
         val install = LinuxPackagesArgs("install", "pip", listOf("openpyxl", "pillow"))
         assertTrue(install.network)
         assertTrue(install.command().endsWith("'openpyxl' 'pillow'"))
-        for (invalid in listOf("--root", "https://example.com/a", "a;pwd", "../local.whl", "a==1")) {
+        for (invalid in listOf("--root", "https://example.com/a", "a;pwd", "../local.whl", "a==")) {
             assertThrows(IllegalArgumentException::class.java) { LinuxPackagesArgs("install", "apk", listOf(invalid)) }
         }
+    }
+
+    @Test fun versionedPackagesAndRequirementsRemainBoundedAndLiteral() {
+        assertTrue(LinuxPackagesArgs("install", "apk", listOf("a==1")).command().contains("'a=1'"))
+        assertTrue(LinuxPackagesArgs("update", "pip", listOf("data[csv,json]>=2.0")).command().contains("'data[csv,json]>=2.0'"))
+        val req = LinuxPackagesArgs("install", "pip", requirementsFile = "deps/requirements.txt", requirementsSha256 = "1".repeat(64))
+        assertEquals(listOf("a[x]==1.0", "b>=2"), req.readRequirements("# header\na[x]==1.0 # pin\nb>=2".encodeToByteArray()))
+        for (invalid in listOf("-r other.txt", "-i https://example.org", "pkg @ https://example.org", "../local.whl", "a;rm")) {
+            assertThrows(IllegalArgumentException::class.java) { req.readRequirements(invalid.encodeToByteArray()) }
+        }
+        val remove = LinuxPackagesArgs("uninstall", "pip", listOf("pillow"))
+        assertFalse(remove.network)
+        assertTrue(remove.command().contains("pip uninstall -y -- 'pillow'"))
+        assertThrows(IllegalArgumentException::class.java) { LinuxPackagesArgs("uninstall", "apk", listOf("a>=2")) }
+        assertThrows(IllegalArgumentException::class.java) { LinuxPackagesArgs("install", "pip", requirementsFile = "../requirements.txt") }
     }
 
     @Test fun relativeExportsAndTimeoutsAreBounded() {

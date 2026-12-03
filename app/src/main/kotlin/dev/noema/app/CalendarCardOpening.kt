@@ -8,7 +8,7 @@ import dev.noema.skills.SkillUiPayload
 import dev.noema.skills.TurnRef
 import dev.noema.storage.StoredTurn
 
-internal const val CalendarCardExpired = "该事件引用已失效或当前无法打开，请重新查询"
+internal val CalendarCardExpired = R.string.calendar_reference_expired
 
 internal suspend fun NoemaApplication.calendarCardIntent(
     turn: StoredTurn?, conversationId: String, eventRef: String,

@@ -1,5 +1,7 @@
 package dev.noema.app
 
+import androidx.compose.ui.res.stringResource
+
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -88,6 +90,7 @@ internal fun ArtifactImage(
     contentScale: ContentScale = ContentScale.Fit,
     dark: Boolean = false,
 ) {
+    val labelContext = androidx.compose.ui.platform.LocalContext.current
     val state by produceState<ImageLoadState>(ImageLoadState.Loading, galleryId, assetId, thumbRef, onImage) {
         value = ImageLoadState.Loading
         value = loadImage(galleryId, assetId, thumbRef, onImage)
@@ -96,15 +99,15 @@ internal fun ArtifactImage(
     Box(modifier.background(background), contentAlignment = Alignment.Center) {
         when (val asset = state) {
             ImageLoadState.Loading -> Text(
-                "正在读取图像", style = NoemaTypography.Micro,
+                stringResource(R.string.ui_loading_image), style = NoemaTypography.Micro,
                 color = if (dark) NoemaColors.Canvas else NoemaColors.InkMuted,
             )
             ImageLoadState.Unavailable -> Text(
-                "图像不可用", style = NoemaTypography.Micro,
+                stringResource(R.string.ui_image_unavailable), style = NoemaTypography.Micro,
                 color = if (dark) NoemaColors.Canvas else NoemaColors.InkMuted,
             )
             is ImageLoadState.Ready -> Image(
-                asset.bitmap, alt.ifBlank { "图像" }, Modifier.fillMaxSize(), contentScale = contentScale,
+                asset.bitmap, alt.ifBlank { labelContext.getString(R.string.detail_image) }, Modifier.fillMaxSize(), contentScale = contentScale,
             )
         }
     }
@@ -112,6 +115,7 @@ internal fun ArtifactImage(
 
 @Composable
 internal fun ArtifactLightboxScreen(model: LightboxModel?, onBack: () -> Unit, onImage: ArtifactImageLoader) {
+    val labelContext = androidx.compose.ui.platform.LocalContext.current
     val activity = LocalContext.current.activity()
     DisposableEffect(activity) {
         val window = activity?.window
@@ -133,7 +137,7 @@ internal fun ArtifactLightboxScreen(model: LightboxModel?, onBack: () -> Unit, o
     if (model == null || initialPage < 0) {
         Column(Modifier.fillMaxSize().background(NoemaColors.Ink).windowInsetsPadding(WindowInsets.safeDrawing)) {
             CloseImageButton(onBack)
-            Text("图像已删除或当前会话无权查看", Modifier.padding(NoemaSpacing.Content), color = NoemaColors.Canvas)
+            Text(stringResource(R.string.ui_this_image_was_deleted_or_is_unavailable), Modifier.padding(NoemaSpacing.Content), color = NoemaColors.Canvas)
         }
         return
     }
@@ -152,7 +156,7 @@ internal fun ArtifactLightboxScreen(model: LightboxModel?, onBack: () -> Unit, o
             ) {
                 CloseImageButton(onBack)
                 Text(
-                    model.items[page].alt.ifBlank { "大图预览" },
+                    model.items[page].alt.ifBlank { labelContext.getString(R.string.detail_image_preview) },
                     Modifier.weight(1f).padding(horizontal = NoemaSpacing.Small),
                     style = NoemaTypography.BodySmall, color = NoemaColors.Canvas,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -174,14 +178,14 @@ internal fun ArtifactLightboxScreen(model: LightboxModel?, onBack: () -> Unit, o
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 TextButton(enabled = page > 0, onClick = { scroll.launch { pager.animateScrollToPage(page - 1) } }) {
-                    Text("上一张", color = if (page > 0) NoemaColors.Canvas else NoemaColors.Hairline)
+                    Text(stringResource(R.string.ui_previous_image), color = if (page > 0) NoemaColors.Canvas else NoemaColors.Hairline)
                 }
                 Text("${page + 1} / ${model.items.size}", style = NoemaTypography.Micro, color = NoemaColors.Canvas)
                 TextButton(
                     enabled = page < model.items.lastIndex,
                     onClick = { scroll.launch { pager.animateScrollToPage(page + 1) } },
                 ) {
-                    Text("下一张", color = if (page < model.items.lastIndex) NoemaColors.Canvas else NoemaColors.Hairline)
+                    Text(stringResource(R.string.ui_next_image), color = if (page < model.items.lastIndex) NoemaColors.Canvas else NoemaColors.Hairline)
                 }
             }
         }
@@ -190,7 +194,8 @@ internal fun ArtifactLightboxScreen(model: LightboxModel?, onBack: () -> Unit, o
 
 @Composable
 private fun CloseImageButton(onBack: () -> Unit) {
-    IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = "关闭大图" }) {
+    val labelContext = androidx.compose.ui.platform.LocalContext.current
+    IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = labelContext.getString(R.string.detail_close_image) }) {
         NavIcon(NavShape.Back, color = NoemaColors.Canvas)
     }
 }

@@ -8,6 +8,7 @@ import dev.noema.agent.ModelDestinationPolicy
 import dev.noema.agent.ModelProfile
 import dev.noema.agent.ReasoningSupport
 import dev.noema.agent.canonicalCallArguments
+import dev.noema.agent.modelOrigin
 import dev.noema.agent.httpsOrigin
 import dev.noema.storage.CredentialBinding
 import dev.noema.storage.CredentialFallbackOffer
@@ -103,6 +104,13 @@ internal class ModelProfileStore(private val dao: ModelProfileDao, private val c
         }
     }
 
+    suspend fun quickModel() = dao.quick()
+    suspend fun selectQuick(row: ModelProfileEntity): Boolean = updates.withLock {
+        val current = dao.find(row.profileId) ?: return@withLock false
+        if (!current.enabled || current.revision != row.revision || current.capabilities() == null) return@withLock false
+        (dao.selectQuick(if (row.quickSelected) null else row.profileId) > 0).also { if (it) changed() }
+    }
+
     suspend fun select(id: String): Boolean = updates.withLock {
         if (dao.find(id)?.capabilities() == null) return@withLock false
         (dao.select(id) > 0).also { if (it) changed() }
@@ -151,6 +159,9 @@ internal enum class ModelProvider(
     DeepSeek("DeepSeek", LlmProtocol.DeepSeekChat, "https://api.deepseek.com/chat/completions", listOf("deepseek-flash", "deepseek-v4-pro")),
     OpenAi("OpenAI", LlmProtocol.OpenAiResponses, "https://api.openai.com/v1/responses",
         listOf("gpt-5.4-mini", "gpt-5.4", "gpt-6.2-sol", "gpt-6.2-astra")),
+    Gemini("Google Gemini", LlmProtocol.GeminiGenerateContent, "https://generativelanguage.googleapis.com/v1beta/models", listOf("gemini-2.5-flash", "gemini-2.5-pro")),
+    Anthropic("Anthropic Claude", LlmProtocol.AnthropicMessages, "https://api.anthropic.com/v1/messages",
+        listOf("claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5")),
     CompatibleChat("兼容 Chat", LlmProtocol.OpenAiChat, null),
     CompatibleResponses("兼容 Responses", LlmProtocol.OpenAiResponses, null),
     ;
@@ -160,6 +171,7 @@ internal enum class ModelProvider(
     val suffix get() = when (protocol) {
         LlmProtocol.OpenAiChat, LlmProtocol.DeepSeekChat -> "/chat/completions"
         LlmProtocol.OpenAiResponses -> "/responses"
+        LlmProtocol.GeminiGenerateContent -> ":streamGenerateContent"
         LlmProtocol.AnthropicMessages -> "/messages"
     }
 
@@ -174,6 +186,8 @@ internal enum class ModelProvider(
         val policy = setupDestination(profile)
         return if (compatible) {
             profile.endpoint.rawPath.endsWith(suffix) && !policy.allowsOfficial(profile) && policy.allows(profile)
+        } else if (this == Gemini) {
+            policy.allowsOfficial(profile)
         } else {
             profile.endpoint.toString() == officialEndpoint && policy.allowsOfficial(profile)
         }
@@ -181,12 +195,16 @@ internal enum class ModelProvider(
 }
 
 internal enum class ModelReasoningMode {
-    EndpointDefault, OpenAiFourLevels, DeepSeekEffort,
+    EndpointDefault, OpenAiFourLevels, DeepSeekEffort, AnthropicAdaptive, AnthropicManual, GeminiFlash, GeminiPro,
     ;
 
     fun support(): ReasoningSupport = when (this) {
         EndpointDefault -> ReasoningSupport.Unsupported
         OpenAiFourLevels -> ReasoningSupport.OpenAi(listOf("low", "medium", "high", "xhigh"))
+        GeminiFlash -> ReasoningSupport.Gemini(0, 24_576)
+        GeminiPro -> ReasoningSupport.Gemini(128, 32_768)
+        AnthropicAdaptive -> ReasoningSupport.AnthropicAdaptive(listOf("low", "medium", "high", "max"))
+        AnthropicManual -> ReasoningSupport.AnthropicManual(32_768)
         DeepSeekEffort -> ReasoningSupport.DeepSeek(DeepSeekReasoning.Effort)
     }
 }
@@ -210,12 +228,23 @@ internal fun verifiedModelLimits(provider: ModelProvider, modelId: String): Veri
         "deepseek-flash", "deepseek-v4-pro" -> VerifiedModelLimits(1_048_576, 393_216, ModelReasoningMode.DeepSeekEffort, supportsImages = modelId == "deepseek-flash")
         else -> null
     }
+    ModelProvider.Gemini -> when (modelId) {
+        "gemini-2.5-flash" -> VerifiedModelLimits(1_048_576, 65_536, ModelReasoningMode.GeminiFlash, true)
+        "gemini-2.5-pro" -> VerifiedModelLimits(1_048_576, 65_536, ModelReasoningMode.GeminiPro, true)
+        else -> null
+    }
+    ModelProvider.Anthropic -> when (modelId) {
+        "claude-sonnet-4-6" -> VerifiedModelLimits(1_000_000, 64_000, ModelReasoningMode.AnthropicAdaptive, true)
+        "claude-opus-4-6" -> VerifiedModelLimits(1_000_000, 128_000, ModelReasoningMode.AnthropicAdaptive, true)
+        "claude-haiku-4-5" -> VerifiedModelLimits(200_000, 64_000, ModelReasoningMode.AnthropicManual, true)
+        else -> null
+    }
     ModelProvider.CompatibleResponses, ModelProvider.CompatibleChat -> null
 }
 
 internal sealed interface ModelDraftValidation {
     data class Valid(val profile: ModelProfileEntity) : ModelDraftValidation
-    data class Invalid(val message: String) : ModelDraftValidation
+    data class Invalid(@param:androidx.annotation.StringRes val message: Int) : ModelDraftValidation
 }
 
 internal data class ModelProfileDraft(
@@ -227,6 +256,8 @@ internal data class ModelProfileDraft(
     val output: String = defaultOutput(provider, modelId).toString(),
     val supportsTools: Boolean = verifiedModelLimits(provider, modelId) != null,
     val supportsImages: Boolean = verifiedModelLimits(provider, modelId)?.supportsImages == true,
+    val compatibleReasoning: Boolean = false,
+    val allowLocalLoopback: Boolean = false,
 ) {
     fun validated(
         profileId: String = "draft",
@@ -236,33 +267,39 @@ internal data class ModelProfileDraft(
         val id = modelId.trim()
         val display = title.trim().ifEmpty { id }
         val limits = verifiedModelLimits(provider, id)
-        if (!validModelId(id)) return invalid("请输入有效的模型 ID")
-        retiredDeepSeekHint(provider, id)?.let { return invalid(it) }
+        if (!validModelId(id)) return invalid(R.string.draft_id)
         if (display.codePointCount(0, display.length) > 80 || display.any(Char::isISOControl)) {
-            return invalid("模型名称过长或包含不可用字符")
+            return invalid(R.string.draft_name)
         }
-        val endpoint = endpoint() ?: return invalid("请输入有效的 HTTPS API 地址")
+        val endpoint = endpoint() ?: return invalid(R.string.draft_address)
         val windowTokens = window.trim().toIntOrNull()
             ?.takeIf { it in 1024..(limits?.window ?: Int.MAX_VALUE) }
-            ?: return invalid("上下文窗口需在模型支持的范围内")
+            ?: return invalid(R.string.draft_context)
         val outputTokens = output.trim().toIntOrNull()?.takeIf {
             validBudget(provider.protocol, windowTokens, it, limits?.maxOutput ?: windowTokens)
-        } ?: return invalid("输出上限需在模型限制内，并为输入留出空间")
-        if (supportsImages && limits?.supportsImages == false) return invalid("此模型仅支持文本输入")
-        val reasoning = limits?.reasoning ?: ModelReasoningMode.EndpointDefault
+        } ?: return invalid(R.string.draft_output)
+        if (supportsImages && limits?.supportsImages == false) return invalid(R.string.draft_vision)
+        val reasoning = limits?.reasoning ?: if (provider.compatible && compatibleReasoning) ModelReasoningMode.OpenAiFourLevels else ModelReasoningMode.EndpointDefault
         val record = ModelProfileEntity(
             profileId = profileId, title = display, provider = provider.name, modelId = id,
-            endpoint = endpoint.toString(), origin = httpsOrigin(endpoint), revision = revision,
-            capabilityVersion = if (limits == null) LOCAL_CAPABILITIES else OFFICIAL_CAPABILITIES,
+            endpoint = endpoint.toString(), origin = modelOrigin(endpoint), revision = revision,
+            capabilityVersion = if (endpoint.scheme == "http" && allowLocalLoopback) LOOPBACK_CAPABILITIES else if (limits == null) LOCAL_CAPABILITIES else OFFICIAL_CAPABILITIES,
             reasoningMode = reasoning.name, windowTokens = windowTokens, outputTokens = outputTokens,
             supportsTools = supportsTools, supportsImages = supportsImages,
             enabled = true, selected = false, updatedAt = updatedAt,
         )
-        if (record.capabilities() == null) return invalid("端点与所选协议不匹配，请核对 API 地址")
+        if (record.capabilities() == null) return invalid(R.string.draft_protocol)
         return ModelDraftValidation.Valid(record)
     }
 
     fun endpoint(): URI? {
+        if (provider == ModelProvider.Gemini) {
+            val base = requireNotNull(provider.officialEndpoint)
+            val model = modelId.trim().ifEmpty { provider.suggested }
+            if (!model.matches(Regex("[A-Za-z0-9._-]{1,160}"))) return null
+            val endpoint = "$base/$model:streamGenerateContent?alt=sse"
+            return if (apiBase.trim().trimEnd('/') in setOf("", base, endpoint)) URI(endpoint) else null
+        }
         if (provider == ModelProvider.DeepSeek) {
             return deepSeekEndpoint(apiBase.trim().ifEmpty { requireNotNull(provider.officialEndpoint) })
         }
@@ -270,22 +307,24 @@ internal data class ModelProfileDraft(
         val input = apiBase.trim().takeIf { it.isNotEmpty() && it.length <= 1800 } ?: return null
         return runCatching {
             val base = URI(input)
-            require(base.rawQuery == null && base.rawFragment == null && base.rawUserInfo == null)
+            require(base.scheme.equals("https", true) || (allowLocalLoopback && base.host == "127.0.0.1" && base.scheme == "http"))
+            require(base.rawFragment == null && base.rawUserInfo == null)
+            require(base.rawQuery == null || dev.noema.agent.azureVersionAllowed(provider.protocol, requireNotNull(base.host), base.rawQuery))
             require(base.port == -1 || base.port in 1..65_535)
             val path = base.rawPath.orEmpty().trimEnd('/')
             val other = if (provider.protocol == LlmProtocol.OpenAiChat) "/responses" else "/chat/completions"
             require(!path.endsWith(other))
             val withProtocol = if (path.endsWith(provider.suffix)) path else path + provider.suffix
-            URI(httpsOrigin(base) + withProtocol)
+            URI(modelOrigin(base) + withProtocol + base.rawQuery?.let { "?$it" }.orEmpty())
         }.getOrNull()
     }
 
     fun discoveryProfile(): ModelProfile? = endpoint()?.let { uri ->
-        ModelProfile("model-list", "settings", "model-discovery", uri, provider.protocol)
+        ModelProfile("model-list", "settings", if (provider == ModelProvider.Gemini) modelId.trim().ifEmpty { provider.suggested } else "model-discovery", uri, provider.protocol, allowLocalLoopback)
             .takeIf(provider::allowsConfiguredEndpoint)
     }
 
-    private fun invalid(message: String) = ModelDraftValidation.Invalid(message)
+    private fun invalid(@androidx.annotation.StringRes message: Int) = ModelDraftValidation.Invalid(message)
 }
 
 internal fun ModelProfileDraft.prepareSave(
@@ -310,7 +349,6 @@ internal fun ModelProfileEntity.capabilities(): ModelCapabilities? = runCatching
     val mode = ModelReasoningMode.valueOf(reasoningMode)
     val window = requireNotNull(windowTokens)
     require(profileId.isNotBlank() && revision.isNotBlank() && validModelId(modelId))
-    require(retiredDeepSeekHint(kind, modelId) == null)
     require(validBudget(kind.protocol, window, outputTokens, limits?.maxOutput ?: window))
     if (limits != null) {
         val verified = capabilityVersion == OFFICIAL_CAPABILITIES && mode == limits.reasoning
@@ -318,15 +356,18 @@ internal fun ModelProfileEntity.capabilities(): ModelCapabilities? = runCatching
             capabilityVersion == LOCAL_CAPABILITIES && mode == ModelReasoningMode.EndpointDefault
         require((verified || legacyMini) && window <= limits.window && (!supportsImages || limits.supportsImages))
     } else {
-        require(capabilityVersion == LOCAL_CAPABILITIES && mode == ModelReasoningMode.EndpointDefault)
+        require(capabilityVersion == (if (profile.allowLocalLoopback) LOOPBACK_CAPABILITIES else LOCAL_CAPABILITIES) && (mode == ModelReasoningMode.EndpointDefault ||
+            (kind.compatible && mode == ModelReasoningMode.OpenAiFourLevels)))
     }
     ModelCapabilities(profile, window, outputTokens, supportsTools, mode.support(), supportsImages = supportsImages)
 }.getOrNull()
 
 private fun ModelProfileEntity.configuredProfile(kind: ModelProvider): ModelProfile {
     val uri = if (kind == ModelProvider.DeepSeek) requireNotNull(deepSeekEndpoint(endpoint)) else URI(endpoint)
-    val profile = ModelProfile(profileId, revision, modelId, uri, kind.protocol)
-    require(origin == httpsOrigin(uri) && kind.allowsConfiguredEndpoint(profile))
+    val loopback = capabilityVersion == LOOPBACK_CAPABILITIES
+    require(!loopback || (uri.scheme == "http" && kind.compatible))
+    val profile = ModelProfile(profileId, revision, modelId, uri, kind.protocol, loopback)
+    require(origin == modelOrigin(uri) && kind.allowsConfiguredEndpoint(profile))
     return profile
 }
 
@@ -336,7 +377,7 @@ private fun ModelProfileEntity.storedCredentialBinding(): CredentialBinding? =
 // Do not derive a new destination from an unsupported legacy provider or a mismatched stored origin.
 internal fun ModelProfileEntity.reusableCredentialFor(targetProvider: ModelProvider, target: URI?): CredentialBinding? = runCatching {
     val previous = ModelProvider.valueOf(provider)
-    require(target != null && httpsOrigin(target) == origin && previous.compatible == targetProvider.compatible)
+    require(target != null && modelOrigin(target) == origin && previous.compatible == targetProvider.compatible)
     configuredProfile(previous)
     storedCredentialBinding()
 }.getOrNull()
@@ -365,7 +406,7 @@ internal fun ModelProfileEntity.toConnection(
 internal fun ModelProfileEntity.hasTemporaryApproval(profile: ModelProfile): Boolean =
     enabled && (provider == ModelProvider.CompatibleChat.name || provider == ModelProvider.CompatibleResponses.name) &&
         profile.profileId == profileId && profile.revision == revision && profile.modelId == modelId &&
-        endpoint == profile.endpoint.toASCIIString() && origin == httpsOrigin(profile.endpoint) &&
+        endpoint == profile.endpoint.toASCIIString() && origin == modelOrigin(profile.endpoint) &&
         ModelProvider.valueOf(provider).protocol == profile.protocol &&
         temporaryApproval == temporaryApprovalFingerprint(profile)
 
@@ -373,15 +414,10 @@ internal fun temporaryApprovalFingerprint(profile: ModelProfile): String = canon
     put("profileId", profile.profileId)
     put("revision", profile.revision)
     put("modelId", profile.modelId)
-    put("origin", httpsOrigin(profile.endpoint))
+    put("origin", modelOrigin(profile.endpoint))
     put("endpoint", profile.endpoint.toASCIIString())
     put("protocol", profile.protocol.name)
 }).sha256
-
-internal fun retiredDeepSeekHint(provider: ModelProvider, modelId: String): String? =
-    if (provider == ModelProvider.DeepSeek && modelId in setOf("deepseek-chat", "deepseek-reasoner")) {
-        "$modelId 已退役，请改用 deepseek-flash 或 deepseek-v4-pro。"
-    } else null
 
 private fun deepSeekEndpoint(input: String): URI? = runCatching {
     val uri = URI(input)
@@ -407,7 +443,9 @@ internal fun ModelProfileEntity.editDraft(): ModelProfileDraft {
         provider = kind,
         modelId = modelId,
         title = title,
-        apiBase = endpoint,
+        apiBase = if (kind == ModelProvider.Gemini) kind.officialEndpoint.orEmpty() else endpoint,
+        allowLocalLoopback = capabilityVersion == LOOPBACK_CAPABILITIES,
+        compatibleReasoning = kind.compatible && reasoningMode == ModelReasoningMode.OpenAiFourLevels.name,
         window = windowTokens?.toString().orEmpty(),
         output = outputTokens.toString(),
         supportsTools = supportsTools,
@@ -431,6 +469,7 @@ private fun defaultOutput(provider: ModelProvider, modelId: String): Int {
 }
 
 private const val OFFICIAL_CAPABILITIES = "official-2026-11-29"
+private const val LOOPBACK_CAPABILITIES = "configured-loopback-1"
 private const val LOCAL_CAPABILITIES = "configured-1"
 
 private fun validModelId(value: String): Boolean =

@@ -319,7 +319,7 @@ private fun parseCallResult(tool: LinuxMcpTool, result: JsonObject): LinuxMcpCal
         if (error) mcpFailure(LinuxMcpFailure.Server)
     }
     val structured = result["structuredContent"]?.let { it as? JsonObject ?: invalid() }
-    if (tool.outputSchema != null && (structured == null || !LocalJsonSchema.accepts(tool.outputSchema, structured))) {
+    if (tool.outputSchema != null && structured != null && !LocalJsonSchema.accepts(tool.outputSchema, structured)) {
         mcpFailure(LinuxMcpFailure.UnsupportedOutput)
     }
     val content = result["content"]?.let { it as? JsonArray ?: invalid() }

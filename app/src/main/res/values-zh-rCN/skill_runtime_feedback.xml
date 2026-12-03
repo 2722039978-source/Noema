@@ -1,0 +1,27 @@
+<resources>
+    <string name="skill_runtime_scope_expired">调用范围已失效</string>
+    <string name="skill_runtime_alias_expired">技能别名已失效</string>
+    <string name="skill_runtime_disabled">技能已停用</string>
+    <string name="skill_runtime_no_policy">工具缺少本机执行策略</string>
+    <string name="skill_runtime_workspace_revoked">工作区授权已失效</string>
+    <string name="skill_runtime_schema">参数不符合已披露的 Schema</string>
+    <string name="skill_runtime_remote_arguments_too_long">远程参数超过可完整审阅的长度</string>
+    <string name="skill_runtime_arguments_too_long">参数超过可完整审阅的长度</string>
+    <string name="skill_runtime_unknown_target">无法确认工具目标</string>
+    <string name="skill_runtime_argument_type">工具参数无法按类型读取</string>
+    <string name="skill_runtime_ocr_invalid">OCR 参数无效</string>
+    <string name="skill_runtime_ocr_source">OCR 来源不可用，请选择本轮图片或工作区中的适用文件</string>
+    <string name="skill_runtime_artifact_source">产物尚未在本轮获得可核验的读取来源</string>
+    <string name="skill_runtime_selection_invalid">技能选择参数无效</string>
+    <string name="skill_runtime_selection_outside_index">技能不在本轮已披露索引中</string>
+    <string name="skill_runtime_selection_unavailable">部分技能已失效或不兼容</string>
+    <string name="skill_runtime_grant_lost">工具执行边界已失去授权</string>
+    <string name="skill_runtime_result_invalid">工具结果与声明的本机协议不符</string>
+    <string name="skill_runtime_result_source">工具结果缺少可核验的父源</string>
+    <string name="pdf_generate_purpose">将分页正文排版为可核验 PDF 草稿</string>
+    <string name="pdf_render_purpose">从选定工作区读取 PDF，生成页面图供审阅</string>
+    <string name="pdf_generated">已核验 %1$d 页 PDF，artifactId=%2$s</string>
+    <string name="pdf_page_image_name">PDF-第%1$d页.png</string>
+    <string name="pdf_pages_rendered">PDF 第 %1$d 页起，共渲染 %2$d 页。</string>
+    <string name="pdf_verify_failed">无法读取、排版或核验 PDF，请核对文件和页码。</string>
+</resources>

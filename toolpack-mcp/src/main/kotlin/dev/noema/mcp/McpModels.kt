@@ -51,6 +51,8 @@ data class McpServerEndpoint(val serverId: String, val endpoint: URI, val allowL
 
 enum class McpHttpMethod { Get, Post, Delete }
 
+data class McpProgress(val callId: String, val completed: Double, val total: Double?)
+
 data class McpCallAuthority(
     val scope: SessionScope,
     val callId: String,
@@ -88,6 +90,8 @@ class McpHttpRequest internal constructor(
 }
 
 fun interface McpHttpPort {
+    fun permitsResultResumption(): Boolean = true
+
     /** Recheck consent, destination, source refs and body hash before sending. Never follow a redirect. */
     suspend fun exchange(request: McpHttpRequest): McpHttpResponse
 }
@@ -141,6 +145,9 @@ class McpToolDefinition internal constructor(
     val outputSchema: JsonObject?,
     val key: SkillKey,
     internal val parameterHeaders: List<McpParameterHeader>,
+    val readOnlyHint: Boolean? = null,
+    val destructiveHint: Boolean? = null,
+    val rpcMethod: String = "tools/call",
 )
 
 internal data class McpParameterHeader(val name: String, val path: List<String>, val type: String)

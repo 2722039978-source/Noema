@@ -1,0 +1,21 @@
+<resources>
+    <string name="web_read_purpose">Retrieve a public HTTPS page and save its source and text on this device</string>
+    <string name="web_request_revoked">Web access authorization expired</string>
+    <string name="web_search_no_key">Add a search API key in Settings</string>
+    <string name="web_search_file">Web search.json</string>
+    <string name="web_article_file">Web page.md</string>
+    <string name="web_read_failed">The web request or local read-back failed</string>
+    <string name="web_skill_search_title">Search the web</string>
+    <string name="web_skill_fetch_title">Read a web page</string>
+    <string name="web_result_origin">Source %1$s</string>
+    <string name="artifact_page_unavailable">The text artifact is unavailable for this turn</string>
+    <string name="artifact_page_title">Read an artifact by page</string>
+    <string name="artifact_page_purpose">Read verified text from this turn by character offset or keyword</string>
+    <string name="office_workfile_error">The Office file, permission, section or edit target is unavailable</string>
+    <string name="office_extract_name">Office excerpt.json</string>
+    <string name="office_copy_name">Edited copy.%1$s</string>
+    <string name="office_section_verified">Edited and reopened section %1$d.</string>
+    <string name="office_workfile_edit_title">Edit an Office copy</string>
+    <string name="office_workfile_read_title">Read an Office file by section</string>
+    <string name="office_draft_target">%1$s · %2$s · Private draft</string>
+</resources>

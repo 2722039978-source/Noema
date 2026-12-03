@@ -1,0 +1,26 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="audit_not_dispatched">尚未分发</string>
+    <string name="audit_dispatched">已分发</string>
+    <string name="audit_verified">已核验</string>
+    <string name="audit_handed_to_user">已交给用户</string>
+    <string name="audit_awaiting_reconciliation">等待对账</string>
+    <string name="audit_calendar_query">日历查询</string>
+    <string name="audit_create_event">创建事件</string>
+    <string name="audit_update_event">修改事件</string>
+    <string name="audit_delete_event">删除事件</string>
+    <string name="audit_observed">已读取</string>
+    <string name="audit_verification_mismatch">核验不匹配</string>
+    <string name="audit_access_denied">无权限</string>
+    <string name="audit_unsupported_operation">不支持此操作</string>
+    <string name="audit_target_missing">目标不存在</string>
+    <string name="audit_storage_full">存储空间不足</string>
+    <string name="audit_verification_failed">校验失败</string>
+    <string name="audit_invalid_approval">批准无效</string>
+    <string name="audit_expired_or_used_approval">批准已失效或已使用</string>
+    <string name="audit_removed">已删除</string>
+    <string name="audit_missing">不存在</string>
+    <string name="audit_delete">删除</string>
+    <string name="audit_redactions">已裁剪 %1$d 个分支</string>
+    <string name="audit_redacted">已在本机脱敏</string>
+</resources>

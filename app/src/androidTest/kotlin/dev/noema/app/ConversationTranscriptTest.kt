@@ -50,15 +50,28 @@ class ConversationTranscriptTest {
         }
         compose.onNodeWithText("示例").assertIsDisplayed()
         compose.onNodeWithText("provider-model").assertIsDisplayed()
-        compose.onNodeWithContentDescription("复制代码").assertDoesNotExist()
-        compose.onNodeWithContentDescription("复制回复").assertDoesNotExist()
+        compose.onNodeWithContentDescription(testLabel(R.string.sys_speak)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_copy_code)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_copy_reply)).assertDoesNotExist()
         compose.runOnIdle {
             assertEquals(emptyList<String>(), copied)
             temporary.value = false
         }
-        compose.onNodeWithContentDescription("复制代码").performClick()
-        compose.onNodeWithContentDescription("复制回复").performClick()
+        compose.onNodeWithContentDescription(testLabel(R.string.sys_speak)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_copy_code)).performClick()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_copy_reply)).performClick()
         compose.runOnIdle { assertEquals(listOf("println(1)", markdown), copied) }
+    }
+
+    @Test fun steeringSeparatesTheEarlierAnswerAndTheNewLiveAnswer() {
+        val display = kotlinx.coroutines.flow.MutableStateFlow("beforeafter")
+        val turn = ConversationTurn("turn", "initial", ReasoningEffort(), assistantText = "before",
+            streamingAnswer = display, steering = listOf(dev.noema.agent.AgentEvent.UserSteering("correction", 6)))
+        compose.setContent { NoemaTheme { ConversationTranscriptView(listOf(turn), true, "chat", onOpen = {}) } }
+        compose.onNodeWithText("before").assertIsDisplayed()
+        compose.onNodeWithText("correction").assertIsDisplayed()
+        compose.onNodeWithText("after").assertIsDisplayed()
+        compose.onNodeWithText("beforeafter").assertDoesNotExist()
     }
 
     @Test fun anOlderScrollPositionDoesNotFollowTheStreamingTailUntilRequested() {
@@ -72,12 +85,12 @@ class ConversationTranscriptTest {
         compose.onNodeWithText("流式尾部").assertIsDisplayed()
 
         compose.onNode(hasScrollAction()).performTouchInput { swipeDown() }
-        compose.onNodeWithText("回到底部").assertIsDisplayed()
+        compose.onNodeWithText(testLabel(R.string.ui_back_to_latest)).assertIsDisplayed()
         compose.runOnIdle { turn.value = turn.value.copy(assistantText = "$base\n\n更新尾部") }
         compose.onNodeWithText("更新尾部").assertIsNotDisplayed()
 
-        compose.onNodeWithText("回到底部").performClick()
+        compose.onNodeWithText(testLabel(R.string.ui_back_to_latest)).performClick()
         compose.onNodeWithText("更新尾部").assertIsDisplayed()
-        compose.onNodeWithText("回到底部").assertDoesNotExist()
+        compose.onNodeWithText(testLabel(R.string.ui_back_to_latest)).assertDoesNotExist()
     }
 }

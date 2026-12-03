@@ -44,7 +44,8 @@ internal class McpHttpRejected(val status: Int, val error: JsonObject?) : IOExce
 internal data class McpHttpReply(val result: JsonObject, val sessionId: String?)
 internal class McpSseDropped(val lastEventId: String?) : IOException("MCP SSE response ended before a result")
 
-internal class McpHttpWire(private val server: McpServerEndpoint, private val transport: McpHttpPort) {
+internal class McpHttpWire(private val server: McpServerEndpoint, private val transport: McpHttpPort,
+    private val progress: (McpProgress) -> Unit = {}) {
     private val responses = ConcurrentHashMap.newKeySet<McpHttpResponse>()
 
     fun post(
@@ -63,11 +64,15 @@ internal class McpHttpWire(private val server: McpServerEndpoint, private val tr
             put("jsonrpc", "2.0")
             if (!notification) put("id", id)
             put("method", method)
-            put("params", if (modern) JsonObject(params + ("_meta" to buildJsonObject {
-                put("io.modelcontextprotocol/protocolVersion", protocol.version)
-                put("io.modelcontextprotocol/clientInfo", clientInfo)
-                put("io.modelcontextprotocol/clientCapabilities", emptyObject)
-            })) else params)
+            val metadata = buildJsonObject {
+                if (modern) {
+                    put("io.modelcontextprotocol/protocolVersion", protocol.version)
+                    put("io.modelcontextprotocol/clientInfo", clientInfo)
+                    put("io.modelcontextprotocol/clientCapabilities", emptyObject)
+                }
+                if (authority != null) put("progressToken", id)
+            }
+            put("params", if (metadata.isEmpty()) params else JsonObject(params + ("_meta" to metadata)))
         }.toString()
         if (body.encodeToByteArray().size > MAX_REQUEST_BYTES) throw McpException(McpFailureCode.LimitExceeded)
         val headers = buildMap {
@@ -107,18 +112,18 @@ internal class McpHttpWire(private val server: McpServerEndpoint, private val tr
                 val body = response.body ?: invalidMcp()
                 val payload = when (contentType(response)) {
                     "application/json" -> wireObject(readBounded(body))
-                    "text/event-stream" -> readFinalSse(WireSseReader(body, MAX_RESPONSE_BYTES))
+                    "text/event-stream" -> readFinalSse(WireSseReader(body, MAX_RESPONSE_BYTES), request, progress)
                     else -> invalidMcp()
                 }
                 McpHttpReply(rpcResult(payload, request.requestId), sessionHeader(response))
             }
         } catch (drop: McpSseDropped) {
             val eventId = drop.lastEventId
-            if (protocol != McpProtocol.Session20251125 || !allowReadResumption || eventId == null || !validSessionValue(eventId)) throw drop
+            if (protocol != McpProtocol.Session20251125 || !allowReadResumption || !transport.permitsResultResumption() || eventId == null || !validSessionValue(eventId)) throw drop
             val get = eventStream(protocol, request.headers["Mcp-Session-Id"], eventId, request.authority)
             consume(open(get)) { response ->
                 requireSse(response)
-                val payload = readFinalSse(WireSseReader(requireNotNull(response.body), MAX_RESPONSE_BYTES))
+                val payload = readFinalSse(WireSseReader(requireNotNull(response.body), MAX_RESPONSE_BYTES), request, progress)
                 McpHttpReply(rpcResult(payload, request.requestId), sessionHeader(response))
             }
         }
@@ -220,7 +225,7 @@ internal class McpHttpWire(private val server: McpServerEndpoint, private val tr
         private fun contentType(response: McpHttpResponse): String? = response.header("Content-Type")
             ?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT)
 
-        private fun readFinalSse(reader: WireSseReader): JsonObject {
+        private fun readFinalSse(reader: WireSseReader, request: McpHttpRequest, progress: (McpProgress) -> Unit): JsonObject {
             var lastId: String? = null
             var responseBytes = 0
             try {
@@ -233,6 +238,16 @@ internal class McpHttpWire(private val server: McpServerEndpoint, private val tr
                     if (payload.string("jsonrpc") != "2.0") invalidMcp()
                     if ("id" in payload) return payload
                     if (payload.string("method")?.startsWith("notifications/") != true) invalidMcp()
+                    if (payload.string("method") == "notifications/progress" && request.authority != null) {
+                        val params = payload["params"] as? JsonObject
+                        if (params?.string("progressToken") == request.requestId) {
+                            fun amount(key: String) = (params[key] as? JsonPrimitive)?.takeUnless { it.isString }
+                                ?.content?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
+                            val done = amount("progress")
+                            val total = amount("total")
+                            if (done != null && (total == null || done <= total)) progress(McpProgress(request.authority.callId, done, total))
+                        }
+                    }
                 }
             } catch (failure: McpSseDropped) {
                 throw McpSseDropped(lastId ?: failure.lastEventId)

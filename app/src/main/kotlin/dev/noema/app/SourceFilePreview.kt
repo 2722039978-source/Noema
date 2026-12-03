@@ -1,5 +1,9 @@
 package dev.noema.app
 
+import androidx.core.text.htmlEncode
+
+import androidx.compose.ui.res.stringResource
+
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -46,6 +50,7 @@ internal fun isHtmlPreview(name: String, mime: String? = null): Boolean =
 
 @Composable
 internal fun SourceFilePreview(name: String, text: String, html: Boolean) {
+    val labelContext = androidx.compose.ui.platform.LocalContext.current
     var renderHtml by remember(name, text) { mutableStateOf(false) }
     var copied by remember(name, text) { mutableStateOf(false) }
     val context = LocalContext.current
@@ -53,12 +58,12 @@ internal fun SourceFilePreview(name: String, text: String, html: Boolean) {
         Row(Modifier.padding(horizontal = NoemaSpacing.Medium),
             horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small), verticalAlignment = Alignment.CenterVertically) {
             if (html) {
-                NoemaAction("源代码", { renderHtml = false },
+                NoemaAction(stringResource(R.string.ui_source_code), { renderHtml = false },
                     if (!renderHtml) NoemaActionVariant.Primary else NoemaActionVariant.Outlined)
-                NoemaAction("本地预览", { renderHtml = true },
+                NoemaAction(stringResource(R.string.ui_local_preview), { renderHtml = true },
                     if (renderHtml) NoemaActionVariant.Primary else NoemaActionVariant.Outlined)
             }
-            if (!renderHtml) NoemaAction(if (copied) "已复制" else "复制", {
+            if (!renderHtml) NoemaAction(if (copied) labelContext.getString(R.string.detail_copied) else labelContext.getString(R.string.detail_copy), {
                 context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(name, text))
                 copied = true
             })
@@ -90,16 +95,18 @@ private fun NumberedSource(text: String) {
     if (pageCount > 1) {
         Row(Modifier.padding(horizontal = NoemaSpacing.Medium),
             horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small), verticalAlignment = Alignment.CenterVertically) {
-            NoemaAction("上一页", { currentPage-- }, enabled = currentPage > 0)
+            NoemaAction(stringResource(R.string.ui_previous_page), { currentPage-- }, enabled = currentPage > 0)
             Text("${currentPage + 1} / $pageCount", style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
-            NoemaAction("下一页", { currentPage++ }, enabled = currentPage + 1 < pageCount)
+            NoemaAction(stringResource(R.string.ui_next_page), { currentPage++ }, enabled = currentPage + 1 < pageCount)
         }
     }
     SelectionContainer {
         Column(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(NoemaSpacing.Medium)) {
             for (i in start until end) {
                 Row(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium)) {
-                    Text((i + 1).toString(), Modifier.widthIn(min = 34.dp), style = NoemaTypography.Code, color = NoemaColors.InkMuted)
+                    androidx.compose.foundation.text.selection.DisableSelection {
+                        Text((i + 1).toString(), Modifier.widthIn(min = 34.dp), style = NoemaTypography.Code, color = NoemaColors.InkMuted)
+                    }
                     Text(lines[i].ifEmpty { " " }, Modifier.widthIn(max = 2_048.dp), style = NoemaTypography.Code, color = NoemaColors.Ink)
                 }
             }
@@ -141,10 +148,10 @@ internal fun createPreviewWebView(context: Context, html: String): WebView = Web
         private fun isPreviewDocument(request: WebResourceRequest): Boolean =
             !request.isForMainFrame && request.url.toString() == "about:srcdoc"
     }
-    loadDataWithBaseURL(null, isolatedHtmlDocument(html), "text/html", "UTF-8", null)
+    loadDataWithBaseURL(null, isolatedHtmlDocument(html, context.getString(R.string.html_frame_title)), "text/html", "UTF-8", null)
 }
 
-internal fun isolatedHtmlDocument(html: String): String {
+private fun isolatedHtmlDocument(html: String, title: String): String {
     val source = html.removePrefix("\uFEFF")
     val doctype = HtmlDoctype.find(source)
     val body = source.substring(doctype?.range?.last?.plus(1) ?: 0)
@@ -156,7 +163,7 @@ internal fun isolatedHtmlDocument(html: String): String {
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta http-equiv="Content-Security-Policy" content="$PreviewPolicy; frame-src about:">
         <body style="margin:0">
-        <iframe title="本地 HTML 预览" sandbox="allow-scripts"
+        <iframe title="${title.htmlEncode()}" sandbox="allow-scripts"
           style="display:block;width:100%;height:100vh;border:0" srcdoc="$srcdoc"></iframe>
     """.trimIndent()
 }

@@ -1,5 +1,9 @@
 package dev.noema.app
 
+import androidx.compose.ui.platform.LocalContext
+
+import androidx.compose.ui.res.stringResource
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -52,6 +56,7 @@ internal data class McpServerDraft(
     val endpoint: String,
     val requiresCredential: Boolean = false,
     val allowLegacy: Boolean = false,
+    val credentialHeader: String? = null,
 ) {
     fun validatedEndpoint(): URI? {
         val uri = runCatching { URI(endpoint.trim()) }.getOrNull() ?: return null
@@ -71,7 +76,9 @@ internal data class McpSettingsServer(
     val status: McpSettingsStatus = McpSettingsStatus.Unprobed,
     val protocolVersion: String? = null,
     val tools: List<McpSettingsTool> = emptyList(),
-    val error: String? = null,
+    @param:androidx.annotation.StringRes val error: Int? = null,
+    val rejectedCount: Int = 0,
+    val progress: dev.noema.mcp.McpProgress? = null,
 )
 
 @Composable
@@ -84,16 +91,17 @@ internal fun McpSettingsSection(
     onRemove: suspend (String) -> Boolean,
     onCredentialChanged: (String) -> Unit,
 ) {
+    val labelContext = LocalContext.current
     var dialog by remember { mutableStateOf<McpSettingsDialog?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium)) {
-        NoemaSettingsGroup("远程 MCP") {
+        NoemaSettingsGroup(stringResource(R.string.ui_remote_mcp)) {
             NoemaSettingsRow(
-                if (servers.isEmpty()) "暂无远程服务器" else "服务器连接",
-                "手工探测只发送协议元数据。每次工具调用都需本机确认后才会发送参数。附件仅在另行授权后提供，本地 URI 由 Noema 保留。",
+                if (servers.isEmpty()) labelContext.getString(R.string.label_no_remote_servers) else labelContext.getString(R.string.label_server_connection),
+                labelContext.getString(R.string.label_enabled_servers_discover_protocol_metadata_automatically_approve),
                 NoemaIcon.Network,
             )
             NoemaAction(
-                "添加服务器", { dialog = McpSettingsDialog.Edit(null) }, NoemaActionVariant.Primary,
+                stringResource(R.string.ui_add_server), { dialog = McpSettingsDialog.Edit(null) }, NoemaActionVariant.Primary,
                 modifier = Modifier.padding(horizontal = NoemaSpacing.Content, vertical = NoemaSpacing.ExtraSmall),
             )
         }
@@ -140,6 +148,7 @@ private fun McpServerCard(
     onRemove: () -> Unit,
     onCredentialChanged: () -> Unit,
 ) {
+    val labelContext = LocalContext.current
     val profile = server.profile
     var expanded by remember(profile.serverId) { mutableStateOf(false) }
     var showAllTools by remember(profile.serverId, server.tools) { mutableStateOf(false) }
@@ -149,7 +158,7 @@ private fun McpServerCard(
             Switch(
                 checked = profile.enabled,
                 onCheckedChange = onSetEnabled,
-                modifier = Modifier.semantics { contentDescription = "启用 ${profile.displayName}" },
+                modifier = Modifier.semantics { contentDescription = labelContext.getString(R.string.detail_enable, profile.displayName) },
             )
         }
         Column(
@@ -158,17 +167,18 @@ private fun McpServerCard(
         ) {
             Text(profile.endpoint, style = NoemaTypography.Hash, color = NoemaColors.InkMuted)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                StatusPill(state.label(), state.tone())
+                StatusPill(state.label(labelContext), state.tone())
                 server.protocolVersion?.let { StatusPill(it, StatusTone.Neutral) }
             }
-            server.error?.let { Text(it, style = NoemaTypography.Micro, color = NoemaColors.Attention) }
+            server.error?.let { Text(labelContext.getString(it, server.rejectedCount), style = NoemaTypography.Micro, color = NoemaColors.Attention) }
+            server.progress?.let { Text(stringResource(R.string.ui_latest_progress) + it.completed + (it.total?.let { total -> " / " + total } ?: "")) }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                 NoemaAction(
-                    if (state == McpSettingsStatus.Probing) "正在探测" else "探测工具", onProbe,
+                    if (state == McpSettingsStatus.Probing) labelContext.getString(R.string.label_discovering) else labelContext.getString(R.string.label_discover_tools), onProbe,
                     NoemaActionVariant.Primary,
                     enabled = profile.enabled && state != McpSettingsStatus.Probing,
                 )
-                NoemaAction(if (expanded) "收起详情" else "查看详情", { expanded = !expanded })
+                NoemaAction(if (expanded) labelContext.getString(R.string.label_hide_details) else labelContext.getString(R.string.label_view_details), { expanded = !expanded })
             }
             if (expanded) {
                 HorizontalDivider(color = NoemaColors.Hairline)
@@ -178,23 +188,23 @@ private fun McpServerCard(
                             .getOrNull()?.takeIf { it.origin == profile.origin }
                     }
                     if (binding != null) {
-                        Text("服务器专用密钥", style = NoemaTypography.Action, color = NoemaColors.Ink)
+                        Text(stringResource(R.string.ui_server_specific_key), style = NoemaTypography.Action, color = NoemaColors.Ink)
                         CredentialEditor(binding, credentials, onCredentialChanged = onCredentialChanged)
                     } else {
-                        Text("端点身份无法核对，请检查服务器地址", style = NoemaTypography.Micro, color = NoemaColors.Danger)
+                        Text(stringResource(R.string.ui_could_not_verify_the_endpoint_check_the), style = NoemaTypography.Micro, color = NoemaColors.Danger)
                     }
                 }
                 if (server.tools.isNotEmpty()) {
-                    Text("已发现工具 · ${server.tools.size}", style = NoemaTypography.Action, color = NoemaColors.Ink)
+                    Text(labelContext.getString(R.string.detail_discovered_tools, server.tools.size), style = NoemaTypography.Action, color = NoemaColors.Ink)
                     val displayed = if (showAllTools) server.tools else server.tools.take(8)
                     displayed.forEach { tool -> McpToolRow(tool) }
                     if (server.tools.size > 8) {
-                        NoemaAction(if (showAllTools) "收起部分工具" else "查看全部工具", { showAllTools = !showAllTools })
+                        NoemaAction(if (showAllTools) labelContext.getString(R.string.label_show_fewer_tools) else labelContext.getString(R.string.label_show_all_tools), { showAllTools = !showAllTools })
                     }
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                    NoemaAction("编辑连接", onEdit)
-                    NoemaAction("移除服务器", onRemove, NoemaActionVariant.Danger)
+                    NoemaAction(stringResource(R.string.ui_edit_connection), onEdit)
+                    NoemaAction(stringResource(R.string.ui_remove_server), onRemove, NoemaActionVariant.Danger)
                 }
             }
         }
@@ -203,12 +213,13 @@ private fun McpServerCard(
 
 @Composable
 private fun McpToolRow(tool: McpSettingsTool) {
+    val labelContext = LocalContext.current
     val (label, tone) = when (tool.availability) {
-        Availability.Available -> "已桥接" to StatusTone.Ready
-        Availability.UnsupportedOutput -> "输出未适配（UnsupportedOutput）" to StatusTone.Pending
-        Availability.MissingPermission -> "缺少许可" to StatusTone.Pending
-        Availability.Disabled -> "已停用" to StatusTone.Neutral
-        Availability.ExcludedByFlavor -> "当前发行版不可用" to StatusTone.Neutral
+        Availability.Available -> labelContext.getString(R.string.label_bridged) to StatusTone.Ready
+        Availability.UnsupportedOutput -> labelContext.getString(R.string.label_unsupported_output_unsupportedoutput) to StatusTone.Pending
+        Availability.MissingPermission -> labelContext.getString(R.string.label_permission_missing) to StatusTone.Pending
+        Availability.Disabled -> labelContext.getString(R.string.label_disabled) to StatusTone.Neutral
+        Availability.ExcludedByFlavor -> labelContext.getString(R.string.label_unavailable_in_this_edition) to StatusTone.Neutral
     }
     NoemaSettingsRow(
         tool.title.ifBlank { tool.name },
@@ -225,19 +236,22 @@ private fun McpServerForm(
     onSave: suspend (McpServerDraft) -> Boolean,
     onDismiss: () -> Unit,
 ) {
+    val labelContext = LocalContext.current
     var name by remember(profile) { mutableStateOf(profile?.displayName.orEmpty()) }
     var endpoint by remember(profile) { mutableStateOf(profile?.endpoint.orEmpty()) }
     var requiresKey by remember(profile) { mutableStateOf(profile?.requiresCredential ?: false) }
     var legacy by remember(profile) { mutableStateOf(profile?.allowLegacy ?: false) }
+    var header by remember(profile) { mutableStateOf(profile?.credentialHeader.orEmpty()) }
     var submitting by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val draft = McpServerDraft(name.trim(), endpoint.trim(), requiresKey, legacy)
+    val draft = McpServerDraft(name.trim(), endpoint.trim(), requiresKey, legacy,
+        header.trim().takeIf { requiresKey && it.isNotEmpty() })
     val validName = draft.displayName.safeMcpLabel(40)
     val validEndpoint = draft.validatedEndpoint()
     AlertDialog(
         onDismissRequest = { if (!submitting) onDismiss() },
-        title = { Text(if (profile == null) "添加远程 MCP 服务器" else "编辑远程 MCP 服务器") },
+        title = { Text(if (profile == null) labelContext.getString(R.string.label_add_remote_mcp_server) else labelContext.getString(R.string.label_edit_remote_mcp_server)) },
         text = {
             Column(
                 Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
@@ -248,11 +262,11 @@ private fun McpServerForm(
                     onValueChange = { if (it.codePointCount(0, it.length) <= 40) name = it },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !submitting,
-                    label = { Text("连接名称") },
+                    label = { Text(stringResource(R.string.ui_connection_name)) },
                     singleLine = true,
                     isError = name.isNotEmpty() && !validName,
                     supportingText = {
-                        Text(if (draft.displayName.isNotEmpty() && !validName) "名称包含无效字符" else "最多 40 个字符")
+                        Text(if (draft.displayName.isNotEmpty() && !validName) labelContext.getString(R.string.label_the_name_contains_invalid_characters) else labelContext.getString(R.string.label_up_to_40_characters))
                     },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                 )
@@ -261,30 +275,34 @@ private fun McpServerForm(
                     onValueChange = { if (it.length <= 2048) endpoint = it },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !submitting,
-                    label = { Text("服务器 HTTPS 地址") },
+                    label = { Text(stringResource(R.string.ui_server_https_address)) },
                     singleLine = true,
                     isError = endpoint.isNotBlank() && validEndpoint == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                 )
                 if (endpoint.isNotBlank() && validEndpoint == null) {
-                    Text("填写不含凭据、查询参数和片段的 HTTPS 地址", style = NoemaTypography.Micro, color = NoemaColors.Danger)
+                    Text(stringResource(R.string.ui_enter_an_https_address_without_credentials_query), style = NoemaTypography.Micro, color = NoemaColors.Danger)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = requiresKey, onCheckedChange = { requiresKey = it }, enabled = !submitting)
-                    Text("使用服务器专用 API Key", style = NoemaTypography.BodySmall)
+                    Text(stringResource(R.string.ui_use_a_dedicated_server_api_key), style = NoemaTypography.BodySmall)
                 }
+                if (requiresKey) OutlinedTextField(header, { header = it.take(64) }, singleLine = true,
+                    label = { Text(stringResource(R.string.ui_authentication_header_leave_empty_for_bearer)) },
+                    isError = header.isNotBlank() && !validMcpCredentialHeader(header))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = legacy, onCheckedChange = { legacy = it }, enabled = !submitting)
-                    Text("允许已识别的旧版 HTTP + SSE", style = NoemaTypography.BodySmall)
+                    Text(stringResource(R.string.ui_allow_recognized_legacy_http_sse), style = NoemaTypography.BodySmall)
                 }
                 if (failed) {
-                    Text("无法保存服务器配置，请检查地址和本机存储。", style = NoemaTypography.Micro, color = NoemaColors.Danger)
+                    Text(stringResource(R.string.ui_could_not_save_server_settings_check_the), style = NoemaTypography.Micro, color = NoemaColors.Danger)
                 }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = !submitting && validName && validEndpoint != null,
+                enabled = !submitting && validName && validEndpoint != null &&
+                    (draft.credentialHeader == null || validMcpCredentialHeader(draft.credentialHeader)),
                 onClick = {
                     submitting = true
                     failed = false
@@ -295,9 +313,9 @@ private fun McpServerForm(
                         }
                     }
                 },
-            ) { Text("保存配置") }
+            ) { Text(stringResource(R.string.ui_save_configuration)) }
         },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !submitting) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !submitting) { Text(stringResource(R.string.ui_cancel)) } },
     )
 }
 
@@ -307,14 +325,15 @@ private fun McpRemoveDialog(
     onRemove: suspend () -> Boolean,
     onDismiss: () -> Unit,
 ) {
+    val labelContext = LocalContext.current
     val scope = rememberCoroutineScope()
     var working by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = { if (!working) onDismiss() },
-        title = { Text("移除远程服务器") },
+        title = { Text(stringResource(R.string.ui_remove_remote_server)) },
         text = {
-            Text(if (failed) "无法移除连接，请重试。" else "移除 ${profile.displayName} 的本机连接配置，停止发现和调用其工具。")
+            Text(if (failed) labelContext.getString(R.string.label_unable_to_remove_the_connection_try_again) else labelContext.getString(R.string.detail_remove_the_local_configuration_for_and_stop_disc, profile.displayName))
         },
         confirmButton = {
             TextButton(
@@ -328,20 +347,20 @@ private fun McpRemoveDialog(
                         }
                     }
                 },
-            ) { Text("移除", color = NoemaColors.Danger) }
+            ) { Text(stringResource(R.string.ui_remove), color = NoemaColors.Danger) }
         },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !working) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !working) { Text(stringResource(R.string.ui_cancel)) } },
     )
 }
 
-private fun McpSettingsStatus.label(): String = when (this) {
-    McpSettingsStatus.Unprobed -> "未探测"
-    McpSettingsStatus.Probing -> "正在获取工具清单"
-    McpSettingsStatus.Ready -> "工具清单已核验"
-    McpSettingsStatus.NeedsCredential -> "需要有效的服务器凭据"
-    McpSettingsStatus.Incompatible -> "协议不兼容"
-    McpSettingsStatus.Failed -> "探测失败"
-    McpSettingsStatus.Disabled -> "已停用"
+private fun McpSettingsStatus.label(context: android.content.Context): String = when (this) {
+    McpSettingsStatus.Unprobed -> context.getString(R.string.state_not_checked)
+    McpSettingsStatus.Probing -> context.getString(R.string.state_reading_tool_catalog)
+    McpSettingsStatus.Ready -> context.getString(R.string.state_catalog_verified)
+    McpSettingsStatus.NeedsCredential -> context.getString(R.string.state_valid_server_credentials_required)
+    McpSettingsStatus.Incompatible -> context.getString(R.string.state_incompatible_protocol)
+    McpSettingsStatus.Failed -> context.getString(R.string.state_server_check_failed)
+    McpSettingsStatus.Disabled -> context.getString(R.string.state_disabled)
 }
 
 private fun McpSettingsStatus.tone(): StatusTone = when (this) {

@@ -20,8 +20,11 @@ class OfficeFileRoundTripTest {
             for (format in OfficeFormat.entries) {
                 val rows = listOf(listOf("指标", "数值", "备注"), listOf("收入", "36"))
                 val page = when (format) {
-                    OfficeFormat.Pptx -> OfficePage("演示文稿", rows, SlideLayout.Table, "经营数据")
-                    OfficeFormat.Docx -> OfficePage("经营报告", rows, subtitle = "经营数据")
+                    OfficeFormat.Pptx -> OfficePage("演示文稿", rows, SlideLayout.Picture, "经营数据",
+                        image = SlideImage("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC", "样本"),
+                        notes = "复核趋势\n核对来源")
+                    OfficeFormat.Docx -> OfficePage("经营报告", rows + listOf(listOf("结论")), subtitle = "经营数据",
+                        paragraphs = listOf(WordParagraph(3, listOf(WordTextRun("结论", bold = true)), WordList.Bullet)))
                     OfficeFormat.Xlsx -> OfficePage("经营数据", rows)
                 }
                 val initial = OfficeEngine.generate(OfficeArguments(format, "sample", listOf(page), OfficeTheme.ForestSlate))

@@ -16,19 +16,23 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.util.UUID
 
-internal class SavedCuaScript(val id: String, val savedAt: Long, val draft: CuaReplayableScript)
+internal class SavedCuaScript(val id: String, val savedAt: Long, val draft: CuaReplayableScript,
+    val name: String, val description: String)
 
 /** Single-process store below the app's no-backup directory. Only the visible CUA center may commit. */
 internal class CuaScriptStore(private val directory: File) {
     @Synchronized
-    fun save(draft: CuaReplayableScript): SavedCuaScript? {
+    fun save(draft: CuaReplayableScript, name: String = draft.targetPackage, description: String = ""): SavedCuaScript? {
         if (!targetPackageSyntax.matches(draft.targetPackage) || draft.script.steps.any { it.target is CuaScriptTarget.Node }) return null
+        if (!validLabel(name, 80) || name.isBlank() || !validLabel(description, 400)) return null
         val id = UUID.randomUUID().toString()
         val savedAt = System.currentTimeMillis()
         val script = CuaScriptJson.encode(draft.script)
         if (CuaScriptJson.decode(script) == null) return null
         val bytes = buildJsonObject {
-            put("version", 1)
+            put("version", 2)
+            put("name", name.trim())
+            put("description", description.trim())
             put("targetPackage", draft.targetPackage)
             put("signerSetSha256", draft.signerSetSha256)
             put("savedAt", savedAt)
@@ -75,18 +79,25 @@ internal class CuaScriptStore(private val directory: File) {
         } catch (_: IllegalArgumentException) {
             return null
         }
-        if (root["version"] != JsonPrimitive(1)) return null
+        val legacy = root["version"] == JsonPrimitive(1)
+        if (!legacy && root["version"] != JsonPrimitive(2)) return null
         val name = root.string("targetPackage")?.takeIf(targetPackageSyntax::matches) ?: return null
         val signerSetSha256 = root.string("signerSetSha256") ?: return null
         val savedAt = (root["savedAt"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0 } ?: return null
         val script = (root["script"] as? JsonObject)?.let(CuaScriptJson::decode) ?: return null
         if (script.steps.any { it.target is CuaScriptTarget.Node }) return null
         val draft = runCatching { CuaReplayableScript(name, signerSetSha256, script) }.getOrNull() ?: return null
-        return SavedCuaScript(id, savedAt, draft)
+        val title = if (legacy) name else root.string("name")?.takeIf { it.isNotBlank() && validLabel(it, 80) } ?: return null
+        val description = if (legacy) "" else root.string("description")?.takeIf { validLabel(it, 400) } ?: return null
+        return SavedCuaScript(id, savedAt, draft, title, description)
     }
 
     @Synchronized
     fun remove(id: String): Boolean = idSyntax.matches(id) && file(id).delete()
+
+    private fun validLabel(text: String, limit: Int) = text.length <= limit && text.none {
+        it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt()
+    }
 
     private fun file(id: String) = File(directory, "$id.json")
 

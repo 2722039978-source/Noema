@@ -1,0 +1,46 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="detail_image">Image</string>
+    <string name="detail_image_preview">Image preview</string>
+    <string name="detail_close_image">Close image</string>
+    <string name="detail_back">Back</string>
+    <string name="detail_attachment">Attachment %1$d</string>
+    <string name="detail_remove_attachment">Remove attachment %1$d</string>
+    <string name="detail_crop_image">Crop image %1$d</string>
+    <string name="detail_preview_image">Preview image %1$d</string>
+    <string name="detail_more_actions_for">More actions for %1$s</string>
+    <string name="detail_delete_its_messages_runs_and_workspace_undo_reco">Delete “%1$s”, its messages, runs and workspace undo records? Active tasks will stop first.</string>
+    <string name="detail_remove_an_image_first_the_limit_is_per_turn">Remove an image first. Maximum images per turn · %1$d</string>
+    <string name="detail_choose_up_to_images_per_turn">Image limit per turn · %1$d</string>
+    <string name="detail_choose_up_to_attachments_per_turn">Attachment limit per turn · %1$d</string>
+    <string name="detail_software_storage_has_weaker_protection_than_tee">Software storage has weaker protection than TEE or StrongBox. Confirm to store the encrypted %1$s on this device with a degraded protection indicator.</string>
+    <string name="detail_enable">Enable %1$s</string>
+    <string name="detail_discovered_tools">Discovered tools · %1$d</string>
+    <string name="detail_remove_the_local_configuration_for_and_stop_disc">Remove the local configuration for %1$s and stop discovering and calling its tools.</string>
+    <string name="detail_unable_to_update_memory_check_the_block_and_text">Unable to update memory. Check the block and text length.</string>
+    <string name="detail_characters">Characters · %1$d · %2$s</string>
+    <string name="detail_use">Use %1$s</string>
+    <string name="detail_delete_from_this_device">Delete “%1$s” from this device?</string>
+    <string name="detail_remove_and_its_local_api_key">Remove %1$s and its local API key?</string>
+    <string name="detail_unable_to_remove_the_model">Unable to remove the model · %1$s</string>
+    <string name="detail_context_maximum_output_tokens">Context tokens %1$d · maximum output tokens %2$d</string>
+    <string name="detail_unable_to_save_the_model">Unable to save the model · %1$s</string>
+    <string name="detail_model_configuration">%1$s model configuration</string>
+    <string name="detail_tools_reasoning">%1$s · tools · reasoning</string>
+    <string name="detail_provider_limits_context_output_tokens">Provider token limits · context %1$d · output %2$d</string>
+    <string name="detail_expanded">Expanded</string>
+    <string name="detail_collapsed">Collapsed</string>
+    <string name="detail_connected_ms">Connected · %1$d ms</string>
+    <string name="detail_provider_retention_policy_applies">%1$s · provider retention policy applies</string>
+    <string name="detail_model_settings">Model settings</string>
+    <string name="detail_configure_model">Configure model</string>
+    <string name="detail_valid_until">Valid until %1$s</string>
+    <string name="detail_copied">Copied</string>
+    <string name="detail_copy">Copy</string>
+    <string name="detail_bytes">%1$d B</string>
+    <string name="detail_show_more_lines">Load more lines (%1$d)</string>
+    <string name="detail_undo_file_changes_items">Undo file changes (%1$d)</string>
+    <string name="detail_before">Before · %1$s</string>
+    <string name="detail_verified">Verified · %1$s</string>
+    <string name="detail_bytes_db875a">%1$d B · %2$s</string>
+</resources>

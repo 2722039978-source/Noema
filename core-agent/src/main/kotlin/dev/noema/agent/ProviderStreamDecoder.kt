@@ -23,15 +23,15 @@ internal suspend fun decodeProviderStream(
     val reader = SseFrameReader(input)
     val decoder = when (request.profile.protocol) {
         LlmProtocol.OpenAiResponses -> ResponsesStream(request, retainContinuation)
-        LlmProtocol.OpenAiChat -> ChatStream(request, retainContinuation, deepSeek = false)
-        LlmProtocol.DeepSeekChat -> ChatStream(request, retainContinuation, deepSeek = true)
+        LlmProtocol.OpenAiChat -> ChatStream(request, retainContinuation)
+        LlmProtocol.DeepSeekChat -> ChatStream(request, retainContinuation)
+        LlmProtocol.GeminiGenerateContent -> GeminiStream(request, retainContinuation)
         LlmProtocol.AnthropicMessages -> AnthropicStream(request, retainContinuation)
     }
     while (true) {
         currentCoroutineContext().ensureActive()
         val event = try {
-            val frame = reader.next() ?: throw ProviderStreamException(StreamFailure.Truncated)
-            decoder.accept(frame)
+            decoder.takePending() ?: decoder.accept(reader.next() ?: throw ProviderStreamException(StreamFailure.Truncated))
         } catch (invalid: ProviderStreamException) {
             LlmStreamEvent.Failed(invalid.failure)
         }
@@ -46,6 +46,14 @@ internal abstract class ProviderDecoder(
 ) {
     private val aliases = request.tools.mapTo(mutableSetOf()) { it.wireName }
     private var retainedBytes = 0
+    private var usage: ModelUsage? = null
+
+    protected fun observeUsage(value: JsonObject?) {
+        if (value != null) usage = (usage ?: ModelUsage()).update(value)
+    }
+
+    protected var pending: LlmStreamEvent? = null
+    fun takePending(): LlmStreamEvent? = pending.also { pending = null }
 
     abstract fun accept(frame: SseFrame): LlmStreamEvent?
 
@@ -78,7 +86,7 @@ internal abstract class ProviderDecoder(
                 ) malformed()
             }
         }
-        return LlmStreamEvent.Completed(calls, continuationRef)
+        return LlmStreamEvent.Completed(calls, continuationRef, usage?.priced(request.profile))
     }
 
     protected fun typedFrame(frame: SseFrame): Pair<String, JsonObject> {
@@ -108,14 +116,14 @@ internal abstract class ProviderDecoder(
     }
 }
 
-internal class BoundedProviderText(private val maximumBytes: Int) {
+internal class BoundedProviderText(private val limit: Int, private val countCharacters: Boolean = false) {
     private val content = StringBuilder()
     private var size = 0
 
     fun append(text: String) {
-        if (text.length > maximumBytes - size) malformed()
-        size += text.encodeToByteArray().size
-        if (size > maximumBytes) malformed()
+        if (text.length > limit - size) malformed()
+        size += if (countCharacters) text.length else text.encodeToByteArray().size
+        if (size > limit) malformed()
         content.append(text)
     }
 
@@ -165,7 +173,6 @@ internal fun JsonObject.arrayValue(key: String): JsonArray? = when (val value = 
 private class ChatStream(
     request: LlmRequest,
     retain: (JsonArray, List<ProviderCall>) -> ContinuationRef?,
-    private val deepSeek: Boolean,
 ) : ProviderDecoder(request, retain) {
     private class Call {
         var id: String? = null
@@ -188,12 +195,14 @@ private class ChatStream(
             if (responseId != null && responseId != it) malformed()
             responseId = it
         }
-        val choices = value.arrayValue("choices") ?: malformed()
+        val usage = value.objectValue("usage")
+        observeUsage(usage)
+        val choices = value.arrayValue("choices") ?: if (usage != null && finish != null) return null else malformed()
         if (choices.isEmpty()) return null
         val choice = choices.singleOrNull() as? JsonObject ?: malformed()
         if (finish != null || choice.number("index") != 0) malformed()
         val delta = choice.requireObject("delta")
-        if (deepSeek) delta.text("reasoning_content")?.let(reasoning::append)
+        delta.text("reasoning_content")?.let(reasoning::append)
         if (!delta.text("refusal").isNullOrEmpty()) refused = true
         delta.arrayValue("tool_calls")?.forEach { parseCall(it as? JsonObject ?: malformed()) }
         finish = choice.text("finish_reason")

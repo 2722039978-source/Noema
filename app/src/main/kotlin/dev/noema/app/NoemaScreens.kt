@@ -1,5 +1,9 @@
 package dev.noema.app
 
+import androidx.compose.ui.platform.LocalContext
+
+import androidx.compose.ui.res.stringResource
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -103,13 +107,22 @@ internal fun ConversationScreen(
     workspaceCapsule: (@Composable () -> Unit)? = null,
     onRenameConversation: (suspend (String, String) -> Boolean)? = null,
     onDeleteConversation: (suspend (String) -> Boolean)? = null,
+    onLoadMoreHistory: () -> Unit = {},
+    quickText: QuickTextActions? = null,
+    onSettings: (() -> Unit)? = null,
+    intake: ConversationIntake? = null,
+    onBranch: ((String) -> Unit)? = null,
+    searchHistory: (suspend (String, Int) -> List<ConversationHistoryItem>)? = null,
 ) {
+    val labelContext = LocalContext.current
     val temporary = state.temporary
     val conversation = state.conversation(conversationId)
     val isMissing = conversationId != null && conversation == null
     var composerEpoch by if (temporary) remember(conversationId) { mutableIntStateOf(0) }
         else rememberSaveable(conversationId) { mutableIntStateOf(0) }
-    val draft = remember(temporary, conversationId, composerEpoch) { TextFieldState() }
+    val draft = key(temporary, conversationId, composerEpoch) {
+        if (temporary) remember { TextFieldState() } else androidx.compose.foundation.text.input.rememberTextFieldState()
+    }
     var cameraTrigger by remember(temporary, conversationId, composerEpoch) { mutableIntStateOf(0) }
     val newConversation = {
         composerEpoch++
@@ -135,15 +148,15 @@ internal fun ConversationScreen(
                 }
                 if (temporary) {
                     Column(Modifier.verticalScroll(remember { ScrollState(0) }).padding(NoemaSpacing.Content)) {
-                        DrawerAction("新建临时对话") { closeThen(newConversation) }
-                        DrawerAction("退出临时对话") { closeThen(onToggleTemporary) }
+                        DrawerAction(stringResource(R.string.ui_new_temporary_chat)) { closeThen(newConversation) }
+                        DrawerAction(stringResource(R.string.ui_exit_temporary_chat)) { closeThen(onToggleTemporary) }
                     }
                 } else {
                     val select: (DeepLinkTarget) -> Unit = { route ->
                         closeThen { onOpen(route) }
                     }
                     TaskDrawer(state.history, conversationId, { closeThen(newConversation) }, select,
-                        onRenameConversation, onDeleteConversation)
+                        onRenameConversation, onDeleteConversation, state.moreHistory, onLoadMoreHistory, searchHistory, quickText, onSettings?.let { { closeThen(it) } })
                 }
             }
         },
@@ -161,7 +174,7 @@ internal fun ConversationScreen(
                     Modifier.heightIn(min = NoemaSpacing.TouchTarget)
                         .clip(RoundedCornerShape(12.dp))
                         .clickable(role = Role.Button) { scope.launch { drawer.open() } }
-                        .semantics { contentDescription = "打开任务抽屉" }
+                        .semantics { contentDescription = labelContext.getString(R.string.label_open_task_drawer) }
                         .padding(horizontal = NoemaSpacing.Small),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -173,15 +186,15 @@ internal fun ConversationScreen(
                 }
                 Spacer(Modifier.weight(1f))
                 TopAction(
-                    NavShape.Temporary, "临时对话", onToggleTemporary, temporary,
-                    if (temporary) "已开启" else "已关闭",
+                    NavShape.Temporary, labelContext.getString(R.string.label_temporary_chat), onToggleTemporary, temporary,
+                    if (temporary) labelContext.getString(R.string.label_on) else labelContext.getString(R.string.label_off),
                 )
-                TopAction(NavShape.New, "新对话", newConversation)
+                TopAction(NavShape.New, labelContext.getString(R.string.label_new_chat), newConversation)
             }
             if (temporary) {
-                Text("临时对话 · 不写入历史", style = NoemaTypography.Micro, color = NoemaColors.Focus)
+                Text(stringResource(R.string.ui_temporary_chat_no_saved_history), style = NoemaTypography.Micro, color = NoemaColors.Focus)
                 state.model?.profile?.let { profile ->
-                    Text("${httpsOrigin(profile.endpoint)} · 服务端保留按该服务政策",
+                    Text(labelContext.getString(R.string.detail_provider_retention_policy_applies, dev.noema.agent.modelOrigin(profile.endpoint)),
                         style = NoemaTypography.Micro, color = NoemaColors.InkMuted)
                 }
             } else {
@@ -197,9 +210,12 @@ internal fun ConversationScreen(
                 }
             }
             val historyError = state.historyError?.takeIf { conversation == null }
+            state.modelError?.let { message ->
+                Text(stringResource(message), Modifier.padding(NoemaSpacing.Content), color = NoemaColors.InkMuted, style = NoemaTypography.BodySmall)
+            }
             if (historyError != null || (isMissing && !state.loadingHistory)) {
                 Text(
-                    historyError ?: "此对话已删除或不可访问",
+                    stringResource(historyError ?: R.string.label_this_chat_was_deleted_or_cannot_be),
                     Modifier.padding(NoemaSpacing.Content),
                     color = NoemaColors.InkMuted,
                     style = NoemaTypography.BodySmall,
@@ -210,9 +226,10 @@ internal fun ConversationScreen(
                 ConversationWelcome(
                     modifier = body,
                     temporary = temporary,
+                    model = state.model,
                     onPrompt = { prompt -> draft.prefill(prompt) },
                     onPhoto = {
-                        draft.prefill("请识别并分析图片里的内容。")
+                        draft.prefill(labelContext.getString(R.string.label_identify_and_analyze_the_contents_of_this))
                         cameraTrigger++
                     },
                     onToggleTemporary = onToggleTemporary,
@@ -232,6 +249,13 @@ internal fun ConversationScreen(
                     onConversationImage = onConversationImage,
                     onRetryTurn = onRetryTurn,
                     onCheckModelConfig = onCheckModelConfig,
+                    editInput = if (conversation?.busy == true) null else { input ->
+                        draft.edit {
+                            replace(0, length, input)
+                            selection = TextRange(length)
+                        }
+                    },
+                    branch = onBranch,
                 )
             }
             key(temporary, conversationId, composerEpoch) {
@@ -250,13 +274,14 @@ internal fun ConversationScreen(
                     onSelectModel = onSelectModel,
                     onSubmitWithImages = onSubmitWithImages,
                     cameraTrigger = cameraTrigger,
+                    intake = intake,
                 )
             }
         }
     }
 }
 
-private fun TextFieldState.prefill(prompt: String) {
+internal fun TextFieldState.prefill(prompt: String) {
     val current = text.toString()
     val updated = when {
         current.isBlank() -> prompt
@@ -273,11 +298,12 @@ private fun TextFieldState.prefill(prompt: String) {
 
 @Composable
 private fun ActiveModelPill(modelId: String?, onClick: () -> Unit) {
+    val labelContext = androidx.compose.ui.platform.LocalContext.current
     val tone = if (modelId == null) StatusTone.Neutral else StatusTone.Active
     Surface(
         onClick = onClick,
         modifier = Modifier.widthIn(max = 280.dp).padding(horizontal = NoemaSpacing.Small)
-            .semantics { contentDescription = "模型设置" },
+            .semantics { contentDescription = labelContext.getString(R.string.detail_model_settings) },
         shape = NoemaShapes.Pill,
         color = tone.background,
     ) {
@@ -288,7 +314,7 @@ private fun ActiveModelPill(modelId: String?, onClick: () -> Unit) {
         ) {
             IconGlyph(NoemaIcon.Model, Modifier.size(16.dp), color = tone.foreground)
             Text(
-                modelId ?: "配置模型",
+                modelId ?: labelContext.getString(R.string.detail_configure_model),
                 Modifier.weight(1f, fill = false),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -304,11 +330,13 @@ private fun ActiveModelPill(modelId: String?, onClick: () -> Unit) {
 private fun ConversationWelcome(
     modifier: Modifier,
     temporary: Boolean,
+    model: dev.noema.agent.ModelCapabilities?,
     onPrompt: (String) -> Unit,
     onPhoto: () -> Unit,
     onToggleTemporary: () -> Unit,
     onConfigure: (() -> Unit)? = null,
 ) {
+    val labelContext = LocalContext.current
     Box(modifier, contentAlignment = Alignment.Center) {
         Column(
             modifier = Modifier.widthIn(max = 432.dp).verticalScroll(remember { ScrollState(0) })
@@ -317,11 +345,11 @@ private fun ConversationWelcome(
             verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium),
         ) {
             Image(painterResource(R.drawable.ic_noema_brand), null, Modifier.size(64.dp))
-            Text("今天想从哪里开始？", style = NoemaTypography.Display, color = NoemaColors.Ink)
+            Text(stringResource(R.string.ui_where_would_you_like_to_start), style = NoemaTypography.Display, color = NoemaColors.Ink)
             if (onConfigure != null) {
                 NoemaSettingsGroup {
-                    NoemaSettingsRow("只需一步，粘入 API Key 即可开聊", icon = NoemaIcon.Key)
-                    NoemaAction("立即配置模型", onConfigure, NoemaActionVariant.Primary,
+                    NoemaSettingsRow(stringResource(R.string.ui_enter_your_api_key_to_start_chatting), icon = NoemaIcon.Key)
+                    NoemaAction(stringResource(R.string.ui_set_up_a_model), onConfigure, NoemaActionVariant.Primary,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = NoemaSpacing.Medium)
                             .padding(bottom = NoemaSpacing.Medium))
                 }
@@ -329,16 +357,22 @@ private fun ConversationWelcome(
             if (!temporary) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                        WelcomeTile("生成 Word / PPT", NoemaIcon.Document, Modifier.weight(1f)) {
-                            onPrompt("帮我生成一份可编辑的 Word 文档或 PPT。")
+                        if (ShowOfficeWelcome && (model == null || model.supportsTools)) WelcomeTile(labelContext.getString(R.string.label_create_word_or_powerpoint_file), NoemaIcon.Document, Modifier.weight(1f)) {
+                            onPrompt(labelContext.getString(R.string.label_generate_an_editable_word_document_or_powerpoint))
                         }
-                        WelcomeTile("拍图识别分析", NoemaIcon.Camera, Modifier.weight(1f), onPhoto)
+                        if (model?.supportsImages == true) WelcomeTile(labelContext.getString(R.string.label_analyze_a_photo), NoemaIcon.Camera, Modifier.weight(1f), onPhoto)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                        WelcomeTile("查改日程", NoemaIcon.Calendar, Modifier.weight(1f)) {
-                            onPrompt("帮我查询日程，确认后再修改。")
+                        if (model?.supportsTools == true) WelcomeTile(labelContext.getString(R.string.label_manage_calendar), NoemaIcon.Calendar, Modifier.weight(1f)) {
+                            onPrompt(labelContext.getString(R.string.label_check_my_calendar_and_ask_before_changing))
                         }
-                        WelcomeTile("开启无痕临时对话", NoemaIcon.Shield, Modifier.weight(1f), onToggleTemporary)
+                        if (model?.supportsTools != true) WelcomeTile(stringResource(R.string.sys_text_prompt), NoemaIcon.Model, Modifier.weight(1f)) {
+                            onPrompt(labelContext.getString(R.string.sys_text_example))
+                        }
+                        WelcomeTile(labelContext.getString(R.string.label_start_temporary_chat), NoemaIcon.Shield, Modifier.weight(1f), onToggleTemporary)
+                    }
+                    if (ShowDeviceWelcome && model?.supportsTools == true) WelcomeTile(stringResource(R.string.sys_desktop), NoemaIcon.Model, Modifier.fillMaxWidth()) {
+                        onPrompt(labelContext.getString(R.string.sys_device_prompt))
                     }
                 }
             }
@@ -374,17 +408,29 @@ private fun TaskDrawer(
     onOpen: (DeepLinkTarget) -> Unit,
     onRename: (suspend (String, String) -> Boolean)?,
     onDelete: (suspend (String) -> Boolean)?,
+    moreHistory: Boolean,
+    loadMore: () -> Unit,
+    searchHistory: (suspend (String, Int) -> List<ConversationHistoryItem>)?,
+    quickText: QuickTextActions?,
+    onSettings: (() -> Unit)?,
 ) {
+    val labelContext = LocalContext.current
     val query = remember { TextFieldState() }
     val search = query.text.toString().trim()
-    val visibleHistory = if (search.isEmpty()) history else history.filter { it.title.contains(search, ignoreCase = true) }
+    var searchLimit by remember(search) { mutableIntStateOf(32) }
+    val matches = if (search.isNotEmpty() && searchHistory != null) key(search) {
+        androidx.compose.runtime.produceState(emptyList<ConversationHistoryItem>(), searchLimit, history) {
+            value = searchHistory(search.take(256), searchLimit + 1)
+        }.value
+    } else history.filter { it.title.contains(search, ignoreCase = true) }
+    val visibleHistory = if (search.isEmpty()) history else matches.take(searchLimit)
     LazyColumn(contentPadding = PaddingValues(NoemaSpacing.Content)) {
         item {
             BasicTextField(
                 state = query,
                 modifier = Modifier.fillMaxWidth().heightIn(min = NoemaSpacing.TouchTarget)
                     .background(NoemaColors.Canvas, NoemaShapes.Pill)
-                    .semantics { contentDescription = "搜索任务" },
+                    .semantics { contentDescription = labelContext.getString(R.string.label_search_tasks) },
                 textStyle = NoemaTypography.BodySmall.copy(color = NoemaColors.Ink),
                 lineLimits = TextFieldLineLimits.SingleLine,
                 decorator = { inner ->
@@ -394,7 +440,7 @@ private fun TaskDrawer(
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         if (query.text.isEmpty()) {
-                            Text("搜索任务", color = NoemaColors.InkMuted, style = NoemaTypography.BodySmall)
+                            Text(stringResource(R.string.ui_search_tasks), color = NoemaColors.InkMuted, style = NoemaTypography.BodySmall)
                         }
                         inner()
                     }
@@ -403,12 +449,15 @@ private fun TaskDrawer(
         }
         item {
             Spacer(Modifier.size(NoemaSpacing.Small))
-            DrawerAction("新对话", onClick = onNewConversation)
+            dev.noema.design.NoemaSettingsGroup {
+            DrawerAction(stringResource(R.string.ui_new_chat), onClick = onNewConversation)
             FlavorDrawerItems(onOpen)
-            DrawerItem("图像与产物库", DeepLinkTarget.Library, onOpen)
-            DrawerItem("工作区", DeepLinkTarget.Workspaces, onOpen)
-            NoemaSettingsRow("记忆区块", icon = NoemaIcon.Memory, onClick = { onOpen(DeepLinkTarget.MemoryBlocks) })
-            DrawerItem("模型与远程 MCP", DeepLinkTarget.Connections, onOpen)
+            DrawerItem(stringResource(R.string.ui_files_and_images), DeepLinkTarget.Library, onOpen)
+            DrawerItem(stringResource(R.string.ui_workspace), DeepLinkTarget.Workspaces, onOpen)
+            NoemaSettingsRow(stringResource(R.string.ui_memory_blocks), icon = NoemaIcon.Memory, onClick = { onOpen(DeepLinkTarget.MemoryBlocks) })
+            DrawerItem(stringResource(R.string.ui_models_and_remote_mcp), DeepLinkTarget.Connections, onOpen)
+            onSettings?.let { DrawerAction(stringResource(R.string.settings), onClick = it) }
+            }
         }
         if (visibleHistory.isNotEmpty()) {
             item {
@@ -417,7 +466,7 @@ private fun TaskDrawer(
         } else if (search.isNotEmpty() && history.isNotEmpty()) {
             item {
                 Text(
-                    "没有匹配的任务",
+                    stringResource(R.string.ui_no_matching_tasks),
                     Modifier.padding(NoemaSpacing.Medium),
                     style = NoemaTypography.Micro,
                     color = NoemaColors.InkMuted,
@@ -431,9 +480,13 @@ private fun TaskDrawer(
                         onOpen(DeepLinkTarget.Chat(item.conversationId))
                     }
                 }
-                if (onRename != null && onDelete != null) ConversationHistoryActions(item, onRename, onDelete)
+                if (onRename != null && onDelete != null) ConversationHistoryActions(item, onRename, onDelete, quickText)
             }
         }
+        if (search.isNotEmpty() && matches.size > searchLimit) item {
+            DrawerAction(stringResource(R.string.ui_load_more_chats)) { searchLimit += 32 }
+        }
+        if (search.isEmpty() && moreHistory) item { DrawerAction(stringResource(R.string.ui_load_more_chats), onClick = loadMore) }
     }
 }
 
@@ -443,18 +496,9 @@ internal fun DrawerItem(label: String, target: DeepLinkTarget, onOpen: (DeepLink
 
 @Composable
 private fun DrawerAction(label: String, selected: Boolean = false, onClick: () -> Unit) {
-    Text(
-        label,
-        Modifier.fillMaxWidth().heightIn(min = NoemaSpacing.TouchTarget)
-            .clip(NoemaShapes.Control)
-            .background(if (selected) NoemaColors.Canvas else Color.Transparent)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(NoemaSpacing.Medium),
-        style = NoemaTypography.BodySmall,
-        color = NoemaColors.Ink,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-    )
+    NoemaSettingsRow(label, onClick = onClick, trailing = {
+        if (selected) dev.noema.design.StatusPill(stringResource(R.string.option_selected), dev.noema.design.StatusTone.Active)
+    })
 }
 
 @Composable
@@ -468,6 +512,7 @@ internal fun DestinationScreen(title: String, onBack: () -> Unit, emptyText: Str
 
 @Composable
 internal fun DestinationPage(title: String, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    val labelContext = androidx.compose.ui.platform.LocalContext.current
     Column(
         Modifier.fillMaxSize().background(NoemaColors.Surface).windowInsetsPadding(WindowInsets.safeDrawing),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -477,7 +522,7 @@ internal fun DestinationPage(title: String, onBack: () -> Unit, content: @Compos
                 Modifier.fillMaxWidth().heightIn(min = NoemaSpacing.SettingsRow).padding(horizontal = NoemaSpacing.Small),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = "返回" }) {
+                IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = labelContext.getString(R.string.detail_back) }) {
                     IconGlyph(NoemaIcon.ArrowBack)
                 }
                 Text(

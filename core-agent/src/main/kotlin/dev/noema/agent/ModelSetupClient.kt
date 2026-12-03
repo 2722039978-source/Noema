@@ -46,8 +46,8 @@ sealed interface ModelListResult {
 }
 
 /** User-initiated settings operations. No conversation data or tool schemas enter these calls. */
-class ModelSetupClient internal constructor(private val baseClient: OkHttpClient?) {
-    constructor() : this(null)
+class ModelSetupClient internal constructor(private val baseClient: OkHttpClient?, private val labels: ModelSetupLabels = DefaultSetupLabels) {
+    constructor(labels: ModelSetupLabels = DefaultSetupLabels) : this(null, labels)
 
     private val transport = HttpsTransport(baseClient)
 
@@ -58,21 +58,21 @@ class ModelSetupClient internal constructor(private val baseClient: OkHttpClient
         canSend: () -> Boolean,
     ): ModelProbeResult {
         val profile = capabilities.profile
-        val url = destination.modelListUrl(profile) ?: return ModelProbeResult.Failed(invalidAddress)
-        if (!credential.secret.isWireCredential()) return ModelProbeResult.Failed(invalidKey)
-        if (!canSend() || !credential.isCurrent()) return ModelProbeResult.Failed(staleSettings)
+        val url = destination.modelListUrl(profile) ?: return ModelProbeResult.Failed(labels.text(SetupMessage.InvalidAddress))
+        if (!credential.secret.isWireCredential()) return ModelProbeResult.Failed(labels.text(SetupMessage.InvalidKey))
+        if (!canSend() || !credential.isCurrent()) return ModelProbeResult.Failed(labels.text(SetupMessage.Stale))
 
         val started = System.nanoTime()
         return withTimeoutOrNull(SETUP_TIMEOUT_MS) {
             val catalog = readCatalog(url, profile, credential, canSend)
-            if (!canSend() || !credential.isCurrent()) return@withTimeoutOrNull ModelProbeResult.Failed(staleSettings)
+            if (!canSend() || !credential.isCurrent()) return@withTimeoutOrNull ModelProbeResult.Failed(labels.text(SetupMessage.Stale))
             when (catalog) {
                 is ModelCatalog.Available -> if (profile.modelId in catalog.ids) {
                     ModelProbeResult.Connected(elapsedMs(started))
                 } else {
                     val id = profile.modelId.takeIf { it.isDisplayableModelId() && !it.contains(credential.secret, ignoreCase = true) }
-                    val label = id?.let { "模型 ID「$it」" } ?: "所选模型 ID"
-                    ModelProbeResult.Failed("服务商可用模型列表中没有$label（HTTP ${catalog.status}）")
+                    ModelProbeResult.Failed(if (id == null) labels.text(SetupMessage.MissingModel, catalog.status)
+                        else labels.text(SetupMessage.MissingNamedModel, id, catalog.status))
                 }
                 is ModelCatalog.Failed -> if (catalog.unsupported && !destination.allowsOfficial(profile)) {
                     probeWithGeneration(capabilities, destination, credential, canSend, started)
@@ -80,7 +80,7 @@ class ModelSetupClient internal constructor(private val baseClient: OkHttpClient
                     ModelProbeResult.Failed(catalog.message)
                 }
             }
-        } ?: ModelProbeResult.Failed("TimeoutCancellationException · 测试连接超时，请检查网络和服务地址")
+        } ?: ModelProbeResult.Failed(labels.text(SetupMessage.ProbeTimeout))
     }
 
     suspend fun listModels(
@@ -89,22 +89,22 @@ class ModelSetupClient internal constructor(private val baseClient: OkHttpClient
         credential: ModelCredential,
         canSend: () -> Boolean,
     ): ModelListResult {
-        val url = destination.modelListUrl(profile) ?: return ModelListResult.Failed(invalidAddress)
-        if (!credential.secret.isWireCredential()) return ModelListResult.Failed(invalidKey)
+        val url = destination.modelListUrl(profile) ?: return ModelListResult.Failed(labels.text(SetupMessage.InvalidAddress))
+        if (!credential.secret.isWireCredential()) return ModelListResult.Failed(labels.text(SetupMessage.InvalidKey))
         return withTimeoutOrNull(SETUP_TIMEOUT_MS) {
             val catalog = readCatalog(url, profile, credential, canSend)
-            if (!canSend() || !credential.isCurrent()) return@withTimeoutOrNull ModelListResult.Failed(staleSettings)
+            if (!canSend() || !credential.isCurrent()) return@withTimeoutOrNull ModelListResult.Failed(labels.text(SetupMessage.Stale))
             when (catalog) {
                 is ModelCatalog.Available -> {
                     val ids = catalog.ids.asSequence().filter {
                         it.isDisplayableModelId() && !it.contains(credential.secret, ignoreCase = true)
                     }.distinct().take(MAX_MODELS).toList()
-                    if (ids.isEmpty()) ModelListResult.Failed("服务商未返回可用模型（HTTP ${catalog.status}）")
+                    if (ids.isEmpty()) ModelListResult.Failed(labels.text(SetupMessage.NoModels, catalog.status))
                     else ModelListResult.Loaded(ids)
                 }
                 is ModelCatalog.Failed -> ModelListResult.Failed(catalog.message)
             }
-        } ?: ModelListResult.Failed("TimeoutCancellationException · 获取模型列表超时，请检查网络和服务地址")
+        } ?: ModelListResult.Failed(labels.text(SetupMessage.ListTimeout))
     }
 
     private suspend fun readCatalog(
@@ -112,11 +112,31 @@ class ModelSetupClient internal constructor(private val baseClient: OkHttpClient
         profile: ModelProfile,
         credential: ModelCredential,
         canSend: () -> Boolean,
+    ): ModelCatalog {
+        val ids = linkedSetOf<String>()
+        val tokens = mutableSetOf<String>()
+        var pageUrl = url
+        while (true) {
+            val page = readCatalogPage(pageUrl, profile, credential, canSend)
+            if (page !is ModelCatalog.Available) return page
+            ids += page.ids
+            val token = page.nextPage ?: return ModelCatalog.Available(page.status, ids.toList())
+            if (tokens.size >= 128 || token.length > 2048 || !tokens.add(token) || ids.size > 32_768)
+                return ModelCatalog.Failed(labels.text(SetupMessage.Pagination))
+            pageUrl = url.newBuilder().setQueryParameter("pageToken", token).build()
+        }
+    }
+
+    private suspend fun readCatalogPage(
+        url: HttpUrl,
+        profile: ModelProfile,
+        credential: ModelCredential,
+        canSend: () -> Boolean,
     ): ModelCatalog = try {
         coroutineScope {
             val request = Request.Builder().url(url).header("Accept", "application/json")
-                .header("Cache-Control", "no-store").modelAuthentication(profile.protocol, credential.secret).get().build()
-            val call = transport.newCall(request, Interceptor { chain ->
+                .header("Cache-Control", "no-store").modelAuthentication(profile, credential.secret).get().build()
+            val call = transport.catalogCall(request, profile, Interceptor { chain ->
                 if (!canSend() || !credential.isCurrent()) throw IOException("Model catalog request no longer authorized")
                 val response = chain.proceed(chain.request())
                 // OkHttp may replay a 503 with Retry-After: 0 even when connection retries are disabled.
@@ -126,7 +146,7 @@ class ModelSetupClient internal constructor(private val baseClient: OkHttpClient
                 try { awaitCancellation() } finally { call.cancel() }
             }
             try {
-                if (!canSend() || !credential.isCurrent()) return@coroutineScope ModelCatalog.Failed(staleSettings)
+                if (!canSend() || !credential.isCurrent()) return@coroutineScope ModelCatalog.Failed(labels.text(SetupMessage.Stale))
                 call.awaitResponse().use { response ->
                     withContext(Dispatchers.IO) { response.catalog(profile, credential.secret) }
                 }
@@ -136,16 +156,16 @@ class ModelSetupClient internal constructor(private val baseClient: OkHttpClient
         }
     } catch (failure: IOException) {
         currentCoroutineContext().ensureActive()
-        ModelCatalog.Failed(modelSetupFailureMessage(failure))
+        ModelCatalog.Failed(modelSetupFailureMessage(failure, labels))
     }
 
     private fun Response.catalog(profile: ModelProfile, secret: String): ModelCatalog {
         if (!isSuccessful) {
             val failure = requireNotNull(modelFailure(profile, secret).http)
-            return ModelCatalog.Failed(failure.setupMessage(), failure.catalogUnsupported)
+            return ModelCatalog.Failed(failure.setupMessage(labels), failure.catalogUnsupported)
         }
         val bytes = peekBody(MAX_LIST_BYTES + 1).bytes()
-        if (bytes.size > MAX_LIST_BYTES) return ModelCatalog.Failed("模型列表超过可读取的大小（HTTP $code）")
+        if (bytes.size > MAX_LIST_BYTES) return ModelCatalog.Failed(labels.text(SetupMessage.CatalogLimit, code))
         val response = try {
             parseWireJsonObject(bytes.decodeToString(throwOnInvalidSequence = true))
         } catch (_: WireJsonException) {
@@ -154,16 +174,18 @@ class ModelSetupClient internal constructor(private val baseClient: OkHttpClient
             null
         }
         if (response?.get("error")?.let { it != JsonNull } == true) {
-            return ModelCatalog.Failed("服务商返回了模型列表错误（HTTP $code）")
+            return ModelCatalog.Failed(labels.text(SetupMessage.CatalogError, code))
         }
-        val data = response?.get("data") as? JsonArray
+        val gemini = profile.protocol == LlmProtocol.GeminiGenerateContent
+        val data = response?.get(if (gemini) "models" else "data") as? JsonArray
         val ids = data?.mapNotNull { entry ->
-            ((entry as? JsonObject)?.get("id") as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+            ((entry as? JsonObject)?.get(if (gemini) "name" else "id") as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content?.let { if (gemini) it.removePrefix("models/") else it }
         }
         return if (ids == null || (ids.isEmpty() && !data.isNullOrEmpty())) {
-            ModelCatalog.Failed("服务商未返回兼容的模型列表，可手动输入模型 ID（HTTP $code）", unsupported = true)
+            ModelCatalog.Failed(labels.text(SetupMessage.CatalogUnsupported, code), unsupported = true)
         } else {
-            ModelCatalog.Available(code, ids)
+            val next = if (gemini) (response["nextPageToken"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() } else null
+            ModelCatalog.Available(code, ids, next)
         }
     }
 
@@ -190,26 +212,26 @@ class ModelSetupClient internal constructor(private val baseClient: OkHttpClient
         val digest = withContext(Dispatchers.IO) { encoder.bodyDigest(draft) }
         val requestPermission = modelEgressPermission(scope, profile, id, draft.requiredSourceRefs, digest, 0L)
         val grant = permission.evaluate(requestPermission, null) as? PermissionDecision.Allow
-            ?: return ModelProbeResult.Failed(staleSettings)
+            ?: return ModelProbeResult.Failed(labels.text(SetupMessage.Stale))
         val request = draft.withGrant(EgressGrantRef(grant.grant.id, id, profile.endpoint, draft.requiredSourceRefs, digest))
         val credentials = object : ModelCredentialProvider {
             override suspend fun keyFor(profile: ModelProfile): String? = credentialFor(profile)?.secret
             override suspend fun credentialFor(profile: ModelProfile): ModelCredential? = credential.takeIf { profile == request.profile }
         }
         val client = OkHttpLlmProviderClient(profile.protocol, encoder, permission, credentials, destination, baseClient,
-            setupDiagnostics = true)
+            setupDiagnostics = true, setupLabels = labels)
         val event = client.stream(request).first {
             it is LlmStreamEvent.Completed || it is LlmStreamEvent.Failed || it is LlmStreamEvent.TextDelta && it.text.isNotBlank()
         }
-        if (!canSend() || !credential.isCurrent()) return ModelProbeResult.Failed(staleSettings)
+        if (!canSend() || !credential.isCurrent()) return ModelProbeResult.Failed(labels.text(SetupMessage.Stale))
         return when (event) {
-            is LlmStreamEvent.Failed -> ModelProbeResult.Failed(event.http?.setupMessage() ?: event.diagnostic ?: event.userMessage())
+            is LlmStreamEvent.Failed -> ModelProbeResult.Failed(event.http?.setupMessage(labels) ?: event.diagnostic ?: labels.text(event.reason.setupKey))
             else -> ModelProbeResult.Connected(elapsedMs(started))
         }
     }
 
     private sealed interface ModelCatalog {
-        data class Available(val status: Int, val ids: List<String>) : ModelCatalog
+        data class Available(val status: Int, val ids: List<String>, val nextPage: String? = null) : ModelCatalog
         data class Failed(val message: String, val unsupported: Boolean = false) : ModelCatalog
     }
 
@@ -219,28 +241,29 @@ class ModelSetupClient internal constructor(private val baseClient: OkHttpClient
         const val REASONING_PROBE_OUTPUT_BUDGET = 512
         const val MAX_LIST_BYTES = 512 * 1024L
         const val MAX_MODELS = 512
-        const val invalidAddress = "请输入有效的 HTTPS API 地址并核对所选协议"
-        const val invalidKey = "请输入可用于该地址的 API Key"
-        const val staleSettings = "模型配置或 API Key 已失效，请重新打开配置后重试"
     }
 }
 
 private fun elapsedMs(started: Long): Long = (System.nanoTime() - started) / 1_000_000
 
 /** Exception type and local diagnosis only. Exception messages may contain headers or provider input. */
-fun modelSetupFailureMessage(failure: Exception): String {
+fun modelSetupFailureMessage(failure: Exception, labels: ModelSetupLabels = DefaultSetupLabels): String {
     if (failure is CancellationException) throw failure
-    val detail = (failure as? IOException)?.httpsConnectionFailure()?.userMessage ?: when (failure) {
-        is UnknownHostException -> "无法解析服务商域名，请检查 DNS 和服务地址"
-        is SocketTimeoutException -> "连接或读取响应超时"
-        is NoRouteToHostException -> "系统网络无法到达服务商地址"
-        is ConnectException -> "无法建立到服务商的连接，请检查目标端口和网络"
-        is EOFException -> "服务商在响应完成前关闭了连接"
-        is ProtocolException -> "服务商返回了无效的 HTTP 响应"
-        is InterruptedIOException -> "读取服务商响应时连接中断"
-        is IOException -> "服务商连接或响应读取失败"
-        is IllegalArgumentException -> "模型配置或请求参数无效"
-        else -> "无法完成模型操作"
+    val detail = when ((failure as? IOException)?.httpsConnectionFailure()) {
+        HttpsConnectionFailure.Tls -> SetupMessage.Tls
+        HttpsConnectionFailure.ProxyAuthentication -> SetupMessage.Proxy
+        null -> when (failure) {
+            is UnknownHostException -> SetupMessage.Dns
+            is SocketTimeoutException -> SetupMessage.Timeout
+            is NoRouteToHostException -> SetupMessage.Route
+            is ConnectException -> SetupMessage.Connect
+            is EOFException -> SetupMessage.Eof
+            is ProtocolException -> SetupMessage.Protocol
+            is InterruptedIOException -> SetupMessage.Interrupted
+            is IOException -> SetupMessage.Io
+            is IllegalArgumentException -> SetupMessage.Request
+            else -> SetupMessage.Other
+        }
     }
-    return "${failure.javaClass.simpleName.ifEmpty { failure.javaClass.name }} · $detail"
+    return "${failure.javaClass.simpleName.ifEmpty { failure.javaClass.name }} · ${labels.text(detail)}"
 }

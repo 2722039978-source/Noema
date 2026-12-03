@@ -1,5 +1,7 @@
 package dev.noema.app
 
+import androidx.compose.ui.res.stringResource
+
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -13,10 +15,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import dev.noema.agent.ReasoningEffort
-import dev.noema.design.NoemaTheme
 
 /** Opens ordinary model settings without passing any temporary conversation ID or message. */
 class ModelSettingsActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: android.content.Context) = super.attachBaseContext(newBase.inAppLocale())
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -27,14 +30,14 @@ class ModelSettingsActivity : ComponentActivity() {
             var profile by remember { mutableStateOf(initial) }
             val back: () -> Unit = { if (initial == null && profile != null) profile = null else finish() }
             val activated: (Long?) -> Unit = { elapsed ->
-                if (elapsed != null) Toast.makeText(this, "连接成功 · $elapsed ms", Toast.LENGTH_SHORT).show()
+                if (elapsed != null) Toast.makeText(this, getString(R.string.detail_connected_ms, elapsed), Toast.LENGTH_SHORT).show()
                 finish()
             }
-            NoemaTheme {
+            ApplicationTheme {
                 BackHandler(onBack = back)
                 val current = profile
                 if (current == null) {
-                    SettingsPage("模型设置", back) {
+                    SettingsPage(stringResource(R.string.ui_model_settings), back) {
                         ModelSettingsContent(app.models, app.credentials, onActivated = activated, onOpenModel = { profile = it })
                     }
                 } else {

@@ -18,9 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -34,23 +32,35 @@ class NoemaApplication : Application() {
     }
 
     private val applicationScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
-    private val database by lazy { NoemaDatabase.open(this) }
-    internal val memoryBlocks by lazy { RoomMemoryBlockStore(database) }
+    internal val database by lazy { NoemaDatabase.open(this) }
+    internal val memoryBlocks by lazy { RoomMemoryBlockStore(database, displayResources = { inAppLocale().resources }) }
     internal val workspaceAuthorization by lazy {
-        WorkspaceTurnAuthorization(getSharedPreferences("noema-managed-bindings", MODE_PRIVATE))
+        WorkspaceTurnAuthorization(database.bindingDao(), getSharedPreferences("noema-managed-bindings", MODE_PRIVATE))
     }
     internal val workspaces by lazy {
-        AndroidWorkspaceStore(this, database).also { store ->
+        AndroidWorkspaceStore(this, database, displayContext = ::inAppLocale).also { store ->
             applicationScope.launch {
                 store.ensureDefaultManaged()
                 store.recoverInterruptedWorkspaceOperations()
+                dev.noema.storage.StorageGc(database).collect()
             }
         }
     }
     internal val persistentSessions by lazy { RoomPersistentSessionStore(database, workspaces) }
     internal val credentials by lazy { AndroidCredentialStore(this) }
-    internal val artifacts by lazy { PersistentArtifactRepository(this, database, ::verifyDeliveredFormat) }
-    internal val calendar by lazy { AndroidCalendarPort(this) }
+    internal val searchSettings by lazy { SearchSettings(this) }
+    internal val artifacts by lazy {
+        PersistentArtifactRepository(this, database) { mime, bytes ->
+            if (mime == "application/pdf") {
+                try {
+                    withPdfRenderer(cacheDir, bytes) { pdf -> pdf.pageCount > 0 }
+                } catch (_: java.io.IOException) { false }
+                catch (_: IllegalArgumentException) { false }
+                catch (_: SecurityException) { false }
+            } else verifyDeliveredFormat(mime, bytes)
+        }
+    }
+    internal val calendar by lazy { AndroidCalendarPort(this, ::inAppLocale) }
     internal lateinit var taskForeground: TaskForegroundHost
         private set
     internal val flavorHost by lazy { AppFlavorHost(this, applicationScope) }
@@ -59,28 +69,33 @@ class NoemaApplication : Application() {
         ModelProfileStore(database.modelProfileDao()) { modelSettingsGeneration.update { it + 1 } }
     }
     internal val mcp by lazy {
-        RemoteMcpRuntime(database.mcpServerDao(), credentials, skills, McpResultCards(artifacts), applicationScope)
+        val strings = ToolStrings { id, args -> inAppLocale().getString(id, *args) }
+        RemoteMcpRuntime(database.mcpServerDao(), credentials, skills, McpResultCards(artifacts, strings), applicationScope, strings)
     }
     internal val skills by lazy {
-        AppSkillRuntime().also { registry ->
+        AppSkillRuntime { inAppLocale().resources }.also { registry ->
             registry.installWorkspace(workspaces, artifacts)
+            registry.installWeb(artifacts, credentials, searchSettings)
+            registry.installArtifactRead(artifacts)
             registry.installOffice(artifacts)
+            registry.installPdf(this)
             registry.installDevice(this)
-            registry.installMemory(memoryBlocks, artifacts)
+            registry.installMemory(memoryBlocks)
             registry.installVisionOcr(artifacts)
             flavorHost.installSkills(registry)
         }
     }
     internal val conversations by lazy {
-        ConversationRuntime(temporary = false, persistentStore = persistentSessions, localTools = skills,
-            foreground = taskForeground, workspaceRoot = workspaces::root,
+        mcp.monitorEnabled()
+        ConversationRuntime(temporary = false, chatLabel = { inAppLocale().getString(it) }, persistentStore = persistentSessions, localTools = skills,
+            pdfPages = { pdfPageCount(this, it) }, foreground = taskForeground, workspaceRoot = workspaces::root,
             workspaceSession = { turn, root, current -> workspaces.access(turn, setOf(root.workspaceId), root, current) },
             workspaceAuthorization = workspaceAuthorization, readMemory = memoryBlocks::enabled,
             verifyWorkspaceSource = workspaces::verifiesSource,
             describeWorkspaceFile = workspaces::describeFile,
             onVisibleTurnRegistered = { page, turn, profile -> flavorHost.bindVisibleTurn(page, turn, profile) },
             ownsInteractiveTurn = flavorHost::ownsInteractiveTurn,
-            onConversationRemoved = flavorHost::abandonConversation,
+            onConversationRemoved = { id -> calendar.forgetConversation(id); flavorHost.abandonConversation(id) },
         ).also { runtime ->
             runtime.followModels(models.profiles.combine(modelSettingsGeneration) { rows, _ ->
                 rows.mapNotNull { row ->
@@ -88,7 +103,7 @@ class NoemaApplication : Application() {
                         ConfiguredConversationModel(row.title, row.selected, it)
                     }
                 }
-            }.catch { emit(emptyList()) })
+            })
         }
     }
 
@@ -100,8 +115,8 @@ class NoemaApplication : Application() {
 
     internal fun privateConversation(): ConversationRuntime {
         val profiles = ReadOnlyModelProfiles(this)
-        return ConversationRuntime(temporary = true, foreground = taskForeground).also { runtime ->
-            runtime.followModels(modelSettingsGeneration.map {
+        return ConversationRuntime(temporary = true, chatLabel = { inAppLocale().getString(it) }, foreground = taskForeground, pdfPages = { pdfPageCount(this, it) }).also { runtime ->
+            runtime.followModels(modelSettingsGeneration) {
                 profiles.enabled().mapNotNull { row ->
                     row.toConnection(credentials) { profile ->
                         val current = profiles.findEnabled(profile.profileId)
@@ -109,7 +124,7 @@ class NoemaApplication : Application() {
                             (ModelDestinationPolicy().allowsOfficial(profile) || current.hasTemporaryApproval(profile))
                     }?.takeIf { hasModelKey(it) }?.let { ConfiguredConversationModel(row.title, row.selected, it) }
                 }
-            }.catch { emit(emptyList()) })
+            }
         }
     }
 

@@ -32,12 +32,18 @@ object OfficeEngine {
                 OfficeFormat.Xlsx -> createWorkbook(pkg, args.pages)
             }
         }
-        return output.toByteArray().also { check(verify(args.format, it).pages == args.pages) }
+        return output.toByteArray().also {
+            val expected = args.pages.map { page -> page.copy(cellTypes = emptyList(), cellStyles = emptyList(), paragraphs = page.paragraphs.sortedBy { p -> p.row }) }
+            check(verify(args.format, it).pages == expected)
+        }
     }
 
     @Synchronized
-    fun verify(format: OfficeFormat, bytes: ByteArray): OfficePreview = withPackage(bytes) { pkg ->
+    fun verify(format: OfficeFormat, bytes: ByteArray): OfficePreview = readPreview(format, bytes)
+
+    private fun readPreview(format: OfficeFormat, bytes: ByteArray, checkContent: (PackagePart) -> Unit = {}): OfficePreview = withPackage(bytes) { pkg ->
         val primary = primaryPart(pkg, format)
+        checkContent(primary)
         val pages = when (format) {
             OfficeFormat.Pptx -> presentationPages(primary)
             OfficeFormat.Docx -> documentPages(primary)
@@ -47,38 +53,83 @@ object OfficeEngine {
         OfficePreview(format, pages)
     }
 
-    /** Changes the first title in a presentation or Word document, or the first workbook cell. */
+    /** Replaces a section title, a uniquely matched body passage, or an existing workbook cell. */
     @Synchronized
-    fun edit(format: OfficeFormat, bytes: ByteArray, replacement: String): ByteArray {
+    fun edit(format: OfficeFormat, bytes: ByteArray, replacement: String, section: Int = 1, cellRef: String? = null,
+             oldText: String? = null): ByteArray {
+        require(section in 1..MAX_PAGES && (cellRef == null || format == OfficeFormat.Xlsx))
+        require(oldText == null || (format != OfficeFormat.Xlsx && oldText.isNotEmpty() && oldText.length <= 512))
         require(replacement.length <= 512)
         xmlText(replacement)
+        var expectedText: List<String>? = null
         val result = withPackage(bytes) { pkg ->
             val primary = primaryPart(pkg, format)
             when (format) {
                 OfficeFormat.Pptx -> {
-                    val slide = presentationSlides(primary).first()
+                    val slide = presentationSlides(primary).getOrNull(section - 1) ?: throw IllegalArgumentException("Slide not found")
                     val typed = slide.read { SldDocument.Factory.parse(it, options()) }
                     val tree = typed.element().child(PML, "cSld").child(PML, "spTree")
-                    tree.presentationTextShapes().presentationTitle().replaceTextRuns(DRAW, replacement)
+                    val shapes = tree.presentationTextShapes()
+                    val title = shapes.presentationTitle()
+                    if (oldText == null) title.replaceTextRuns(DRAW, replacement) else {
+                        val paragraphs = shapes.filter { it !== title }.flatMap { it.descendants(DRAW, "p") } +
+                            tree.children(PML, "graphicFrame").flatMap { it.descendants(DRAW, "tbl") }.flatMap { it.descendants(DRAW, "p") }
+                        replacePassage(paragraphs, DRAW, oldText, replacement)
+                        expectedText = typed.element().descendants(DRAW, "t").map { it.text() }
+                    }
                     slide.write(typed)
                 }
                 OfficeFormat.Docx -> {
                     val typed = primary.read { DocumentDocument.Factory.parse(it, options()) }
-                    typed.element().child(WORD, "body").children(WORD, "p").first()
-                        .replaceTextRuns(WORD, replacement)
+                    val blocks = typed.element().child(WORD, "body").children()
+                    val paragraphs = blocks.filter { it.namespaceURI == WORD && it.localName == "p" }
+                    val headings = paragraphs.filterIndexed { index, para -> index == 0 ||
+                        para.descendants(WORD, "pStyle").firstOrNull()?.getAttributeNS(WORD, "val") == "Heading1" }
+                    val heading = requireNotNull(headings.getOrNull(section - 1))
+                    if (oldText == null) heading.replaceTextRuns(WORD, replacement) else {
+                        val start = blocks.indexOf(heading) + 1
+                        val end = headings.getOrNull(section)?.let { blocks.indexOf(it) } ?: blocks.size
+                        val body = blocks.subList(start, end).flatMap {
+                            if (it.namespaceURI == WORD && it.localName == "p") listOf(it) else it.descendants(WORD, "p")
+                        }
+                        replacePassage(body, WORD, oldText, replacement)
+                        expectedText = typed.element().descendants(WORD, "t").map { it.text() }
+                    }
                     primary.write(typed)
                 }
                 OfficeFormat.Xlsx -> {
-                    val sheet = workbookSheets(primary).first().second
+                    val sheet = requireNotNull(workbookSheets(primary).getOrNull(section - 1)).second
                     val typed = sheet.read { WorksheetDocument.Factory.parse(it, options()) }
-                    typed.element().child(SHEET, "sheetData").children(SHEET, "row").first().children(SHEET, "c").first()
-                        .child(SHEET, "is").child(SHEET, "t").replaceText(replacement)
+                    val cells = typed.element().child(SHEET, "sheetData").descendants(SHEET, "c")
+                    val cell = requireNotNull(if (cellRef == null) cells.firstOrNull() else cells.singleOrNull { it.getAttribute("r").equals(cellRef, ignoreCase = true) })
+                    val doc = cell.ownerDocument
+                    val inline = doc.createElementNS(SHEET, "is")
+                    val text = doc.createElementNS(SHEET, "t").apply {
+                        setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve")
+                        appendChild(doc.createTextNode(replacement))
+                    }
+                    cell.children().filter { it.localName in setOf("f", "v", "is") }.forEach { cell.removeChild(it) }
+                    inline.appendChild(text)
+                    cell.insertBefore(inline, cell.firstChild)
+                    cell.setAttribute("t", "inlineStr")
                     sheet.write(typed)
+                    for (chain in primary.getRelationshipsByType("$REL/calcChain").toList()) {
+                        val part = primary.getRelatedPart(chain)
+                        require(part.contentType == "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml")
+                        primary.removeRelationship(chain.id)
+                        pkg.removePart(part.partName)
+                    }
                 }
             }
             ByteArrayOutputStream().also { pkg.save(it) }.toByteArray()
         }
-        verify(format, result)
+        readPreview(format, result) { primary ->
+            expectedText?.let { expected ->
+                val reopened = if (format == OfficeFormat.Pptx) presentationSlides(primary)[section - 1] else primary
+                val namespace = if (format == OfficeFormat.Pptx) DRAW else WORD
+                check(reopened.rootXml().descendants(namespace, "t").map { it.text() } == expected)
+            }
+        }
         return result
     }
 
@@ -95,6 +146,13 @@ object OfficeEngine {
         master.write(SldMasterDocument.Factory.parse(presentationMaster(palette), options()))
         layout.write(SldLayoutDocument.Factory.parse(presentationLayout(), options()))
         theme.outputStream.use { it.write(presentationTheme(palette).encodeToByteArray()) }
+        val notesTemplate = if (pages.any { it.notes != null }) {
+            pkg.part("/ppt/notesMasters/notesMaster1.xml", "$OPEN_XML.presentationml.notesMaster+xml").also {
+                it.attach(theme, "theme", "rId1")
+                main.attach(it, "notesMaster", "rIdNotesMaster")
+                it.xml(notesMaster)
+            }
+        } else null
 
         val ids = buildString {
             for ((index, page) in pages.withIndex()) {
@@ -103,12 +161,26 @@ object OfficeEngine {
                 val relation = "rId${index + 2}"
                 main.attach(slide, "slide", relation)
                 append("<p:sldId id=\"${256 + index}\" r:id=\"$relation\"/>")
-                slide.write(SldDocument.Factory.parse(presentationSlide(page, index, palette), options()))
+                val picture = page.image?.let(OfficePng::decode)
+                if (picture != null) {
+                    val media = pkg.part("/ppt/media/image${index + 1}.png", "image/png")
+                    media.outputStream.use { it.write(picture.bytes) }
+                    slide.attach(media, "image", "rIdImage")
+                }
+                page.notes?.let { text ->
+                    val notes = pkg.part("/ppt/notesSlides/notesSlide${index + 1}.xml", "$OPEN_XML.presentationml.notesSlide+xml")
+                    notes.attach(requireNotNull(notesTemplate), "notesMaster", "rId1")
+                    notes.attach(slide, "slide", "rId2")
+                    slide.attach(notes, "notesSlide", "rIdNotes")
+                    notes.xml(notesSlide(text))
+                }
+                slide.write(SldDocument.Factory.parse(presentationSlide(page, index, palette, picture), options()))
             }
         }
+        val notesId = if (notesTemplate == null) "" else """<p:notesMasterIdLst><p:notesMasterId r:id="rIdNotesMaster"/></p:notesMasterIdLst>"""
         val xml = """<p:presentation xmlns:p="$PML" xmlns:r="$REL">
             <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
-            <p:sldIdLst>$ids</p:sldIdLst><p:sldSz cx="${SLIDE_WIDTH * EMU}" cy="${SLIDE_HEIGHT * EMU}" type="screen16x9"/>
+            $notesId<p:sldIdLst>$ids</p:sldIdLst><p:sldSz cx="${SLIDE_WIDTH * EMU}" cy="${SLIDE_HEIGHT * EMU}" type="screen16x9"/>
             <p:notesSz cx="6858000" cy="9144000"/></p:presentation>"""
         main.write(PresentationDocument.Factory.parse(xml, options()))
     }
@@ -119,8 +191,16 @@ object OfficeEngine {
         val styles = pkg.part("/word/styles.xml", "$OPEN_XML.wordprocessingml.styles+xml")
         part.attach(styles, "styles", "rId1")
         styles.outputStream.use { it.write(wordStyles(palette).encodeToByteArray()) }
+        val footer = pkg.part("/word/footer1.xml", "$OPEN_XML.wordprocessingml.footer+xml")
+        footer.xml(wordFooter)
+        part.attach(footer, "footer", "rIdFooter")
+        if (pages.any { p -> p.paragraphs.any { it.list != null } }) {
+            val numbering = pkg.part("/word/numbering.xml", "$OPEN_XML.wordprocessingml.numbering+xml")
+            numbering.xml(wordNumbering())
+            part.attach(numbering, "numbering", "rIdNumbering")
+        }
         val document = buildString {
-            append("<w:document xmlns:w=\"$WORD\"><w:body>")
+            append("""<w:document xmlns:w="$WORD" xmlns:r="$REL"><w:body>""")
             for ((index, page) in pages.withIndex()) {
                 if (index != 0) append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>")
                 append(wordHeading(page.title, palette))
@@ -131,17 +211,19 @@ object OfficeEngine {
                     append(wordTable(table, palette))
                     table.clear()
                 }
-                for (row in page.rows) {
+                val formats = page.paragraphs.associateBy { it.row }
+                for ((rowIndex, row) in page.rows.withIndex()) {
                     if (row.size == 1) {
                         flushTable()
-                        append(wordParagraph(row.single()))
+                        val format = formats[rowIndex + 1]
+                        append(if (format == null) wordParagraph(row.single()) else styledParagraph(row.single(), format))
                     } else {
                         table += row
                     }
                 }
                 flushTable()
             }
-            append("<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/>")
+            append("""<w:sectPr><w:footerReference w:type="default" r:id="rIdFooter"/><w:pgSz w:w="11906" w:h="16838"/>""")
             append("<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>")
             append("</w:sectPr></w:body></w:document>")
         }
@@ -151,19 +233,25 @@ object OfficeEngine {
     private fun createWorkbook(pkg: OPCPackage, pages: List<OfficePage>) {
         val book = pkg.part("/xl/workbook.xml", workbookType)
         pkg.attachMain(book)
+        val styles = pkg.part("/xl/styles.xml", "$OPEN_XML.spreadsheetml.styles+xml")
+        styles.xml(excelStyles)
+        book.attach(styles, "styles", "rIdStyles")
         val sheets = buildString {
             for ((index, page) in pages.withIndex()) {
                 val number = index + 1
                 val sheet = pkg.part("/xl/worksheets/sheet$number.xml", "$OPEN_XML.spreadsheetml.worksheet+xml")
                 book.attach(sheet, "worksheet", "rId$number")
                 append("<sheet name=\"${xmlText(page.title)}\" sheetId=\"$number\" r:id=\"rId$number\"/>")
+                val types = page.cellTypes.associate { (it.row to it.column) to it.type }
+                val cellStyles = page.cellStyles.associate { (it.row to it.column) to it.style }
                 val grid = buildString {
                     for ((rowIndex, row) in page.rows.withIndex()) {
                         val rowNumber = rowIndex + 1
                         append("<row r=\"$rowNumber\">")
                         for ((column, value) in row.withIndex()) {
                             val cell = "${'A' + column}$rowNumber"
-                            append("<c r=\"$cell\" t=\"inlineStr\"><is><t xml:space=\"preserve\">${xmlText(value)}</t></is></c>")
+                            val position = rowNumber to (column + 1)
+                            append(spreadsheetCell(cell, value, types[position], cellStyles[position]))
                         }
                         append("</row>")
                     }
@@ -213,15 +301,51 @@ object OfficeEngine {
             }
         }
         val layout = content.getAttribute("name").substringAfter(LAYOUT_NAME_PREFIX, "")
-        OfficePage(title.drawingText(), rows, SlideLayout.entries.firstOrNull { layout == it.wireName }, subtitle?.drawingText())
+        val picture = tree.children(PML, "pic").singleOrNull { it.presentationShapeName("nvPicPr") == "Noema picture" }?.let {
+            val alt = it.child(PML, "nvPicPr").child(PML, "cNvPr").getAttribute("descr")
+            val id = it.child(PML, "blipFill").child(DRAW, "blip").getAttributeNS(REL, "embed")
+            val image = slide.related(id, "image", "image/png").read { stream -> stream.readBytes() }
+            require(image.size <= 1_048_576)
+            OfficePng.read(image)
+            SlideImage(java.util.Base64.getEncoder().encodeToString(image), alt)
+        }
+        val notes = slide.getRelationshipsByType("$REL/notesSlide").singleOrNull()?.let {
+            val notePart = slide.related(it.id, "notesSlide", "$OPEN_XML.presentationml.notesSlide+xml")
+            notePart.rootXml().descendants(PML, "sp").filter { shape ->
+                shape.descendants(PML, "ph").any { ph -> ph.getAttribute("type") == "body" }
+            }.flatMap { shape -> shape.descendants(DRAW, "p") }.joinToString("\n") { para -> para.drawingText() }
+        }
+        OfficePage(title.drawingText(), rows, SlideLayout.entries.firstOrNull { layout == it.wireName },
+            subtitle?.drawingText(), image = picture, notes = notes)
+    }
+
+    private fun PackagePart.rootXml(): Element = read { XmlObject.Factory.parse(it, options().setDocumentType(XmlObject.type)).element() }
+
+    private fun wordListIds(part: PackagePart): Map<String, WordList?> {
+        val relation = part.getRelationshipsByType("$REL/numbering").singleOrNull() ?: return emptyMap()
+        val numbering = part.related(relation.id, "numbering", "$OPEN_XML.wordprocessingml.numbering+xml").rootXml()
+        val definitions = numbering.children(WORD, "abstractNum").associate { abstract ->
+            val level = abstract.children(WORD, "lvl").firstOrNull { it.getAttributeNS(WORD, "ilvl") == "0" }
+            val style = when (level?.children(WORD, "numFmt")?.firstOrNull()?.getAttributeNS(WORD, "val")) {
+                "bullet" -> WordList.Bullet
+                "decimal" -> WordList.Number
+                else -> null
+            }
+            abstract.getAttributeNS(WORD, "abstractNumId") to style
+        }
+        return numbering.children(WORD, "num").associate {
+            it.getAttributeNS(WORD, "numId") to definitions[it.child(WORD, "abstractNumId").getAttributeNS(WORD, "val")]
+        }
     }
 
     private fun documentPages(part: PackagePart): List<OfficePage> {
         val root = part.read { DocumentDocument.Factory.parse(it, options()) }.element()
+        val listIds = wordListIds(part)
         val pages = mutableListOf<OfficePage>()
         var title: String? = null
         var subtitle: String? = null
         var rows = mutableListOf<List<String>>()
+        var paragraphs = mutableListOf<WordParagraph>()
         for (element in root.child(WORD, "body").children()) {
             when (element.localName) {
                 "p" -> {
@@ -229,20 +353,31 @@ object OfficeEngine {
                     val text = runs.joinToString("") { it.text() }
                     val style = element.descendants(WORD, "pStyle").firstOrNull()?.getAttributeNS(WORD, "val")
                     if (style == "Heading1" || title == null) {
-                        title?.let { pages += OfficePage(it, rows, subtitle = subtitle) }
+                        title?.let { pages += OfficePage(it, rows, subtitle = subtitle, paragraphs = paragraphs) }
                         title = text
                         subtitle = null
                         rows = mutableListOf()
+                        paragraphs = mutableListOf()
                     } else if (style == "Subtitle" && subtitle == null && rows.isEmpty()) {
                         subtitle = text
-                    } else if (runs.isNotEmpty()) rows += listOf(text)
+                    } else if (runs.isNotEmpty()) {
+                        rows += listOf(text)
+                        val num = element.descendants(WORD, "numId").firstOrNull()?.getAttributeNS(WORD, "val")
+                        val styled = element.children(WORD, "r").map { run ->
+                            fun enabled(name: String) = run.descendants(WORD, name).any { it.getAttributeNS(WORD, "val") !in setOf("false", "off", "0") }
+                            WordTextRun(run.descendants(WORD, "t").joinToString("") { it.text() }, enabled("b"), enabled("i"))
+                        }
+                        val rich = styled.takeIf { it.size > 1 || it.any { r -> r.bold || r.italic } }.orEmpty()
+                        val list = listIds[num]
+                        if (rich.isNotEmpty() || list != null) paragraphs += WordParagraph(rows.size, rich, list)
+                    }
                 }
                 "tbl" -> for (row in element.children(WORD, "tr")) {
                     rows += row.children(WORD, "tc").map { cell -> cell.descendants(WORD, "t").joinToString("") { it.text() } }
                 }
             }
         }
-        title?.let { pages += OfficePage(it, rows, subtitle = subtitle) }
+        title?.let { pages += OfficePage(it, rows, subtitle = subtitle, paragraphs = paragraphs) }
         require(pages.size in 1..MAX_PAGES)
         return pages
     }
@@ -252,15 +387,53 @@ object OfficeEngine {
             it.getAttribute("name") to part.related(it.getAttributeNS(REL, "id"), "worksheet", "$OPEN_XML.spreadsheetml.worksheet+xml")
         }.also { require(it.size in 1..MAX_PAGES) }
 
-    private fun workbookPages(part: PackagePart): List<OfficePage> = workbookSheets(part).map { (name, sheet) ->
-        val root = sheet.read { WorksheetDocument.Factory.parse(it, options()) }.element()
-        val rows = root.child(SHEET, "sheetData").children(SHEET, "row").map { row ->
-            row.children(SHEET, "c").map { cell ->
-                require(cell.getAttribute("t") == "inlineStr") { "Unsupported cell representation" }
-                cell.child(SHEET, "is").descendants(SHEET, "t").joinToString("") { it.text() }
-            }
+    private fun workbookPages(part: PackagePart): List<OfficePage> {
+        val date1904 = part.rootXml().children(SHEET, "workbookPr").firstOrNull()?.getAttribute("date1904") in setOf("true", "1")
+        val dateStyles = part.getRelationshipsByType("$REL/styles").singleOrNull()?.let {
+            val styles = part.related(it.id, "styles", "$OPEN_XML.spreadsheetml.styles+xml").rootXml()
+            val formats = styles.descendants(SHEET, "numFmt").filter { fmt ->
+                val code = fmt.getAttribute("formatCode").replace(formatLiterals, "")
+                code.contains('y', true) || code.contains('d', true)
+            }.map { fmt -> fmt.getAttribute("numFmtId").toInt() }.toSet()
+            styles.children(SHEET, "cellXfs").firstOrNull()?.children(SHEET, "xf").orEmpty().mapIndexedNotNull { index, xf ->
+                val id = xf.getAttribute("numFmtId").toIntOrNull() ?: 0
+                index.takeIf { id in formats || id in 14..17 || id == 22 || id in 27..36 || id in 50..58 }
+            }.toSet()
+        }.orEmpty()
+        val strings = part.getRelationshipsByType("$REL/sharedStrings").toList().let { relations ->
+            require(relations.size <= 1)
+            relations.firstOrNull()?.let { relation ->
+                part.related(relation.id, "sharedStrings", "$OPEN_XML.spreadsheetml.sharedStrings+xml").read {
+                    XmlObject.Factory.parse(it, options()).element().children(SHEET, "si").map { item -> item.cellText() }
+                }
+            }.orEmpty()
         }
-        OfficePage(name, rows)
+        return workbookSheets(part).map { (name, sheet) ->
+            val root = sheet.read { WorksheetDocument.Factory.parse(it, options()) }.element()
+            val rows = root.child(SHEET, "sheetData").children(SHEET, "row").map { row ->
+                row.children(SHEET, "c").map { cell ->
+                    val scalar = cell.children(SHEET, "v").singleOrNull()?.text().orEmpty()
+                    val formula = cell.children(SHEET, "f").singleOrNull()?.text()
+                    if (!formula.isNullOrEmpty()) "=$formula" else when (cell.getAttribute("t")) {
+                        "inlineStr" -> cell.children(SHEET, "is").singleOrNull()?.cellText().orEmpty()
+                        "s" -> requireNotNull(scalar.toIntOrNull()?.let(strings::getOrNull)) { "Invalid shared string index" }
+                        "", "n" -> if (cell.getAttribute("s").toIntOrNull() in dateStyles) displayExcelDate(scalar, date1904) else scalar
+                        "str", "d", "e" -> scalar
+                        "b" -> when (scalar) { "0" -> "FALSE"; "1" -> "TRUE"; else -> error("Invalid boolean cell") }
+                        else -> throw IllegalArgumentException("Unknown spreadsheet cell type")
+                    }
+                }
+            }
+            OfficePage(name, rows)
+        }
+    }
+
+    private fun Element.cellText(): String = children().joinToString("") {
+        when (it.localName) {
+            "t" -> it.text()
+            "r" -> it.children(SHEET, "t").joinToString("") { run -> run.text() }
+            else -> ""
+        }
     }
 
     private inline fun <T> withPackage(bytes: ByteArray, action: (OPCPackage) -> T): T {
@@ -283,7 +456,11 @@ object OfficeEngine {
         for (part in pkg.parts) {
             if (part.isRelationshipPart) continue
             for (relationship in part.relationships) {
-                require(relationship.targetMode == TargetMode.INTERNAL && part.getRelatedPart(relationship) != null) {
+                if (relationship.targetMode == TargetMode.EXTERNAL) {
+                    require(passiveHyperlink(relationship.relationshipType, relationship.targetURI.toString()))
+                    continue
+                }
+                require(part.getRelatedPart(relationship) != null) {
                     "Office part relationship target is missing or external"
                 }
             }
@@ -322,20 +499,30 @@ object OfficeEngine {
 
     private fun PackagePart.write(document: XmlObject) = outputStream.use { document.save(it) }
 
-    private fun options() = XmlOptions().setLoadDTDGrammar(false).setLoadExternalDTD(false)
+    private fun PackagePart.xml(content: String) = outputStream.use { it.write(content.encodeToByteArray()) }
+
+    private fun options() = XmlOptions().setDisallowDocTypeDeclaration(true).setLoadDTDGrammar(false).setLoadExternalDTD(false)
 
     private fun validate(args: OfficeArguments) {
         require(args.name.isNotBlank() && args.name.length <= 96 && args.name.none { it == '/' || it == '\\' || it.isISOControl() })
         require(args.pages.size in 1..MAX_PAGES)
         for (page in args.pages) {
+            checkPageContent(args.format, page)
             require(page.title.isNotBlank() && page.title.length <= 96)
             require(page.layout == null || args.format == OfficeFormat.Pptx)
+            require(page.cellTypes.size <= 2048 && (page.cellTypes.isEmpty() || args.format == OfficeFormat.Xlsx))
+            require(page.cellTypes.distinctBy { it.row to it.column }.size == page.cellTypes.size)
+            require(page.cellTypes.all { c -> c.row in 1..page.rows.size && c.column in 1..page.rows[c.row - 1].size })
+            require(page.cellStyles.size <= 2048 && (page.cellStyles.isEmpty() || args.format == OfficeFormat.Xlsx))
+            require(page.cellStyles.distinctBy { it.row to it.column }.size == page.cellStyles.size)
+            require(page.cellStyles.all { c -> c.row in 1..page.rows.size && c.column in 1..page.rows[c.row - 1].size })
             require(page.subtitle == null || (args.format != OfficeFormat.Xlsx && page.subtitle.length <= 160))
             if (args.format == OfficeFormat.Xlsx) require(page.title.length <= 31 && page.title.none { it in "[]:*?/\\" } &&
                 !page.title.startsWith('\'') && !page.title.endsWith('\''))
             require(page.rows.size in 1..(if (args.format == OfficeFormat.Pptx) 18 else 128))
             require(page.rows.all { it.size in 1..16 && it.all { value -> value.length <= 512 } })
         }
+        require(args.pages.sumOf { it.image?.pngBase64?.length?.toLong() ?: 0L } <= 6L * 1024 * 1024)
         if (args.format == OfficeFormat.Xlsx) require(args.pages.map { it.title.lowercase(java.util.Locale.ROOT) }.distinct().size == args.pages.size)
         require(args.pages.sumOf { page ->
             page.title.length + (page.subtitle?.length ?: 0) + page.rows.sumOf { row -> row.sumOf(String::length) }
@@ -343,6 +530,7 @@ object OfficeEngine {
     }
 
     private const val MAX_PAGES = 24
+    private val formatLiterals = Regex(""""[^"]*"|\\.|\[[^\]]*\]""")
     private val ROW_NAME = Regex("row-(\\d{1,3})-col-(\\d{1,3})")
     private const val OPEN_XML = "application/vnd.openxmlformats-officedocument"
     private const val presentationType = "$OPEN_XML.presentationml.presentation.main+xml"
@@ -382,8 +570,64 @@ private fun Element.drawingText(): String = descendants(DRAW, "t").joinToString(
 
 private fun Element.replaceTextRuns(namespace: String, value: String) {
     val runs = descendants(namespace, "t")
-    runs.first().replaceText(value)
+    val first = runs.firstOrNull() ?: run {
+        val doc = ownerDocument
+        val paragraph = if (namespace == WORD) this else descendants(DRAW, "p").firstOrNull()
+            ?: doc.createElementNS(DRAW, "a:p").also { child(PML, "txBody").appendChild(it) }
+        val prefix = if (namespace == WORD) "w" else "a"
+        val textRun = doc.createElementNS(namespace, "$prefix:r")
+        paragraph.insertBefore(textRun, paragraph.children(namespace, "endParaRPr").firstOrNull())
+        doc.createElementNS(namespace, "$prefix:t").also { textRun.appendChild(it) }
+    }
+    first.replaceText(value)
+    if (namespace == WORD) first.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve")
     runs.drop(1).forEach { it.replaceText("") }
+}
+
+private fun replacePassage(paragraphs: List<Element>, namespace: String, old: String, replacement: String) {
+    var match: List<Element>? = null
+    var start = 0
+    for (runs in paragraphs.asSequence().flatMap { it.passages(namespace) }) {
+        val text = runs.joinToString("") { it.text() }
+        val index = text.indexOf(old)
+        if (index < 0) continue
+        require(match == null && text.indexOf(old, index + 1) < 0) { "Passage matches more than once in this section" }
+        match = runs
+        start = index
+    }
+    var cursor = 0
+    val end = start + old.length
+    for (run in requireNotNull(match) { "Passage not found in section" }) {
+        val original = run.text()
+        val next = cursor + original.length
+        if (original.isNotEmpty() && next > start && cursor < end) {
+            val prefix = original.take((start - cursor).coerceAtLeast(0))
+            val suffix = original.drop((end - cursor).coerceIn(0, original.length))
+            val value = prefix + (if (cursor <= start) replacement else "") + suffix
+            run.replaceText(value)
+            if (namespace == WORD && value.isNotEmpty() && (value.first().isWhitespace() || value.last().isWhitespace())) {
+                run.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve")
+            }
+        }
+        cursor = next
+    }
+}
+
+/** Tabs, breaks, fields and inline objects interrupt the visible passage between adjacent runs. */
+private fun Element.passages(namespace: String): Sequence<List<Element>> = sequence {
+    val spans = mutableListOf<Element>()
+    val nodes = getElementsByTagNameNS(namespace, "*")
+    for (index in 0 until nodes.length) {
+        val node = nodes.item(index) as Element
+        when (node.localName) {
+            "t" -> spans += node
+            "br", "tab", "cr", "fld", "fldChar", "instrText", "drawing", "object", "sym" -> {
+                if (spans.isNotEmpty()) yield(spans.toList())
+                spans.clear()
+            }
+        }
+    }
+    if (spans.isNotEmpty()) yield(spans)
 }
 
 private fun Element.descendants(namespace: String, name: String): List<Element> {

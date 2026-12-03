@@ -5,6 +5,7 @@ import dev.noema.office.stax.XMLInputFactory
 import dev.noema.office.stax.XMLOutputFactory
 import dev.noema.office.stax.XMLStreamConstants
 import dev.noema.office.stax.XMLStreamException
+import java.net.URI
 import java.io.ByteArrayOutputStream
 import java.util.zip.ZipInputStream
 
@@ -69,7 +70,9 @@ internal object OfficeArchive {
                     XMLStreamConstants.START_ELEMENT -> if (relationships && stream.localName == "Relationship") {
                         val mode = stream.getAttributeValue(null, "TargetMode")
                         val target = stream.getAttributeValue(null, "Target")
-                        require(!mode.equals("External", true) && target != null && ':' !in target && !target.startsWith("//")) {
+                        val type = stream.getAttributeValue(null, "Type")
+                        require(if (mode.equals("External", true)) passiveHyperlink(type, target)
+                            else target != null && ':' !in target && !target.startsWith("//")) {
                             "External Office relationships are unsupported"
                         }
                     }
@@ -81,4 +84,13 @@ internal object OfficeArchive {
             throw IllegalArgumentException("Office XML could not be validated", failure)
         }
     }
+}
+
+
+/** Hyperlink targets are retained as document metadata. Verification never resolves them. */
+internal fun passiveHyperlink(type: String?, target: String?): Boolean {
+    if (type != "$REL/hyperlink" || target == null || target.length > 4096) return false
+    val uri = runCatching { URI(target) }.getOrNull() ?: return false
+    return uri.scheme?.lowercase(java.util.Locale.ROOT) in setOf("https", "http") &&
+        !uri.host.isNullOrBlank() && uri.rawUserInfo == null
 }

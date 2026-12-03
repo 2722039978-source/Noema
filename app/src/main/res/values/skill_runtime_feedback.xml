@@ -1,0 +1,27 @@
+<resources>
+    <string name="skill_runtime_scope_expired">The scope for this call is no longer active.</string>
+    <string name="skill_runtime_alias_expired">The selected skill alias is no longer valid.</string>
+    <string name="skill_runtime_disabled">This skill has been disabled.</string>
+    <string name="skill_runtime_no_policy">There is no local policy for running this tool.</string>
+    <string name="skill_runtime_workspace_revoked">The workspace grant is no longer valid.</string>
+    <string name="skill_runtime_schema">The arguments do not match the disclosed schema.</string>
+    <string name="skill_runtime_remote_arguments_too_long">The remote arguments are too long to review in full.</string>
+    <string name="skill_runtime_arguments_too_long">The arguments are too long to review in full.</string>
+    <string name="skill_runtime_unknown_target">The tool target could not be verified.</string>
+    <string name="skill_runtime_argument_type">The tool arguments could not be read as the expected types.</string>
+    <string name="skill_runtime_ocr_invalid">The OCR arguments are invalid.</string>
+    <string name="skill_runtime_ocr_source">The OCR source is unavailable. Select an image from this turn or a supported workspace file.</string>
+    <string name="skill_runtime_artifact_source">There is no verified source for reading this artifact in this turn.</string>
+    <string name="skill_runtime_selection_invalid">The skill selection arguments are invalid.</string>
+    <string name="skill_runtime_selection_outside_index">The skill is outside the index disclosed for this turn.</string>
+    <string name="skill_runtime_selection_unavailable">Some selected skills are unavailable or incompatible.</string>
+    <string name="skill_runtime_grant_lost">The tool is no longer authorized to run.</string>
+    <string name="skill_runtime_result_invalid">The result does not match the declared local tool protocol.</string>
+    <string name="skill_runtime_result_source">The tool result is missing a verifiable source.</string>
+    <string name="pdf_generate_purpose">Create a verified PDF draft from paginated text</string>
+    <string name="pdf_render_purpose">Render PDF pages from the selected workspace for review</string>
+    <string name="pdf_generated">Verified a %1$d-page PDF, artifactId=%2$s</string>
+    <string name="pdf_page_image_name">PDF-page-%1$d.png</string>
+    <string name="pdf_pages_rendered">Rendered %2$d PDF pages starting at page %1$d.</string>
+    <string name="pdf_verify_failed">The PDF could not be read, laid out, or verified. Check the file and page numbers.</string>
+</resources>

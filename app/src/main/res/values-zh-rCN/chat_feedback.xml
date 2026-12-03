@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_retry_unavailable">此轮无法重新生成</string>
+    <string name="chat_retry_original">请切回此轮原先使用的模型后重试</string>
+    <string name="chat_input_missing">找不到本轮输入</string>
+    <string name="chat_image_missing">原来的图片已无法读取</string>
+    <string name="chat_closed">当前对话已关闭</string>
+    <string name="chat_input_limit">请输入消息或添加图片，文字上限 %1$d 字符</string>
+    <string name="chat_attachment_limit">每轮最多 %1$d 个附件，每个限 4 MiB</string>
+    <string name="chat_history_read">无法读取普通对话历史</string>
+    <string name="chat_model_read">无法读取模型配置，请在普通对话中检查模型连接</string>
+    <string name="chat_return_to_chat">请返回发起消息的对话</string>
+    <string name="chat_busy">当前对话无法接收新消息</string>
+    <string name="chat_no_image_input">当前模型未启用图片输入，请切换支持图片的模型</string>
+    <string name="chat_unsupported_attachment">当前模型不支持所选附件类型，请切换模型</string>
+    <string name="chat_could_not_save">无法保存本次对话</string>
+    <string name="chat_resume_setup">请先配置可用模型与密钥</string>
+    <string name="chat_resume_model">请选择此轮原先使用的模型配置</string>
+    <string name="chat_resume_restart">当前状态无法继续，请重新发起请求</string>
+    <string name="chat_resume_audit">请在本轮审计中核对结果</string>
+    <string name="chat_resume_changed">此轮状态已更新，请重新打开对话</string>
+    <string name="chat_title_image">图片对话</string>
+    <string name="chat_title_attachment">附件对话</string>
+    <string name="chat_attachment_unavailable">无法读取本轮附件，或当前模型不支持该附件。</string>
+    <string name="chat_memory_unavailable">无法读取本地记忆区块</string>
+</resources>

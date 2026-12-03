@@ -100,17 +100,23 @@ class NoemaAccessibilityService : AccessibilityService() {
                     val known = all.firstOrNull { it.id == fallback.windowId }
                     val verification = known ?: fallback.window
                     try {
-                        if (verification != null) {
-                            if (verification.kind() != CuaWindowKind.Application ||
-                                (Build.VERSION.SDK_INT >= 30 && verification.displayId != Display.DEFAULT_DISPLAY)
-                            ) return null
-                        } else if (displays.displays.any { it.displayId != Display.DEFAULT_DISPLAY }) return null
+                        val displayId = if (verification != null && Build.VERSION.SDK_INT >= 30) verification.displayId else null
+                        if (!provesWindowSource(Build.VERSION.SDK_INT, fallback.windowId, verification?.id,
+                                verification?.kind() == CuaWindowKind.Application, displayId,
+                                displays.displays.any { it.displayId != Display.DEFAULT_DISPLAY })) {
+                            onManual()
+                            return null
+                        }
                     } finally {
                         if (verification !== known) verification?.release()
                     }
                     if (facts.any { it.focused && it.kind == CuaWindowKind.Application && it.id != fallback.windowId }) return null
                     known
                 }
+            }
+            if (selected != null && Build.VERSION.SDK_INT >= 30 && selected.displayId != Display.DEFAULT_DISPLAY) {
+                onManual()
+                return null
             }
             val root = activeRoot ?: selected?.let(::rootOf) ?: return null
             if ((expectedId != null && root.windowId != expectedId) || (selected != null && root.windowId != selected.id) ||
@@ -138,7 +144,8 @@ class NoemaAccessibilityService : AccessibilityService() {
             val coverage = overlaps.map { it.second }
             return use(LocalWindow(root, target, root.windowId, Display.DEFAULT_DISPLAY, bounds, unobscured,
                 coverage, screen.toNodeBounds(), viewport, display.rotation, coverage,
-                coordinateWindowProven && canAccountForHiddenSensitivity(Build.VERSION.SDK_INT)))
+                coordinateWindowProven && canAccountForHiddenSensitivity(Build.VERSION.SDK_INT,
+                    Build.VERSION.SDK_INT >= 34 && serviceInfo?.isAccessibilityTool == true)))
         } finally {
             val fallback = activeRoot
             if (fallback != null && roots.values.none { it === fallback }) fallback.release()
@@ -194,6 +201,57 @@ class NoemaAccessibilityService : AccessibilityService() {
     }
 
     @Suppress("DEPRECATION")
+    /** Request an accessibility editor only for one explicitly approved field and release it after the attempt. */
+    internal fun openEditorLease(): (() -> Unit)? {
+        if (Build.VERSION.SDK_INT < 33) return null
+        val flag = android.accessibilityservice.AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
+        val settings = serviceInfo ?: return null
+        if (settings.flags and flag != 0) return null
+        settings.flags = settings.flags or flag
+        serviceInfo = settings
+        return {
+            serviceInfo?.let { current ->
+                current.flags = current.flags and flag.inv()
+                serviceInfo = current
+            }
+        }
+    }
+
+    internal fun actOnBoundEditor(pkg: String, resource: String, operation: CuaOperation, beforeCommit: () -> Unit): Boolean {
+        if (Build.VERSION.SDK_INT < 33) return false
+        val ime = inputMethod ?: return false
+        val editor = ime.currentInputEditorInfo ?: return false
+        if (!ime.currentInputStarted || editor.packageName != pkg || editor.fieldId <= 0 || editor.inputType == 0) return false
+        val name = try {
+            packageManager.getResourcesForApplication(pkg).getResourceName(editor.fieldId)
+        } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+            return false
+        } catch (_: android.content.res.Resources.NotFoundException) {
+            return false
+        }
+        if (name != resource) return false
+        val metadata = CuaNodeMetadata(null, name, editor.inputType, password = false, dataSensitive = false, editable = true)
+        if (CuaNodePolicy.sensitivity(metadata).redacted) return false
+        val connection = ime.currentInputConnection ?: return false
+        if (ime.currentInputEditorInfo !== editor) return false
+        when (operation) {
+            is CuaOperation.InputText -> {
+                if (!CuaNodePolicy.ordinaryText(operation.value, name) ||
+                    (CuaNodePolicy.isAddressField(metadata) && !CuaNodePolicy.reviewableUrl(operation.value))) return false
+                beforeCommit()
+                connection.commitText(operation.value, 1, null)
+            }
+            is CuaOperation.NodeGesture -> {
+                val expected = navigationImeAction(operation.kind, editor.imeOptions, editor.actionId, editor.actionLabel != null)
+                    ?: return false
+                beforeCommit()
+                connection.performEditorAction(expected)
+            }
+            else -> return false
+        }
+        return true
+    }
+
     internal fun canUseGestureCoordinates(): Boolean =
         getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled == false && runCatching {
             if (Build.VERSION.SDK_INT >= 33) {
@@ -224,10 +282,21 @@ class NoemaAccessibilityService : AccessibilityService() {
 internal fun Rect.toNodeBounds(): NodeBounds? = if (isEmpty) null else NodeBounds(left, top, right, bottom)
 
 // Android 14+ can omit accessibilityDataSensitive subtrees before this service can inspect them.
-internal fun canAccountForHiddenSensitivity(sdk: Int): Boolean = sdk < 34
+internal fun canAccountForHiddenSensitivity(sdk: Int, receivesSensitiveNodes: Boolean = false): Boolean =
+    sdk < 34 || receivesSensitiveNodes
 
 @Suppress("DEPRECATION")
 internal fun AccessibilityNodeInfo.release() { if (Build.VERSION.SDK_INT < 33) recycle() }
 
 @Suppress("DEPRECATION")
 private fun AccessibilityWindowInfo.release() { if (Build.VERSION.SDK_INT < 33) recycle() }
+
+/** Never reinterpret a search, submit, custom action or unknown value as local field navigation. */
+internal fun navigationImeAction(kind: CuaNodeGesture, options: Int, customId: Int, customLabel: Boolean): Int? {
+    val expected = when (kind) {
+        CuaNodeGesture.ImeNext -> android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
+        CuaNodeGesture.ImePrevious -> android.view.inputmethod.EditorInfo.IME_ACTION_PREVIOUS
+        else -> return null
+    }
+    return expected.takeIf { customId == 0 && !customLabel && options and android.view.inputmethod.EditorInfo.IME_MASK_ACTION == it }
+}

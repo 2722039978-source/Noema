@@ -29,20 +29,20 @@ class ConversationEmptyStateTest {
                 )
             }
         }
-        val welcome = compose.onNodeWithText("今天想从哪里开始？")
+        val welcome = compose.onNodeWithText(testLabel(R.string.ui_where_would_you_like_to_start))
         welcome.assertIsDisplayed()
-        compose.onNodeWithContentDescription("打开任务抽屉").assertIsDisplayed()
-        compose.onNodeWithContentDescription("临时对话").assertIsDisplayed()
-        compose.onNodeWithContentDescription("新对话").assertIsDisplayed()
-        compose.onNodeWithContentDescription("输入任务").assertIsDisplayed()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_open_task_drawer)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_temporary_chat)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(testLabel(R.string.ui_new_chat)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_task_input)).assertIsDisplayed()
         compose.runOnIdle { state.value = state.value.copy(loadingHistory = true) }
         welcome.assertDoesNotExist()
-        compose.runOnIdle { state.value = state.value.copy(loadingHistory = false, historyError = "测试加载失败") }
+        compose.runOnIdle { state.value = state.value.copy(loadingHistory = false, historyError = R.string.chat_history_read) }
         welcome.assertDoesNotExist()
         compose.runOnIdle { state.value = ConversationSessionState(temporary = true) }
         welcome.assertIsDisplayed()
-        compose.onNodeWithText("临时对话 · 不写入历史").assertIsDisplayed()
-        compose.onNodeWithContentDescription("输入临时任务").assertIsDisplayed()
+        compose.onNodeWithText(testLabel(R.string.ui_temporary_chat_no_saved_history)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_temporary_task_input)).assertIsDisplayed()
         compose.runOnIdle {
             route.value = "chat"
             state.value = ConversationSessionState(
@@ -55,6 +55,11 @@ class ConversationEmptyStateTest {
         }
         welcome.assertDoesNotExist()
         compose.onNodeWithText("已有任务").assertIsDisplayed()
+        compose.runOnIdle { state.value = state.value.copy(temporary = true, temporaryConversationId = "chat", modelError = R.string.chat_model_read) }
+        compose.onNodeWithText(testLabel(R.string.chat_model_read)).assertIsDisplayed()
+        compose.onNodeWithText("已有任务").assertIsDisplayed()
+        compose.runOnIdle { state.value = state.value.copy(modelError = null) }
+        compose.onNodeWithText(testLabel(R.string.chat_model_read)).assertDoesNotExist()
     }
 
     @Test fun quickIntentsPrefillForReviewAndModelSettingsStayInRegularChat() {
@@ -72,20 +77,20 @@ class ConversationEmptyStateTest {
             }
         }
 
-        compose.onNodeWithContentDescription("模型设置").performClick()
-        compose.onNodeWithText("生成 Word / PPT").performClick()
-        compose.onNodeWithContentDescription("输入任务").assertTextContains("帮我生成一份可编辑的 Word 文档或 PPT。")
+        compose.onNodeWithContentDescription(testLabel(R.string.detail_model_settings)).performClick()
+        compose.onNodeWithText(testLabel(R.string.label_create_word_or_powerpoint_file)).performClick()
+        compose.onNodeWithContentDescription(testLabel(R.string.label_task_input)).assertTextContains(testLabel(R.string.label_generate_an_editable_word_document_or_powerpoint))
         compose.runOnIdle {
             assertEquals(listOf(DeepLinkTarget.Connections), opened)
             assertEquals(emptyList<String>(), sent)
         }
 
-        compose.onNodeWithContentDescription("新对话").performClick()
-        val resetDraft = compose.onNodeWithContentDescription("输入任务").fetchSemanticsNode().config[SemanticsProperties.EditableText]
+        compose.onNodeWithContentDescription(testLabel(R.string.ui_new_chat)).performClick()
+        val resetDraft = compose.onNodeWithContentDescription(testLabel(R.string.label_task_input)).fetchSemanticsNode().config[SemanticsProperties.EditableText]
         assertEquals("", resetDraft.text)
-        compose.onNodeWithText("开启无痕临时对话").performClick()
-        compose.onNodeWithContentDescription("模型设置").assertDoesNotExist()
-        compose.onNodeWithText("生成 Word / PPT").assertDoesNotExist()
-        compose.onNodeWithText("临时对话 · 不写入历史").assertIsDisplayed()
+        compose.onNodeWithText(testLabel(R.string.label_start_temporary_chat)).performClick()
+        compose.onNodeWithContentDescription(testLabel(R.string.detail_model_settings)).assertDoesNotExist()
+        compose.onNodeWithText(testLabel(R.string.label_create_word_or_powerpoint_file)).assertDoesNotExist()
+        compose.onNodeWithText(testLabel(R.string.ui_temporary_chat_no_saved_history)).assertIsDisplayed()
     }
 }

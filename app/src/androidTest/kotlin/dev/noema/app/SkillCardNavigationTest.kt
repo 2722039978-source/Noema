@@ -6,6 +6,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import dev.noema.agent.ReasoningEffort
+import dev.noema.design.R as DesignStrings
 import dev.noema.design.NoemaTheme
 import dev.noema.design.SkillCard
 import dev.noema.skills.AxisKind
@@ -59,7 +60,7 @@ class SkillCardNavigationTest {
             compose.onNodeWithText(case.label).performClick()
         }
         compose.runOnIdle { assertEquals(cases.map { it.target }, opened) }
-        compose.onNodeWithText("读屏与操控").assertDoesNotExist()
+        compose.onNodeWithText(testLabel(DesignStrings.string.card_screen_controls)).assertDoesNotExist()
     }
 
     @Test fun l1CalendarEventUsesItsOwnTurnAndHomeHasNoOpenAction() {
@@ -84,12 +85,12 @@ class SkillCardNavigationTest {
                 )
             }
         }
-        compose.onNodeWithContentDescription("在日历中看 第二个事件").performClick()
+        compose.onNodeWithContentDescription(testLabel(DesignStrings.string.card_calendar_entry, "第二个事件")).performClick()
         compose.runOnIdle {
             assertEquals(listOf("turn" to "two"), opened)
             current.intValue = 1
         }
-        compose.onNodeWithContentDescription("在日历中看 第二个事件").assertDoesNotExist()
+        compose.onNodeWithContentDescription(testLabel(DesignStrings.string.card_calendar_entry, "第二个事件")).assertDoesNotExist()
     }
 
     private fun cases(): List<CardCase> {
@@ -111,12 +112,12 @@ class SkillCardNavigationTest {
                 DeepLinkTarget.ArtifactPreview("file"),
             ),
             CardCase(
-                "文件变更", SkillUiPayload.CodeDiffSummary(
+                testLabel(DesignStrings.string.card_file_changes), SkillUiPayload.CodeDiffSummary(
                     "root", "operation", ChangeKind.Create, null, hash, 2, 0, DiffRepresentation.Text, DiffStatus.Draft,
                 ), DeepLinkTarget.Diff("operation"),
             ),
             CardCase(
-                "日历查询", SkillUiPayload.CalendarReceipt(
+                testLabel(DesignStrings.string.card_calendar_query), SkillUiPayload.CalendarReceipt(
                     CalendarOperation.Query, emptyList(), 0, null, CalendarOutcome.Observed, "receipt",
                 ), DeepLinkTarget.TurnAudit("turn", "call"),
             ),

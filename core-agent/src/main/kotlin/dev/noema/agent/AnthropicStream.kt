@@ -13,6 +13,7 @@ internal class AnthropicStream(
         var stopped = false
         val contents = BoundedProviderText(
             if (type == "tool_use") MAX_TOOL_ARGUMENT_BYTES else MAX_CONTINUATION_BYTES,
+            countCharacters = type == "text",
         )
         val signature = BoundedProviderText(MAX_CONTINUATION_BYTES)
     }
@@ -29,6 +30,7 @@ internal class AnthropicStream(
                 if (started) malformed()
                 val message = event.requireObject("message")
                 if (message.arrayValue("content")?.isNotEmpty() == true || message.text("stop_reason") != null) malformed()
+                observeUsage(message.objectValue("usage"))
                 started = true
             }
             "content_block_start" -> return beginBlock(event)
@@ -36,6 +38,7 @@ internal class AnthropicStream(
             "content_block_stop" -> activeBlock(event).stopped = true
             "message_delta" -> {
                 if (!started || blocks.values.any { !it.stopped }) malformed()
+                observeUsage(event.objectValue("usage"))
                 event.requireObject("delta").text("stop_reason")?.let {
                     if (stopReason != null && stopReason != it) malformed()
                     stopReason = it
@@ -66,7 +69,7 @@ internal class AnthropicStream(
                     put("input", input)
                 }
             }
-            "thinking", "redacted_thinking" -> {
+            "thinking", "redacted_thinking", "server_tool_use", "web_search_tool_result", "web_fetch_tool_result" -> {
                 accountContinuation(original.toString())
                 original
             }
@@ -74,6 +77,7 @@ internal class AnthropicStream(
         }
         val block = Block(type, retained)
         blocks[index] = block
+        if (type == "text") original.text("text")?.let(block.contents::append)
         if (type == "thinking") {
             original.text("thinking")?.let(block.contents::append)
             original.text("signature")?.let(block.signature::append)
@@ -97,10 +101,12 @@ internal class AnthropicStream(
         when (delta.requireText("type")) {
             "text_delta" -> {
                 if (block.type != "text") malformed()
-                return LlmStreamEvent.TextDelta(delta.requireText("text"))
+                val text = delta.requireText("text")
+                block.contents.append(text)
+                return LlmStreamEvent.TextDelta(text)
             }
             "input_json_delta" -> {
-                if (block.type != "tool_use") malformed()
+                if (block.type !in setOf("tool_use", "server_tool_use")) malformed()
                 block.contents.append(delta.requireText("partial_json"))
             }
             "thinking_delta" -> {
@@ -118,15 +124,26 @@ internal class AnthropicStream(
     private fun finish(): LlmStreamEvent {
         if (!started || blocks.values.any { !it.stopped }) throw ProviderStreamException(StreamFailure.Truncated)
         when (stopReason) {
-            null, "max_tokens", "model_context_window_exceeded", "pause_turn" -> return LlmStreamEvent.Failed(StreamFailure.Truncated)
+            null, "max_tokens", "model_context_window_exceeded" -> return LlmStreamEvent.Failed(StreamFailure.Truncated)
             "refusal" -> return LlmStreamEvent.Failed(StreamFailure.Filtered)
-            "end_turn", "stop_sequence", "tool_use" -> Unit
+            "pause_turn", "end_turn", "stop_sequence", "tool_use" -> Unit
             else -> return LlmStreamEvent.Failed(StreamFailure.Provider)
         }
         val calls = mutableListOf<ProviderCall>()
         val continuation = mutableListOf<JsonObject>()
         for (block in blocks.values) {
             when (block.type) {
+                "text" -> if (stopReason == "pause_turn") continuation += buildJsonObject {
+                    put("type", "text")
+                    put("text", block.contents.toString())
+                }
+                "server_tool_use", "web_search_tool_result", "web_fetch_tool_result" -> if (stopReason == "pause_turn") {
+                    val source = requireNotNull(block.original)
+                    continuation += buildJsonObject {
+                        source.forEach { (key, value) -> put(key, value) }
+                        if (block.contents.hasContent()) put("input", parseProviderArguments(block.contents.toString()))
+                    }
+                }
                 "tool_use" -> {
                     val original = block.original ?: malformed()
                     val initial = original.requireObject("input")
@@ -154,6 +171,11 @@ internal class AnthropicStream(
             }
         }
         if ((stopReason == "tool_use") != calls.isNotEmpty()) malformed()
-        return complete(calls, continuation)
+        if (stopReason == "pause_turn") {
+            if (blocks.values.any { it.type !in setOf("text", "thinking", "redacted_thinking", "server_tool_use",
+                    "web_search_tool_result", "web_fetch_tool_result") } || continuation.isEmpty()) malformed()
+            return complete(emptyList(), continuation).copy(pausedByProvider = true)
+        }
+        return complete(calls, continuation.takeIf { calls.isNotEmpty() }.orEmpty())
     }
 }

@@ -46,12 +46,12 @@ class CuaProjectionService : Service() {
         try {
             val notification = Notification.Builder(this, ProjectionChannel)
                 .setSmallIcon(ticket.owner.notificationIcon)
-                .setContentTitle("Noema 正在读取单帧")
-                .setContentText("画面仅用于核对可显示的区域")
+                .setContentTitle(ticket.owner.label(R.string.cua_projection_title))
+                .setContentText(ticket.owner.label(R.string.cua_projection_body))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
-                .addAction(Notification.Action.Builder(null, "停止",
+                .addAction(Notification.Action.Builder(null, ticket.owner.label(R.string.cua_overlay_stop),
                     CuaRuntime.stopPendingIntent(this, ticket.binding.sessionId)).build())
                 .build()
             if (Build.VERSION.SDK_INT >= 29) {

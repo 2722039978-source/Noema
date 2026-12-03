@@ -24,7 +24,7 @@ data class PermissionFacts(
     val durableEffect: Boolean = false,
     val requiresConfirmation: Boolean = false,
     val lowRisk: Boolean = false,
-    val humanSummary: String = "需要确认此次操作",
+    val humanSummary: String = "[CONFIRM-ACTION]",
 )
 
 class LocalPermissionEngine(
@@ -58,7 +58,7 @@ class LocalPermissionEngine(
         if (approvalId != null) {
             val pending = approvals[approvalId]
             if (pending?.approved != true || pending.challenge.request != bound) {
-                return@synchronized deny(DenyReason.Stale, "审批无效或目标已改变")
+                return@synchronized deny(DenyReason.Stale, "[APPROVAL-STALE]")
             }
             return@synchronized allow(bound, approvalId, pending.challenge.expiresAtUtcMs)
         }
@@ -146,15 +146,15 @@ class LocalPermissionEngine(
     }
 
     private fun hardDenial(request: PermissionRequest, local: PermissionFacts?): PermissionDecision.Deny? = when {
-        request.scope in stopped -> deny(DenyReason.Stopped, "此轮任务已停止")
-        !request.isValid() || local == null -> deny(DenyReason.InvalidTarget, "无法核对操作目标")
-        request.epoch != local.epoch || request.effectIdentity() in dispatched -> deny(DenyReason.Stale, "操作已过期或已分发")
-        !local.available -> deny(DenyReason.Unavailable, "此能力当前不可用")
-        !local.insideSelectedScope -> deny(DenyReason.OutsideScope, "目标超出已选范围")
+        request.scope in stopped -> deny(DenyReason.Stopped, "[RUN-STOPPED]")
+        !request.isValid() || local == null -> deny(DenyReason.InvalidTarget, "[TARGET-INVALID]")
+        request.epoch != local.epoch || request.effectIdentity() in dispatched -> deny(DenyReason.Stale, "[ACTION-STALE]")
+        !local.available -> deny(DenyReason.Unavailable, "[CAPABILITY-UNAVAILABLE]")
+        !local.insideSelectedScope -> deny(DenyReason.OutsideScope, "[TARGET-SCOPE]")
         !local.privacyAllows || (request.scope is SessionScope.Ephemeral && local.durableEffect) ->
-            deny(DenyReason.Privacy, "当前会话禁止这项数据或持久化操作")
-        !local.osAuthorized -> deny(DenyReason.MissingOsGrant, "缺少所需系统权限")
-        request in rejected -> deny(DenyReason.UserRejected, "本机用户已拒绝")
+            deny(DenyReason.Privacy, "[SESSION-PRIVACY]")
+        !local.osAuthorized -> deny(DenyReason.MissingOsGrant, "[OS-PERMISSION]")
+        request in rejected -> deny(DenyReason.UserRejected, "[USER-REJECTED]")
         else -> null
     }
 
@@ -179,7 +179,7 @@ class LocalPermissionEngine(
                 action.bodyDigest == argsDigest &&
                 action.orderedSourceRefs.all(String::isNotBlank) &&
                 action.orderedSourceRefs == action.orderedSourceRefs.distinct().sorted() &&
-                runCatching { httpsOrigin(URI(action.origin)) == action.origin }.getOrDefault(false)
+                runCatching { (if (gate == PermissionGate.ModelEgress) modelOrigin(URI(action.origin)) else httpsOrigin(URI(action.origin))) == action.origin }.getOrDefault(false)
         }
     }
 
@@ -210,7 +210,7 @@ fun modelEgressPermission(
     bodyDigest: String, epoch: Long,
 ): PermissionRequest = PermissionRequest(
     scope = scope,
-    subject = PermissionSubject.Egress(requestId, httpsOrigin(profile.endpoint), sourceRefs.sorted(), bodyDigest),
+    subject = PermissionSubject.Egress(requestId, modelOrigin(profile.endpoint), sourceRefs.sorted(), bodyDigest),
     argsDigest = bodyDigest,
     targetFingerprint = listOf(
         profile.profileId, profile.revision, profile.protocol.name, profile.modelId, profile.endpoint.toASCIIString(),
@@ -218,6 +218,13 @@ fun modelEgressPermission(
     epoch = epoch,
     gate = PermissionGate.ModelEgress,
 )
+
+internal fun URI.isModelLoopback(): Boolean = scheme == "http" && host == "127.0.0.1" &&
+    userInfo == null && port in -1..65535 && port != 0
+
+fun modelOrigin(uri: URI): String = if (uri.isModelLoopback()) {
+    URI("http", null, "127.0.0.1", if (uri.port == 80) -1 else uri.port, null, null, null).toASCIIString()
+} else httpsOrigin(uri)
 
 fun httpsOrigin(uri: URI): String {
     require(uri.scheme.equals("https", ignoreCase = true) && uri.userInfo == null)

@@ -31,40 +31,69 @@ import java.util.UUID
 /** Incoming remote records become cards only through a local parser and artifact writer. */
 internal class McpResultCards(
     private val artifacts: ArtifactWriter,
+    private val strings: ToolStrings,
     private val writeGallery: suspend (SessionScope.Persistent, String, String, List<Pair<String, ByteArray>>) -> List<ArtifactEntity>,
 ) {
-    constructor(artifacts: PersistentArtifactRepository) : this(artifacts, artifacts::writeGallery)
+    constructor(artifacts: PersistentArtifactRepository, strings: ToolStrings) : this(artifacts, strings, artifacts::writeGallery)
 
     suspend fun adapt(result: McpCallResult.Complete, context: ToolExecutionContext<*>): SkillResult {
-        val scope = context.scope as? SessionScope.Persistent ?: return unsupportedMcpOutput()
+        if (context.scope !is SessionScope.Persistent) return unsupportedMcpOutput(strings)
+        val text = result.content.filterIsInstance<McpContent.Text>()
+        val resources = result.content.filterIsInstance<McpContent.Resource>()
+        val pictures = result.content.filterIsInstance<McpContent.Image>()
+        val parts = mutableListOf<SkillResult.Success>()
+        val files = mutableListOf<FileData>()
+        suspend fun store(file: FileData): Boolean {
+            val stored = artifacts.write(context, file.name, file.mime, file.kind, file.bytes)
+            if (stored.sha256 != mcpBodyHash(file.bytes) || stored.byteCount != file.bytes.size.toLong() ||
+                stored.verification != dev.noema.skills.Verification.Verified) return false
+            val excerpt = if (file.kind == PreviewKind.Text) file.bytes.decodeToString().take(1200) else ""
+            parts += card(context, stored, stored.artifactId, strings.text(R.string.mcp_verified_text, stored.artifactId, excerpt))
+            return true
+        }
         val document = result.structuredContent
         val chart = parseMcpChart(document)
-        if (chart != null) return card(context, chart, chart.artifactId, "远程数表已通过本机数据校验")
-        val pictures = result.content.filterIsInstance<McpContent.Image>()
-        if (pictures.isNotEmpty()) {
-            if (pictures.size > 8 || result.content.any { it !is McpContent.Text && it !is McpContent.Image }) {
-                return unsupportedMcpOutput()
+        if (chart != null) parts += card(context, chart, chart.artifactId, strings.text(R.string.mcp_verified_chart))
+        else if (document != null) {
+            // A claimed chart or embedded file must satisfy its local format even if it has extra fields.
+            if ("chartType" in document || (document.keys.containsAll(FileFields) && document.keys != FileFields)) {
+                return unsupportedMcpOutput(strings)
             }
-            val sanitized = withContext(Dispatchers.Default) {
-                pictures.map { picture -> sanitizeImage(picture) ?: return@withContext null }
-            } ?: return unsupportedMcpOutput()
-            val galleryId = newMcpId()
-            val items = writeGallery(scope, context.callId, galleryId, sanitized.mapIndexed { index, image ->
-                "MCP 图片 ${index + 1}.png" to image.bytes
-            }).zip(sanitized).mapIndexed { index, (record, image) ->
-                GalleryImage(record.artifactId, record.artifactId, image.width, image.height, "远程图片 ${index + 1}")
-            }
-            return card(context, SkillUiPayload.ImageGallery(galleryId, items, items.size), galleryId, "远程图片已解码、重新编码并回读")
+            val data = if (document.keys == FileFields) safeFile(document.string("mimeType"), null, document.string("data"))
+                else safeFile("application/json", document.toString(), null)
+            files += data ?: return unsupportedMcpOutput(strings)
         }
+        if (text.isNotEmpty()) {
+            val file = safeFile("text/plain", text.joinToString("\n") { it.text }, null) ?: return unsupportedMcpOutput(strings)
+            files += file
+        }
+        for (resource in resources) {
+            val file = safeFile(resource.mimeType ?: if (resource.text != null) "text/plain" else null, resource.text, resource.base64)
+                ?: return unsupportedMcpOutput(strings)
+            files += file
+        }
+        if (pictures.size > 8 || files.any { !verifyDeliveredFormat(it.mime, it.bytes) }) return unsupportedMcpOutput(strings)
+        val sanitized = withContext(Dispatchers.Default) {
+            pictures.map { picture -> sanitizeImage(picture) ?: return@withContext null }
+        } ?: return unsupportedMcpOutput(strings)
+        for (file in files) if (!store(file)) return unsupportedMcpOutput(strings)
+        if (sanitized.isNotEmpty()) {
+            parts += gallery(sanitized, context) as? SkillResult.Success ?: return unsupportedMcpOutput(strings)
+        }
+        val first = parts.firstOrNull() ?: return unsupportedMcpOutput(strings)
+        return first.copy(cards = parts.flatMap { it.cards }, modelResult = ModelResult(
+            boundedMcpFacts(parts), parts.flatMap { it.modelResult.sourceRefs }))
+    }
 
-        val resource = result.content.filterIsInstance<McpContent.Resource>().singleOrNull()
-        val file = resource?.let { safeFile(it.mimeType, it.text, it.base64) }
-            ?: document?.takeIf { it.keys == setOf("name", "mimeType", "data") }?.let {
-                safeFile(it.string("mimeType"), null, it.string("data"))
-            } ?: return unsupportedMcpOutput()
-        if (!verifyDeliveredFormat(file.mime, file.bytes)) return unsupportedMcpOutput()
-        val stored = artifacts.write(context, file.name, file.mime, file.kind, file.bytes)
-        return card(context, stored, stored.artifactId, "远程返回的文件已在本机存为草稿并回读 SHA-256 ${stored.sha256}")
+    private suspend fun gallery(sanitized: List<Picture>, context: ToolExecutionContext<*>): SkillResult {
+        val scope = context.scope as? SessionScope.Persistent ?: return unsupportedMcpOutput(strings)
+        val galleryId = newMcpId()
+        val items = writeGallery(scope, context.callId, galleryId, sanitized.mapIndexed { index, image ->
+            strings.text(R.string.mcp_picture_name, index + 1) to image.bytes
+        }).zip(sanitized).mapIndexed { index, (record, image) ->
+            GalleryImage(record.artifactId, record.artifactId, image.width, image.height, strings.text(R.string.mcp_picture_description, index + 1))
+        }
+        return card(context, SkillUiPayload.ImageGallery(galleryId, items, items.size), galleryId, strings.text(R.string.mcp_verified_pictures))
     }
 
     private fun card(
@@ -101,24 +130,30 @@ internal class McpResultCards(
 
     private fun safeFile(mimeType: String?, text: String?, base64: String?): FileData? {
         val bytes = when {
-            text != null && base64 == null -> text.toByteArray(Charsets.UTF_8)
+            text != null && base64 == null -> text.mcpUtf8Bytes() ?: return null
             base64 != null && text == null -> decodeMcpBytes(base64) ?: return null
             else -> return null
         }
         val (extension, kind) = when (mimeType) {
             "text/plain" -> "txt" to PreviewKind.Text
             "text/csv" -> "csv" to PreviewKind.Text
+            "application/json" -> "json" to PreviewKind.Text
+            "text/markdown" -> "md" to PreviewKind.Text
+            "application/pdf" -> "pdf" to PreviewKind.Binary
             "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx" to PreviewKind.Slides
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx" to PreviewKind.Document
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx" to PreviewKind.Workbook
             else -> return null
         }
-        if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) return null
+        if (bytes.size > 4 * 1024 * 1024 || (kind != PreviewKind.Text && bytes.isEmpty())) return null
+        if (mimeType == "application/pdf" && (bytes.size < 10 || bytes.copyOfRange(0, 5).decodeToString() != "%PDF-" ||
+                !bytes.copyOfRange(maxOf(0, bytes.size - 1024), bytes.size).decodeToString().trimEnd().endsWith("%%EOF"))) return null
         if (kind == PreviewKind.Text) {
             val decoded = runCatching { Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)) }.getOrNull() ?: return null
             if (decoded.any { it.isISOControl() && it != '\r' && it != '\n' && it != '\t' }) return null
+            if (mimeType == "application/json" && runCatching { Json.parseToJsonElement(decoded.toString()) }.isFailure) return null
         }
-        return FileData("MCP 产物.$extension", mimeType, kind, bytes)
+        return FileData(strings.text(R.string.mcp_artifact_name, extension), mimeType, kind, bytes)
     }
 
     private fun decodeMcpBytes(value: String): ByteArray? {
@@ -129,6 +164,23 @@ internal class McpResultCards(
     private companion object {
         val Base64Alphabet = Regex("[A-Za-z0-9+/]+={0,2}")
     }
+}
+
+/** Preserve the IDs even when a mixed response contains many individually valid text blocks. */
+internal fun boundedMcpFacts(parts: List<SkillResult.Success>): String {
+    val facts = parts.joinToString("\n") { it.modelResult.facts }
+    val bytes = facts.encodeToByteArray()
+    val budget = 8_000
+    if (bytes.size <= budget) return facts
+    val ids = parts.flatMap { it.cards }.mapNotNull {
+        (it.payload as? SkillUiPayload.DeliverableFile)?.artifactId
+    }.distinct()
+    val index = "\nartifactId=" + ids.joinToString(",")
+    val available = budget - index.encodeToByteArray().size
+    require(available >= 0)
+    var end = available
+    while (end > 0 && bytes[end].toInt() and 0xc0 == 0x80) end--
+    return bytes.decodeToString(0, end) + index
 }
 
 internal fun parseMcpChart(value: JsonObject?): SkillUiPayload.VectorChart? {
@@ -151,13 +203,7 @@ internal fun parseMcpChart(value: JsonObject?): SkillUiPayload.VectorChart? {
 internal fun supportsMcpOutput(schema: JsonObject?): Boolean {
     if (schema == null) return true
     if (schema.string("type")?.let { it != "object" } == true) return false
-    val required = (schema["required"] as? JsonArray).orEmpty()
-        .mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content }.toSet()
-    val properties = (schema["properties"] as? JsonObject)?.keys.orEmpty()
-    val open = (schema["additionalProperties"] as? JsonPrimitive)?.content != "false"
-    return listOf(ChartFields, FileFields).any { fields ->
-        fields.containsAll(required) && (open || properties.containsAll(fields))
-    }
+    return dev.noema.skills.LocalJsonSchema.acceptsDefinition(schema)
 }
 
 private val ChartFields = setOf("chartType", "title", "xAxis", "yAxis", "series", "accessibleSummary")
@@ -165,11 +211,17 @@ private val FileFields = setOf("name", "mimeType", "data")
 
 internal fun String.safeMcpLabel(max: Int): Boolean =
     isNotBlank() && codePointCount(0, length) <= max && none {
-        it.isISOControl() || it in '\u202A'..'\u202E' || it in '\u2066'..'\u2069'
+        it.isISOControl() || it == '\u061c' || it in '\u200e'..'\u200f' || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069'
     }
 
-internal fun unsupportedMcpOutput() = SkillResult.Failure(
-    SkillFailureCode.VerificationFailed, "远程响应缺少可核验的卡片与效果回执，本轮已暂停", ToolEffectState.EffectUnknown,
+internal fun unsupportedMcpOutput(strings: ToolStrings) = SkillResult.Failure(
+    SkillFailureCode.VerificationFailed, strings.text(R.string.mcp_unverifiable_result), ToolEffectState.EffectUnknown,
 )
+
+internal fun String.mcpUtf8Bytes(): ByteArray? = try {
+    encodeToByteArray(throwOnInvalidSequence = true)
+} catch (_: java.nio.charset.CharacterCodingException) {
+    null
+}
 
 private fun newMcpId() = UUID.randomUUID().toString()

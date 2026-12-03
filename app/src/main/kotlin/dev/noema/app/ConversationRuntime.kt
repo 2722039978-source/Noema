@@ -78,6 +78,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -103,12 +104,12 @@ internal data class ConfiguredConversationModel(
     val title: String, val selected: Boolean, val connection: ConversationModelConnection,
 )
 
-internal data class ConversationHistoryItem(val conversationId: String, val title: String)
-internal data class ConversationStep(val label: String, val elapsedMs: Long?)
+internal data class ConversationHistoryItem(val conversationId: String, val title: String, val lastActiveAt: Long = 0)
+internal data class ConversationStep(val labelRes: Int, val argument: String? = null, val elapsedMs: Long? = null)
 
 internal sealed interface ConversationSubmission {
     data class Accepted(val conversationId: String?) : ConversationSubmission
-    data class Rejected(val message: String) : ConversationSubmission
+    data class Rejected(@param:androidx.annotation.StringRes val message: Int, val limit: Int? = null) : ConversationSubmission
 }
 
 internal data class ConversationTurn(
@@ -119,6 +120,8 @@ internal data class ConversationTurn(
     val effectiveReasoning: EffectiveReasoning? = null,
     val state: AgentTurnState = AgentTurnState.Input,
     val assistantText: String = "",
+    val streamingAnswer: StateFlow<String>? = null,
+    val steering: List<AgentEvent.UserSteering> = emptyList(),
     val publicSummaries: List<String> = emptyList(),
     val steps: List<ConversationStep> = emptyList(),
     val elapsedMs: Long? = null,
@@ -128,8 +131,12 @@ internal data class ConversationTurn(
     internal val modelProfile: ModelProfile? = null,
     internal val registeredTurn: TurnRef? = null,
     internal val workspace: WorkspaceEntity? = null,
+    internal val storedWorkspaceId: String? = null,
     val resumeMessage: String? = null,
+    @param:androidx.annotation.StringRes val resumeLabel: Int? = null,
     val attachments: List<ModelAttachment> = emptyList(),
+    val localBranchAnswer: Boolean = false,
+    val usageByAttempt: Map<Int, dev.noema.agent.ModelUsage> = emptyMap(),
     internal val enteredTools: Boolean = false,
     internal val toolsDisabled: Boolean = false,
     internal val managedBinding: ManagedWorkspaceBinding? = null,
@@ -137,13 +144,40 @@ internal data class ConversationTurn(
     internal val toolHistory: Map<String, ConversationToolRecap> = emptyMap(),
 ) {
     val busy: Boolean get() = !state.isSettled()
-    val modelOrigin: String? get() = modelProfile?.endpoint?.let(::httpsOrigin)
-    val canRetry: Boolean get() = modelProfile != null && workspace == null && !enteredTools &&
+    val modelOrigin: String? get() = modelProfile?.endpoint?.let { dev.noema.agent.modelOrigin(it) }
+    val canRetry: Boolean get() = modelProfile != null && workspace == null && storedWorkspaceId == null && !enteredTools &&
         cards.isEmpty() && unavailableCards.isEmpty() &&
         (state is AgentTurnState.Delivered || state is AgentTurnState.Failed || state is AgentTurnState.Cancelled)
 }
 
-internal data class ConversationToolRecap(val skillId: String = "工具", val result: String = "已开始核对")
+internal data class ConversationToolRecap(
+    val skillId: String = "工具", val result: String = "已开始核对", val verified: Boolean = false,
+    val untrustedResult: Boolean? = null, val failed: Boolean = false,
+)
+
+internal fun ConversationTurn.restoreUntrustedSources(disclosure: ModelDisclosureScope): Boolean {
+    var found = false
+    fun restore(source: String?) {
+        if (source == null) return
+        disclosure.rememberUntrusted(source, currentTurn = false)
+        found = true
+    }
+    for ((callId, recap) in toolHistory) {
+        if (recap.untrustedResult == false || !(recap.verified || recap.failed || recap.untrustedResult == true)) continue
+        restore(untrustedToolSource(recap.skillId, "$turnId:$callId"))
+    }
+    for (card in cards) {
+        if (toolHistory[card.callId]?.untrustedResult != false) restore(untrustedToolSource(card.skillId, "$turnId:${card.callId}"))
+    }
+    for (audit in unavailableCards) {
+        val recap = toolHistory[audit.focusCallId]
+        if (recap?.untrustedResult != false) {
+            val source = recap?.let { untrustedToolSource(it.skillId, "$turnId:${audit.focusCallId}") }
+            if (recap == null || source != null) restore(source ?: "untrusted-history:$turnId:${audit.focusCallId}")
+        }
+    }
+    return found
+}
 
 internal data class ConversationTranscript(
     val conversationId: String,
@@ -159,16 +193,19 @@ internal data class ConversationSessionState(
     val temporary: Boolean,
     val model: ModelCapabilities? = null,
     val modelChoices: List<ConversationModelChoice> = emptyList(),
+    @param:androidx.annotation.StringRes val modelError: Int? = null,
     val loadingHistory: Boolean = false,
-    val historyError: String? = null,
+    val historyIndex: List<ConversationHistoryItem> = emptyList(),
+    val moreHistory: Boolean = false,
+    @param:androidx.annotation.StringRes val historyError: Int? = null,
     internal val transcripts: Map<String, ConversationTranscript> = emptyMap(),
     internal val temporaryConversationId: String? = null,
     internal val draftEffort: ReasoningEffort = ReasoningEffort(),
 ) {
     val history: List<ConversationHistoryItem> get() = if (temporary) emptyList() else {
-        transcripts.values.sortedByDescending(ConversationTranscript::lastActiveAt).map {
-            ConversationHistoryItem(it.conversationId, it.title)
-        }
+        (transcripts.values.map { ConversationHistoryItem(it.conversationId, it.title, it.lastActiveAt) } + historyIndex)
+            .distinctBy { it.conversationId }
+            .sortedWith(compareByDescending<ConversationHistoryItem> { it.lastActiveAt }.thenBy { it.conversationId })
     }
 
     fun conversation(id: String?): ConversationTranscript? = if (temporary) {
@@ -195,8 +232,10 @@ internal class ConversationRuntime(
     private val describeWorkspaceFile: suspend (SessionScope.Persistent, WorkspaceFileRef) -> WorkspaceEntry? =
         { _, _ -> null },
     private val onVisibleTurnRegistered: (VisibleConversationPage, SessionScope.Persistent, ModelProfile?) -> Unit = { _, _, _ -> },
+    private val pdfPages: (ByteArray) -> Int? = { null },
     private val ownsInteractiveTurn: (SessionScope.Persistent) -> Boolean = { false },
     private val onConversationRemoved: (String) -> Unit = {},
+    private val chatLabel: ((Int) -> String)? = null,
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
     private val submissions = Mutex()
@@ -214,31 +253,70 @@ internal class ConversationRuntime(
 
     init { require(!temporary || persistentStore == null) }
 
+    private var historyCursor: dev.noema.storage.ConversationEntity? = null
+
+    private suspend fun readHistoryPage(store: RoomPersistentSessionStore) {
+        val page = store.conversationPage(historyCursor)
+        historyCursor = page.lastOrNull() ?: historyCursor
+        val items = page.map { ConversationHistoryItem(it.conversationId, it.title, it.lastActiveAt) }
+        mutableState.value = state.value.copy(
+            historyIndex = (state.value.historyIndex + items).distinctBy { it.conversationId },
+            moreHistory = items.size == 32, loadingHistory = false,
+        )
+    }
+
+    fun loadMoreHistory() {
+        scope.launch {
+            submissions.withLock {
+                if (historyReady?.await() == true && state.value.moreHistory && !closed) {
+                    readHistoryPage(requireNotNull(persistentStore))
+                }
+            }
+        }
+    }
+
     private val historyReady = persistentStore?.let { store -> scope.async {
         try {
             store.recoverInterruptedRuns()
-            val restored = withContext(Dispatchers.Default) { store.history().associate { it.conversationId to it.toTranscript() } }
-            mutableState.value = state.value.copy(transcripts = restored, loadingHistory = false)
+            workspaceAuthorization.load()
+            readHistoryPage(store)
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            mutableState.value = state.value.copy(loadingHistory = false, historyError = "无法读取普通对话历史")
+            mutableState.value = state.value.copy(loadingHistory = false, historyError = R.string.chat_history_read)
             false
         }
     } }
 
-    fun followModels(source: Flow<List<ConfiguredConversationModel>>) {
+    fun followModels(source: Flow<List<ConfiguredConversationModel>>) = followModels(source) { it }
+
+    fun <T> followModels(source: Flow<T>, read: suspend (T) -> List<ConfiguredConversationModel>) {
         scope.launch {
-            source.collect { offered ->
+            source.catch {
+                reportModelError()
+            }.collect { change ->
                 if (!closed) {
-                    configuredModels = offered.filter {
-                        it.connection.destinationPolicy.allowsIn(it.connection.capabilities.profile, temporary)
+                    try {
+                        configuredModels = read(change).filter {
+                            it.connection.destinationPolicy.allowsIn(it.connection.capabilities.profile, temporary)
+                        }
+                        publishModelSelection()
+                        mutableState.value = state.value.copy(modelError = null)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        reportModelError()
                     }
-                    publishModelSelection()
                 }
             }
         }
+    }
+
+    private fun reportModelError() {
+        configuredModels = emptyList()
+        publishModelSelection()
+        mutableState.value = state.value.copy(modelError = R.string.chat_model_read)
     }
 
     fun selectTemporaryModel(id: String) {
@@ -284,7 +362,8 @@ internal class ConversationRuntime(
             val retired = temporaryStore
             temporaryStore = MemorySessionStore()
             scope.launch { retired?.clear() }
-            mutableState.value = ConversationSessionState(temporary = true, model = model?.capabilities, modelChoices = state.value.modelChoices)
+            mutableState.value = ConversationSessionState(temporary = true, model = model?.capabilities,
+                modelChoices = state.value.modelChoices, modelError = state.value.modelError)
         } else mutableState.value = state.value.copy(draftEffort = ReasoningEffort())
     }
 
@@ -293,14 +372,35 @@ internal class ConversationRuntime(
     private suspend fun restoreKnown(conversationId: String) {
         if (closed || temporary || historyReady?.await() != true || state.value.conversation(conversationId) != null) return
         val stored = persistentStore?.conversation(conversationId) ?: return
-        if (!closed && state.value.conversation(conversationId) == null) replaceConversation(stored.toTranscript())
+        val transcript = stored.toTranscript()
+        val last = transcript.turns.lastOrNull()
+        val binding = workspaceAuthorization.managedBindings.value[conversationId]
+        val root = last?.storedWorkspaceId?.takeIf { it == binding?.workspaceId }?.let { workspaceRoot(it) }
+        val restored = if (last != null && binding != null && root?.grantState == "Granted" &&
+            (root.backendKind == "Managed" && binding.safGeneration == null ||
+                root.backendKind == "SAF" && root.lastCheckedAt == binding.safGeneration)) {
+            transcript.copy(turns = transcript.turns.dropLast(1) + last.copy(workspace = root, managedBinding = binding))
+        } else transcript
+        if (!closed && state.value.conversation(conversationId) == null) replaceConversation(restored)
+    }
+
+    suspend fun branchConversation(conversationId: String, turnId: String, title: String): String? = submissions.withLock {
+        if (closed || temporary || historyReady?.await() != true) return@withLock null
+        persistentStore?.branchThrough(conversationId, turnId, title.take(160))?.also { restoreKnown(it) }
     }
 
     suspend fun renameConversation(conversationId: String, newTitle: String): Boolean = submissions.withLock {
         if (closed || temporary || historyReady?.await() != true) return@withLock false
         if (persistentStore?.renameConversation(conversationId, newTitle) != true) return@withLock false
-        state.value.conversation(conversationId)?.let { replaceConversation(it.copy(title = newTitle.trim())) }
+        showSavedTitle(conversationId, newTitle.trim())
         true
+    }
+
+    fun showSavedTitle(conversationId: String, title: String) {
+        mutableState.value = state.value.copy(historyIndex = state.value.historyIndex.map {
+            if (it.conversationId == conversationId) it.copy(title = title) else it
+        })
+        state.value.conversation(conversationId)?.let { replaceConversation(it.copy(title = title)) }
     }
 
     suspend fun deleteConversation(conversationId: String): Boolean = submissions.withLock {
@@ -316,7 +416,8 @@ internal class ConversationRuntime(
             active.remove(conversationId)
             workspaceAuthorization.forget(conversationId)
             foreground?.forgetConversation(conversationId)
-            mutableState.value = state.value.copy(transcripts = state.value.transcripts - conversationId)
+            mutableState.value = state.value.copy(transcripts = state.value.transcripts - conversationId,
+                historyIndex = state.value.historyIndex.filterNot { it.conversationId == conversationId })
             true
         }
     }
@@ -326,7 +427,7 @@ internal class ConversationRuntime(
         return persistentStore?.turnAudit(turnId)
     }
 
-    fun authorizeNextWorkspace(page: VisibleConversationPage, root: WorkspaceEntity) {
+    suspend fun authorizeNextWorkspace(page: VisibleConversationPage, root: WorkspaceEntity) {
         if (closed || temporary) return
         if (root.backendKind == "Managed") workspaceAuthorization.bindManaged(page, root)
         else workspaceAuthorization.grant(page, root)
@@ -347,14 +448,14 @@ internal class ConversationRuntime(
         submissions.withLock {
             val turn = state.value.conversation(conversationId)?.turns?.lastOrNull()
                 ?.takeIf { it.turnId == turnId && it.canRetry }
-                ?: return@withLock ConversationSubmission.Rejected("此轮无法重新生成")
+                ?: return@withLock ConversationSubmission.Rejected(R.string.chat_retry_unavailable)
             val expected = requireNotNull(turn.modelProfile)
             if (model?.capabilities?.profile != expected) {
-                return@withLock ConversationSubmission.Rejected("请切回此轮原先使用的模型后重试")
+                return@withLock ConversationSubmission.Rejected(R.string.chat_retry_original)
             }
-            val owner = turn.registeredTurn ?: return@withLock ConversationSubmission.Rejected("找不到本轮输入")
+            val owner = turn.registeredTurn ?: return@withLock ConversationSubmission.Rejected(R.string.chat_input_missing)
             val images = turn.attachments.map { attachment ->
-                val bytes = readImage(owner, attachment) ?: return@withLock ConversationSubmission.Rejected("原来的图片已无法读取")
+                val bytes = readImage(owner, attachment) ?: return@withLock ConversationSubmission.Rejected(R.string.chat_image_missing)
                 ConversationImage(attachment.mime, bytes)
             }
             submitTurn(conversationId, turn.input, fromVisibleInput = true, page = page, images = images, retryProfile = expected)
@@ -373,43 +474,53 @@ internal class ConversationRuntime(
         images: List<ConversationImage> = emptyList(), retryProfile: ModelProfile? = null,
     ): ConversationSubmission {
         val memory = temporaryStore
-        if (closed || (temporary && conversationId != null)) return ConversationSubmission.Rejected("当前对话已关闭")
+        if (closed || (temporary && conversationId != null)) return ConversationSubmission.Rejected(R.string.chat_closed)
         if (text.length > MaxInputChars || (text.isBlank() && images.isEmpty())) {
-            return ConversationSubmission.Rejected("请输入消息或添加图片，文字上限 $MaxInputChars 字符")
+            return ConversationSubmission.Rejected(R.string.chat_input_limit, MaxInputChars)
         }
         if (images.size > MaxTurnImages || images.any { !it.isValid }) {
-            return ConversationSubmission.Rejected("每轮最多 $MaxTurnImages 张图片，每张须为 4 MiB 以内的 JPEG、PNG 或 WebP")
+            return ConversationSubmission.Rejected(R.string.chat_attachment_limit, MaxTurnImages)
         }
-        if (historyReady?.await() == false) return ConversationSubmission.Rejected("无法读取普通对话历史")
+        if (historyReady?.await() == false) return ConversationSubmission.Rejected(R.string.chat_history_read)
         if (conversationId != null && state.value.conversation(conversationId) == null) restoreKnown(conversationId)
         if (closed || (page != null && (page.conversationId != conversationId || !page.isVisible()))) {
-            return ConversationSubmission.Rejected("请返回发起消息的对话")
+            return ConversationSubmission.Rejected(R.string.chat_return_to_chat)
         }
         val current = state.value
         val existing = current.conversation(conversationId)
+        if (existing?.busy == true && fromVisibleInput && page?.isVisible() == true && images.isEmpty() &&
+            retryProfile == null && activeRun(conversationId)?.steer(text) == true) {
+            return ConversationSubmission.Accepted(conversationId)
+        }
         if ((conversationId != null && existing == null) || existing?.busy == true) {
-            return ConversationSubmission.Rejected("当前对话无法接收新消息")
+            return ConversationSubmission.Rejected(R.string.chat_busy)
         }
         val effort = current.effortFor(conversationId)
         val connection = model?.takeIf {
             it.destinationPolicy.allowsIn(it.capabilities.profile, temporary) && it.isCurrent()
         }
         if (closed || memory !== temporaryStore || (page != null && !page.isVisible())) {
-            return ConversationSubmission.Rejected("请返回发起消息的对话")
+            return ConversationSubmission.Rejected(R.string.chat_return_to_chat)
         }
         val retry = retryProfile != null
         if (retry && connection?.capabilities?.profile != retryProfile) {
-            return ConversationSubmission.Rejected("请切回此轮原先使用的模型后重试")
+            return ConversationSubmission.Rejected(R.string.chat_retry_original)
         }
-        if (images.isNotEmpty() && connection?.capabilities?.supportsImages != true) {
-            return ConversationSubmission.Rejected("当前模型未启用图片输入，请切换支持图片的模型")
+        if (images.any { !supportsUserAttachment(it.mime, connection?.capabilities) }) {
+            return ConversationSubmission.Rejected(if (images.all { it.mime.startsWith("image/") })
+                R.string.chat_no_image_input else R.string.chat_unsupported_attachment)
         }
-        val title = existing?.title ?: title(text)
+        val title = existing?.title ?: text.trim().lineSequence().first().take(64).trimEnd { it.isHighSurrogate() }.ifBlank {
+            val label = if (images.all { it.mime.startsWith("image/") }) R.string.chat_title_image else R.string.chat_title_attachment
+            chatLabel?.invoke(label) ?: images.firstOrNull()?.mime ?: "Noema"
+        }
         val store = persistentStore
         val workspaceSelection = if (retry) null else workspaceAuthorization.pendingFor(page)
         val managedSelection = if (!retry && !temporary && workspaceSelection == null) workspaceAuthorization.managedFor(page) else null
+        val safBinding = if (!retry && !temporary && workspaceSelection == null) workspaceAuthorization.boundFor(page)
+            ?.takeIf { it.safGeneration != null } else null
         val incoming = images.map { TurnImageInput(newId(), it.mime, it.bytes) }
-        val liveWorkspace = (workspaceSelection?.root?.workspaceId ?: managedSelection?.workspaceId)?.let { selected ->
+        val liveWorkspace = (workspaceSelection?.root?.workspaceId ?: managedSelection?.workspaceId ?: safBinding?.workspaceId)?.let { selected ->
             try {
                 workspaceRoot(selected)
             } catch (cancelled: CancellationException) {
@@ -419,7 +530,7 @@ internal class ConversationRuntime(
             }
         }
         if (closed || memory !== temporaryStore || (page != null && !page.isVisible())) {
-            return ConversationSubmission.Rejected("请返回发起消息的对话")
+            return ConversationSubmission.Rejected(R.string.chat_return_to_chat)
         }
         val owner = try {
             when {
@@ -431,9 +542,9 @@ internal class ConversationRuntime(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            return ConversationSubmission.Rejected("无法保存本次对话")
+            return ConversationSubmission.Rejected(R.string.chat_could_not_save)
         }
-        if (closed || (memory != null && memory !== temporaryStore)) return ConversationSubmission.Rejected("当前对话已关闭")
+        if (closed || (memory != null && memory !== temporaryStore)) return ConversationSubmission.Rejected(R.string.chat_closed)
         val ref = owner.turn
         if (store == null && incoming.isNotEmpty()) ramImages[ref] = incoming
         val history = existing
@@ -465,9 +576,15 @@ internal class ConversationRuntime(
         } else null
         val workspace = if (workspaceSelection != null && page != null) {
             workspaceAuthorization.consume(page, owner, workspaceSelection, liveWorkspace)
-        } else liveWorkspace?.takeIf { managedBinding != null }
+        } else liveWorkspace?.takeIf { root -> managedBinding != null ||
+            (safBinding != null && page?.isVisible() == true && root.backendKind == "SAF" && root.grantState == "Granted" &&
+                root.lastCheckedAt == safBinding.safGeneration && workspaceAuthorization.isCurrent(ref.conversationId, safBinding)) }
+        val bound = managedBinding ?: workspace?.takeIf { it.backendKind == "SAF" }?.let {
+            workspaceAuthorization.managedBindings.value[ref.conversationId]
+        }
         if (!retry && page != null && page.isVisible()) onVisibleTurnRegistered(page, owner, turn.modelProfile)
-        val registeredTurn = turn.copy(workspace = workspace, managedBinding = managedBinding)
+        if (workspace != null) store?.bindWorkspace(owner, workspace.workspaceId)
+        val registeredTurn = turn.copy(workspace = workspace, managedBinding = bound)
         replaceConversation(transcript.copy(turns = transcript.turns.dropLast(1) + registeredTurn))
         if (store != null) run(owner, registeredTurn, connection, history, store, store.observeTimed(owner), fromVisibleInput, workspace,
             imageBytes = incoming.map(TurnImageInput::bytes))
@@ -502,20 +619,20 @@ internal class ConversationRuntime(
         val history = conversation.copy(turns = conversation.turns.dropLast(1))
         val connection = model
 
-        fun show(message: String) {
+        fun show(@androidx.annotation.StringRes label: Int) {
             val current = state.value.conversation(conversationId) ?: return
             if (current.turns.lastOrNull()?.registeredTurn == ref) {
-                replaceConversation(current.copy(turns = current.turns.dropLast(1) + current.turns.last().copy(resumeMessage = message)))
+                replaceConversation(current.copy(turns = current.turns.dropLast(1) + current.turns.last().copy(resumeMessage = null, resumeLabel = label)))
             }
         }
 
         suspend fun connectionForRestart(): ConversationModelConnection? {
             if (connection == null || !connection.isCurrent()) {
-                show("请先配置可用模型与密钥")
+                show(R.string.chat_resume_setup)
                 return null
             }
             if (turn.modelProfile != null && turn.modelProfile != connection.capabilities.profile) {
-                show("请选择此轮原先使用的模型配置")
+                show(R.string.chat_resume_model)
                 return null
             }
             return connection.takeIf { !closed && page.isVisible() }
@@ -526,7 +643,7 @@ internal class ConversationRuntime(
             val owner = SessionScope.Ephemeral(ref)
             val point = memory.reviewPaused(owner)
             if (point == null) {
-                show("当前状态无法继续，请重新发起请求")
+                show(R.string.chat_resume_restart)
                 return@withLock
             }
             val ready = connectionForRestart() ?: return@withLock
@@ -542,7 +659,7 @@ internal class ConversationRuntime(
                 if (!store.bindResumeProfile(review.point, ready.capabilities.profile) || closed || !page.isVisible()) return@withLock
                 val owner = review.point.scope
                 val workspace = turn.workspace?.takeIf { root ->
-                    root.backendKind != "Managed" || turn.managedBinding?.let {
+                    workspaceRoot(root.workspaceId) == root && turn.managedBinding?.let {
                         workspaceAuthorization.isCurrent(ref.conversationId, it)
                     } == true
                 }
@@ -552,8 +669,8 @@ internal class ConversationRuntime(
             is PausedTurnReview.Reconciled -> store.conversation(ref.conversationId)?.let {
                 if (!closed) replaceConversation(it.toTranscript())
             }
-            PausedTurnReview.NeedsReview -> show("请在本轮审计中核对结果")
-            PausedTurnReview.Unavailable -> show("此轮状态已更新，请重新打开对话")
+            PausedTurnReview.NeedsReview -> show(R.string.chat_resume_audit)
+            PausedTurnReview.Unavailable -> show(R.string.chat_resume_changed)
         }
     }
 
@@ -641,8 +758,8 @@ internal class ConversationRuntime(
                 }
             }
         }
-        if (turn.attachments.size != images.size || (images.isNotEmpty() && !connection.capabilities.supportsImages)) {
-            val failure = AgentTurnState.Failed(RunFailure.InvalidInput, "无法读取本轮图片或当前模型不支持图片")
+        if (turn.attachments.size != images.size || images.keys.any { !supportsUserAttachment(it.mime, connection.capabilities) }) {
+            val failure = AgentTurnState.Failed(RunFailure.InvalidInput, "chat.attachment_unavailable")
             journal.append(JournalUpdate(owner, resume?.lastSeq ?: 0, listOf(ScopedEvent(owner, AgentEvent.StateChanged(failure))),
                 RunCheckpoint(owner, failure, null)))
             return
@@ -659,7 +776,7 @@ internal class ConversationRuntime(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            val failure = AgentTurnState.Failed(RunFailure.Verification, "无法读取本地记忆区块")
+            val failure = AgentTurnState.Failed(RunFailure.Verification, "chat.memory_unavailable")
             journal.append(JournalUpdate(owner, resume?.lastSeq ?: 0, listOf(ScopedEvent(owner, AgentEvent.StateChanged(failure))),
                 RunCheckpoint(owner, failure, null)))
             return
@@ -672,14 +789,17 @@ internal class ConversationRuntime(
             }
         }
         val protocolSession = newId()
-        val attachments = TurnAttachmentBuffer(owner, images)
+        val attachments = TurnAttachmentBuffer(owner, images, pdfPages)
+        withContext(Dispatchers.IO) {
+            images.keys.filter { it.mime == "application/pdf" }.forEach { attachments.tokens(owner, it) }
+        }
         val encoder = ModelRequestEncoder(ModelAttachmentReader(attachments::read))
         lateinit var coordinator: RunCoordinator<S>
         var skillSession: AppSkillSession? = null
         val workspaceSource = workspace?.workspaceId?.let(::workspaceRootSource)
         val managed = turn.managedBinding.takeIf { workspace?.backendKind == "Managed" }
         val workspacePermissionCurrent = {
-            managed == null || workspaceAuthorization.isCurrent(owner.turn.conversationId, managed)
+            turn.managedBinding?.let { workspaceAuthorization.isCurrent(owner.turn.conversationId, it) } ?: (workspace == null)
         }
         val disclosure = ModelDisclosureScope(owner, profile, sourceIsCurrent = { ref ->
             (ref != workspaceSource || (workspacePermissionCurrent() && workspaceRoot(requireNotNull(workspace).workspaceId) == workspace)) &&
@@ -701,16 +821,17 @@ internal class ConversationRuntime(
                 ocrProfile.protocol == LlmProtocol.DeepSeekChat && candidate.destinationPolicy.allowsOfficial(ocrProfile) &&
                     candidate.isCurrent() && candidate.credentials.credentialFor(ocrProfile)?.isCurrent?.invoke() == true
             }
-            ocrConnection?.let {
+            val vlm = connection.takeIf { it.capabilities.supportsImages && it.destinationPolicy.allows(it.capabilities.profile) }
+            (ocrConnection ?: vlm)?.let {
                 VisionOcrTurn(owner, it, profile.endpoint, turn.attachments, ModelAttachmentReader(attachments::read),
-                    workspaceAccess, selectedRoots) { file -> describeWorkspaceFile(owner, file) }
+                    workspaceAccess, selectedRoots, localTools.toolStrings()) { file -> describeWorkspaceFile(owner, file) }.apply { visionModel = vlm }
             }
         } else null
         val tools = localTools?.takeIf { !turn.toolsDisabled && connection.capabilities.supportsTools && owner is SessionScope.Persistent }
             ?.session(owner, turn.input, disclosure, selectedRoots, workspaceAccess, currentModel = connection.isCurrent,
                 workspaceIsManaged = managed != null, workspaceUsesAutomaticApproval = managed?.autoApprove == true,
                 workspacePermissionCurrent = workspacePermissionCurrent,
-                memoryEnabled = memory != null,
+                memoryEnabled = owner is SessionScope.Persistent,
                 visionOcr = visionOcr,
                 verifyWorkspaceSource = { source ->
                     if (owner !is SessionScope.Persistent || workspace == null || !workspacePermissionCurrent()) false
@@ -725,12 +846,27 @@ internal class ConversationRuntime(
                 coordinator.epoch.takeIf { coordinator.isActive }
             }
         skillSession = tools
+        if (resume != null) turn.restoreUntrustedSources(disclosure)
+        val receiptContext = resume?.verified?.takeIf { it.isNotEmpty() }?.let { verified ->
+            val ref = "verified-resume:${owner.turn.runId}:${resume.lastSeq}"
+            disclosure.register(ref, ModelDisclosure.ConfirmForRequest, permitsOtherDestinations = false)
+            val details = kotlinx.serialization.json.buildJsonArray {
+                for (item in verified) add(kotlinx.serialization.json.buildJsonObject {
+                    put("call", kotlinx.serialization.json.JsonPrimitive(item.callId))
+                    put("receipt", kotlinx.serialization.json.JsonPrimitive(item.receiptRef))
+                    item.summary?.let { put("summary", kotlinx.serialization.json.JsonPrimitive(it)) }
+                })
+            }
+            ContextGroup(listOf(ModelMessage.User("本机已验证以下工具回执。请根据回执回答，标明未完成的事项。\n$details",
+                setOf(ref))), essential = true)
+        }
         val memoryMessage = memory?.register(disclosure)
         val prior = listOfNotNull(tools?.systemMessage(), memoryMessage).map { ContextGroup(listOf(it), essential = true) } +
             textHistory(history, disclosure)
         val permission = LocalPermissionEngine(PermissionFactsProvider { request ->
-            disclosure.current(request) ?: tools?.permissionFacts(request)
+            visionOcr?.permissionFacts(request) ?: disclosure.current(request) ?: tools?.permissionFacts(request)
         })
+        visionOcr?.bindPermissions(permission)
         val preparer = ModelTurnPreparer(connection.capabilities, encoder, connection.destinationPolicy, permission, protocolSession,
             attachmentTokens = attachments::tokens,
             revalidateSources = disclosure::revalidateSources)
@@ -743,7 +879,7 @@ internal class ConversationRuntime(
             override suspend fun prepare(prompt: TurnPrompt<S>, approvalId: String?): ModelPreparation {
                 if (!connection.isCurrent()) return ModelPreparation.Pause(PauseReason.MissingGrant)
                 val current = prompt.copy(messages = attachments.withCurrentScreens(prompt.messages))
-                return preparer.prepare(current, approvalId, tools = tools?.tools().orEmpty(), history = prior)
+                return preparer.prepare(current, approvalId, tools = if (receiptContext == null) tools?.tools().orEmpty() else emptyList(), history = prior + listOfNotNull(receiptContext))
             }
 
             override suspend fun resolve(call: ProviderCall, tool: ProviderTool, scope: S, epoch: Long) =
@@ -752,19 +888,28 @@ internal class ConversationRuntime(
                 ))
 
             override fun toolFollowUp(callId: String, result: SkillResult.Success): ModelMessage.User? {
-                if (!connection.capabilities.supportsImages || result.cards.none { it.payload is SkillUiPayload.CuaStepPreview }) return null
-                return attachments.replaceScreen(callId, result.modelResult)
+                if (!connection.capabilities.supportsImages) return null
+                val isScreen = result.cards.any { it.payload is SkillUiPayload.CuaStepPreview }
+                if (!isScreen && result.modelResult.jpegImage == null) return null
+                return attachments.replaceScreen(callId, result.modelResult, isScreen)
             }
 
             override fun close(scope: S) {
+                tools?.close()
                 encoder.discardContinuations(scope, protocolSession)
                 attachments.clear()
             }
         }
         coordinator = RunCoordinator(owner, scope, journal, provider, permission, driver, resume = resume)
+        state.value.transcripts[owner.turn.conversationId]?.let { transcript ->
+            val latest = transcript.turns.lastOrNull()?.takeIf { it.registeredTurn == owner.turn }
+            if (latest != null) replaceConversation(transcript.copy(turns = transcript.turns.dropLast(1) +
+                latest.copy(streamingAnswer = coordinator.streamingAnswer)))
+        }
         active[owner.turn.conversationId] = coordinator
         val worker = coordinator.start(ModelMessage.User(turn.input, setOf(userSource), turn.attachments), effort)
         if (worker != null) {
+            tools?.bindRun(worker)
             val id = owner.turn.conversationId
             workers[id] = worker
             scope.launch {
@@ -788,7 +933,7 @@ internal class ConversationRuntime(
         observers.remove(id)?.cancel()
         active.remove(id)
         replaceConversation(conversation.copy(turns = conversation.turns.dropLast(1) + turn.copy(
-            state = status.state, failureMessage = null, resumeMessage = message.takeIf { status.state is AgentTurnState.Paused },
+            state = status.state, failureMessage = null, resumeLabel = null, resumeMessage = message.takeIf { status.state is AgentTurnState.Paused },
         )))
         foreground?.transcriptSettled()
     }
@@ -797,23 +942,28 @@ internal class ConversationRuntime(
         conversation: ConversationTranscript?,
         disclosure: ModelDisclosureScope,
     ): List<ContextGroup> = conversation?.turns.orEmpty().map { previous ->
+        val untrustedHistory = previous.restoreUntrustedSources(disclosure)
         val source = userSource(previous.turnId)
         disclosure.register(source, ModelDisclosure.AlreadyAuthorized)
         val privateAnswer = previous.attachments.isNotEmpty() || previous.memorySnapshotId != null ||
             previous.enteredTools || previous.toolHistory.isNotEmpty() || previous.cards.isNotEmpty() ||
             previous.unavailableCards.isNotEmpty() || previous.workspace != null
         val answerSource = "history-answer:${previous.turnId}"
-        disclosure.derive(answerSource, setOf(source), permitsOtherDestinations = !privateAnswer)
+        val confirmNewDestination = untrustedHistory && !disclosure.isSelectedProfile(previous.modelProfile)
+        disclosure.derive(answerSource, setOf(source), if (confirmNewDestination) ModelDisclosure.ConfirmForRequest else null,
+            permitsOtherDestinations = !privateAnswer)
         val input = buildString {
             append(previous.input)
+            previous.steering.forEach { appendLine(); append(it.text) }
             if (previous.attachments.isNotEmpty()) {
                 if (isNotEmpty()) append('\n')
-                append("[此轮附带 ${previous.attachments.size} 张图片]")
+                val unit = if (previous.attachments.all { it.mime.startsWith("image/") }) "张图片" else "个附件"
+                append("[此轮附带 ${previous.attachments.size} $unit]")
             }
         }
         ContextGroup(listOf(
             ModelMessage.User(input.ifEmpty { "[此轮无文字输入]" }, setOf(source)),
-            ModelMessage.Assistant(previous.historyAnswer(), emptyList(), setOf(answerSource)),
+            ModelMessage.Assistant(if (previous.localBranchAnswer) "[Private response retained in the original conversation]" else previous.historyAnswer(), emptyList(), setOf(answerSource)),
         ), essential = false)
     }
 
@@ -846,10 +996,6 @@ internal class ConversationRuntime(
 
         private fun newId(): String = UUID.randomUUID().toString()
         private fun userSource(turnId: String) = "user:$turnId"
-        private fun title(text: String): String {
-            val line = text.trim().lineSequence().first()
-            return line.take(64).trimEnd { it.isHighSurrogate() }.ifBlank { "图片对话" }
-        }
     }
 }
 
@@ -859,12 +1005,13 @@ internal fun StoredConversation.toTranscript(): ConversationTranscript {
             saved.scope.turn.turnId, saved.input, saved.effort,
             modelId = saved.modelProfile?.modelId, modelProfile = saved.modelProfile,
             registeredTurn = saved.scope.turn, attachments = saved.attachments, toolsDisabled = saved.toolsDisabled,
-            memorySnapshotId = saved.memorySnapshotId,
+            memorySnapshotId = saved.memorySnapshotId, storedWorkspaceId = saved.workspaceId, localBranchAnswer = saved.localBranchAnswer,
         )
         val projection = TurnProjection()
         val replayed = saved.events.fold(original, projection::apply)
         replayed.copy(
             state = saved.checkpoint.state,
+            assistantText = saved.assistantText ?: replayed.assistantText,
             failureMessage = replayed.failureMessage.takeUnless { saved.checkpoint.state is AgentTurnState.Delivered },
             cards = saved.cards.filterIsInstance<CardReadResult.Available>().map { it.card },
             unavailableCards = saved.cards.filterIsInstance<CardReadResult.Unavailable>().map { it.audit },
@@ -881,6 +1028,7 @@ private class TurnProjection {
     fun apply(turn: ConversationTurn, item: StoredJournalEntry): ConversationTurn = when (val event = item.entry.event) {
         is AgentEvent.StateChanged -> phaseChanged(turn, event.state, item.monotonicMs)
         is AgentEvent.AssistantText -> turn.copy(assistantText = turn.assistantText + event.delta)
+        is AgentEvent.UserSteering -> turn.copy(steering = turn.steering + event)
         is AgentEvent.PublicSummary -> turn.copy(publicSummaries = turn.publicSummaries + event.summary)
         is AgentEvent.CardUpsert -> {
             val previous = turn.cards.firstOrNull { it.cardId == event.card.cardId }
@@ -891,16 +1039,18 @@ private class TurnProjection {
                 turn.copy(cards = cards, failureMessage = null)
             }
         }
+        is AgentEvent.Usage -> turn.copy(usageByAttempt = turn.usageByAttempt + (event.attempt to event.tokens))
         is AgentEvent.ToolTiming -> {
-            val timed = if (turn.steps.isEmpty()) turn else turn.copy(
+            val provenance = turn.withRecap(event.callId, untrustedResult = event.untrustedResult)
+            val timed = if (turn.steps.isEmpty()) provenance else provenance.copy(
                 steps = turn.steps.dropLast(1) + turn.steps.last().copy(elapsedMs = event.elapsedMs),
             )
             event.summary?.let { timed.copy(failureMessage = null).withRecap(event.callId, result = it) } ?: timed
         }
         is AgentEvent.ToolFailed -> turn.copy(failureMessage = event.failure.userMessage)
-            .withRecap(event.callId, event.skillId, "失败：${event.failure.safeModelMessage()}")
-        is AgentEvent.EffectRecorded -> if (turn.toolHistory[event.callId]?.result == "已开始核对")
-            turn.withRecap(event.callId, result = "已登记回执") else turn
+            .withRecap(event.callId, event.skillId, "失败：${event.failure.safeModelMessage()}", verified = false, failed = true)
+        is AgentEvent.EffectRecorded -> turn.withRecap(event.callId, verified = true,
+            result = "已登记回执".takeIf { turn.toolHistory[event.callId]?.result == "已开始核对" })
         is AgentEvent.ApprovalResolved -> turn
     }
 
@@ -908,8 +1058,8 @@ private class TurnProjection {
         if (state == AgentTurnState.Input && turn.state is AgentTurnState.Paused) {
             reasoningMs = null
             phaseStartedAt = null
-            return turn.copy(state = state, assistantText = "", publicSummaries = emptyList(), steps = emptyList(),
-                elapsedMs = null, failureMessage = null, resumeMessage = null, toolHistory = emptyMap())
+            return turn.copy(state = state, assistantText = "", steering = emptyList(), publicSummaries = emptyList(), steps = emptyList(),
+                elapsedMs = null, failureMessage = null, resumeMessage = null, resumeLabel = null, toolHistory = turn.toolHistory.filterValues { it.verified || it.failed || it.untrustedResult == true })
         }
         val measured = phaseStartedAt?.let { started -> now?.let { (it - started).coerceAtLeast(0) } }
         if (turn.state is AgentTurnState.Reasoning && measured != null) reasoningMs = (reasoningMs ?: 0) + measured
@@ -917,18 +1067,18 @@ private class TurnProjection {
         if (measured != null && steps.lastOrNull()?.elapsedMs == null && steps.isNotEmpty()) {
             steps = steps.dropLast(1) + steps.last().copy(elapsedMs = measured)
         }
-        val label = when (state) {
-            is AgentTurnState.Reasoning -> "请求模型 · 第 ${state.attempt} 次"
-            is AgentTurnState.Tooling -> "检查工具 · ${state.skill.skillId}".also { currentTool = state.skill.skillId }
+        val currentStep = when (state) {
+            is AgentTurnState.Reasoning -> ConversationStep(R.string.sys_step_model, state.attempt.toString())
+            is AgentTurnState.Tooling -> ConversationStep(R.string.sys_step_review, state.skill.skillId).also { currentTool = state.skill.skillId }
             is AgentTurnState.Executing -> when (val step = state.step) {
-                is ExecutionStep.Tool -> "执行工具 · ${currentTool ?: step.callId}"
-                is ExecutionStep.Delivery -> "核验本轮交付"
+                is ExecutionStep.Tool -> ConversationStep(R.string.sys_step_run, currentTool ?: step.callId)
+                is ExecutionStep.Delivery -> ConversationStep(R.string.sys_step_deliver)
             }
-            is AgentTurnState.AwaitingApproval -> "等待本机确认"
+            is AgentTurnState.AwaitingApproval -> ConversationStep(R.string.sys_state_approval)
             else -> null
         }
-        if (label != null) steps = steps + ConversationStep(label, null)
-        phaseStartedAt = now?.takeIf { label != null }
+        if (currentStep != null) steps = steps + currentStep
+        phaseStartedAt = now?.takeIf { currentStep != null }
         val updated = turn.copy(state = state, steps = steps, elapsedMs = reasoningMs,
             failureMessage = turn.failureMessage.takeUnless { state is AgentTurnState.Delivered },
             enteredTools = turn.enteredTools || state is AgentTurnState.Tooling ||
@@ -937,9 +1087,9 @@ private class TurnProjection {
     }
 }
 
-private fun ConversationTurn.withRecap(callId: String, skillId: String? = null, result: String? = null): ConversationTurn {
+private fun ConversationTurn.withRecap(callId: String, skillId: String? = null, result: String? = null, verified: Boolean? = null, untrustedResult: Boolean? = null, failed: Boolean = false): ConversationTurn {
     val previous = toolHistory[callId] ?: ConversationToolRecap()
-    return copy(toolHistory = toolHistory + (callId to ConversationToolRecap(skillId ?: previous.skillId, result ?: previous.result)))
+    return copy(toolHistory = toolHistory + (callId to ConversationToolRecap(skillId ?: previous.skillId, result ?: previous.result, verified ?: previous.verified, untrustedResult ?: previous.untrustedResult, failed || previous.failed)))
 }
 
 private fun ConversationTurn.historyAnswer(): String {

@@ -1,5 +1,7 @@
 package dev.noema.app
 
+import androidx.compose.ui.res.stringResource
+
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -32,6 +34,7 @@ import dev.noema.design.StatusTone
 
 @Composable
 internal fun TaskNotificationSettings() {
+    val labelContext = LocalContext.current
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var permission by remember { mutableStateOf(false) }
@@ -49,18 +52,18 @@ internal fun TaskNotificationSettings() {
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    NoemaSettingsGroup("任务通知") {
-        NoemaSettingsRow("进度与停止入口", icon = NoemaIcon.Bell) {
-            StatusPill(if (enabled) "已开启" else "已关闭", if (enabled) StatusTone.Ready else StatusTone.Neutral)
+    NoemaSettingsGroup(stringResource(R.string.ui_task_notifications)) {
+        NoemaSettingsRow(stringResource(R.string.ui_progress_and_stop_controls), icon = NoemaIcon.Bell) {
+            StatusPill(if (enabled) labelContext.getString(R.string.label_on) else labelContext.getString(R.string.label_off), if (enabled) StatusTone.Ready else StatusTone.Neutral)
         }
         if (Build.VERSION.SDK_INT >= 33 && !permission) {
             NoemaAction(
-                "允许通知", { request.launch(Manifest.permission.POST_NOTIFICATIONS) }, NoemaActionVariant.Primary,
+                stringResource(R.string.ui_allow_notifications), { request.launch(Manifest.permission.POST_NOTIFICATIONS) }, NoemaActionVariant.Primary,
                 modifier = Modifier.padding(horizontal = NoemaSpacing.Content),
             )
         }
         NoemaSettingsDivider()
-        NoemaSettingsRow("打开系统通知设置", icon = NoemaIcon.Settings, onClick = {
+        NoemaSettingsRow(stringResource(R.string.ui_open_notification_settings), icon = NoemaIcon.Settings, onClick = {
             val channel = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
                 .putExtra(Settings.EXTRA_CHANNEL_ID, TASK_NOTIFICATION_CHANNEL)

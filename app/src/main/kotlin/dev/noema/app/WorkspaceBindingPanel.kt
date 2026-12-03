@@ -1,5 +1,9 @@
 package dev.noema.app
 
+import androidx.compose.ui.platform.LocalContext
+
+import androidx.compose.ui.res.stringResource
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +22,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,19 +60,22 @@ internal fun WorkspaceBindingCapsule(
     page: VisibleConversationPage,
     onOpenWorkspaces: () -> Unit,
 ) {
+    val labelContext = LocalContext.current
+    LaunchedEffect(authorization) { authorization.load() }
     val roots by remember(store) { store.roots() }.collectAsStateWithLifecycle(emptyList())
     val bindings by authorization.managedBindings.collectAsStateWithLifecycle()
     val safSelection by authorization.safSelection.collectAsStateWithLifecycle()
     val binding = bindings[page.conversationId]
     val oneTurn = safSelection?.takeIf { it.matches(page) }?.root
     val managed = roots.firstOrNull { it.workspaceId == binding?.workspaceId && it.backendKind == "Managed" && it.grantState == "Granted" }
-    val current = oneTurn ?: managed
+    val current = oneTurn ?: managed ?: roots.firstOrNull { it.workspaceId == binding?.workspaceId &&
+        it.backendKind == "SAF" && it.lastCheckedAt == binding.safGeneration && it.grantState == "Granted" }
     val tone = if (current == null) StatusTone.Neutral else StatusTone.Active
     var open by remember(page.id) { mutableStateOf(false) }
     Surface(
         onClick = { open = true },
         modifier = Modifier.widthIn(max = 170.dp).padding(horizontal = NoemaSpacing.ExtraSmall)
-            .semantics { contentDescription = "工作区 · ${current?.displayName ?: "未挂载工作区"}" },
+            .semantics { contentDescription = labelContext.getString(R.string.workspace_capsule, current?.displayTitle(labelContext) ?: labelContext.getString(R.string.label_no_workspace_bound)) },
         shape = NoemaShapes.Pill,
         color = tone.background,
     ) {
@@ -77,7 +85,7 @@ internal fun WorkspaceBindingCapsule(
             horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.ExtraSmall),
         ) {
             IconGlyph(NoemaIcon.Folder, Modifier.size(16.dp), color = tone.foreground)
-            Text(current?.displayName ?: "未挂载工作区", Modifier.weight(1f, fill = false),
+            Text(current?.displayTitle(labelContext) ?: labelContext.getString(R.string.label_no_workspace_bound), Modifier.weight(1f, fill = false),
                 maxLines = 1, overflow = TextOverflow.Ellipsis, style = NoemaTypography.Micro, color = tone.foreground)
             IconGlyph(NoemaIcon.ChevronRight, Modifier.size(14.dp), color = tone.foreground)
         }
@@ -96,47 +104,49 @@ internal fun WorkspaceBindingCapsule(
             Surface(Modifier.widthIn(max = 520.dp).fillMaxWidth(), shape = NoemaShapes.Card, color = NoemaColors.Surface) {
                 Column(Modifier.heightIn(max = 580.dp).verticalScroll(rememberScrollState()).padding(NoemaSpacing.Content),
                     verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Medium)) {
-                    Text("挂载工作区", style = NoemaTypography.Title, color = NoemaColors.Ink)
+                    Text(stringResource(R.string.ui_attach_workspace), style = NoemaTypography.Title, color = NoemaColors.Ink)
                     NoemaSettingsGroup {
-                        NoemaSettingsRow("自管工作区免逐次确认，保留一键撤销", "开启后，此对话可读写自管文件并向当前模型回传。", NoemaIcon.Shield) {
+                        NoemaSettingsRow(stringResource(R.string.ui_skip_individual_confirmations_in_managed_workspaces_and), labelContext.getString(R.string.label_this_chat_can_read_and_write_managed), NoemaIcon.Shield) {
                             Switch(checked = binding?.autoApprove?.takeIf { managed != null } ?: newAutomatic, onCheckedChange = { enabled ->
                                 if (!isTrusted()) dismiss()
                                 else {
                                     newAutomatic = enabled
-                                    if (managed != null) authorization.setAutomatic(page, enabled)
+                                    if (managed != null) scope.launch { authorization.setAutomatic(page, enabled) }
                                 }
                             })
                         }
                     }
                     val managedRoots = roots.filter { it.backendKind == "Managed" && it.grantState == "Granted" }
-                    NoemaSettingsGroup("自管项目") {
+                    NoemaSettingsGroup(stringResource(R.string.ui_managed_projects)) {
                         managedRoots.forEachIndexed { index, root ->
                             if (index > 0) NoemaSettingsDivider()
-                            NoemaSettingsRow(root.displayName, "绑定后可多轮使用", NoemaIcon.Folder, onClick = {
-                                if (isTrusted()) authorization.bindManaged(page, root, binding?.autoApprove ?: newAutomatic)
-                                dismiss()
+                            NoemaSettingsRow(root.displayTitle(labelContext), labelContext.getString(R.string.label_reuse_across_turns), NoemaIcon.Folder, onClick = {
+                                scope.launch {
+                                    if (isTrusted()) authorization.bindManaged(page, root, binding?.autoApprove ?: newAutomatic)
+                                    dismiss()
+                                }
                             }) {
-                                if (root.workspaceId == current?.workspaceId) StatusPill("当前", StatusTone.Active)
+                                if (root.workspaceId == current?.workspaceId) StatusPill(stringResource(R.string.ui_current), StatusTone.Active)
                             }
                         }
-                        if (managedRoots.isEmpty()) NoemaSettingsRow("暂无项目", icon = NoemaIcon.Folder)
+                        if (managedRoots.isEmpty()) NoemaSettingsRow(stringResource(R.string.ui_no_projects_yet), icon = NoemaIcon.Folder)
                     }
                     val externalRoots = roots.filter { it.backendKind == "SAF" && it.grantState == "Granted" }
-                    if (externalRoots.isNotEmpty()) NoemaSettingsGroup("外部目录") {
+                    if (externalRoots.isNotEmpty()) NoemaSettingsGroup(stringResource(R.string.ui_external_folder)) {
                         externalRoots.forEachIndexed { index, root ->
                             if (index > 0) NoemaSettingsDivider()
-                            NoemaSettingsRow(root.displayName, "仅下一轮可用，操作和回传需确认", NoemaIcon.Folder, onClick = {
+                            NoemaSettingsRow(root.displayTitle(labelContext), labelContext.getString(R.string.label_bind_to_this_chat_and_confirm_operations), NoemaIcon.Folder, onClick = {
                                 if (isTrusted() && page.isVisible()) authorization.grant(page, root)
                                 dismiss()
                             }) {
-                                if (root.workspaceId == current?.workspaceId) StatusPill("下一轮", StatusTone.Pending)
+                                if (root.workspaceId == current?.workspaceId) StatusPill(stringResource(R.string.ui_selected_label), StatusTone.Pending)
                             }
                         }
                     }
                     if (create) {
                         OutlinedTextField(projectName, { if (it.length <= 64) projectName = it },
-                            label = { Text("项目名称") }, singleLine = true, modifier = Modifier.fillMaxWidth(), enabled = !busy)
-                        NoemaAction("创建并挂载", {
+                            label = { Text(stringResource(R.string.ui_project_name)) }, singleLine = true, modifier = Modifier.fillMaxWidth(), enabled = !busy)
+                        NoemaAction(stringResource(R.string.ui_create_and_attach), {
                             if (!isTrusted()) dismiss()
                             else {
                                 busy = true
@@ -148,7 +158,7 @@ internal fun WorkspaceBindingCapsule(
                                     } catch (cancelled: CancellationException) {
                                         throw cancelled
                                     } catch (_: Exception) {
-                                        feedback = "无法创建工作区，请检查名称和可用存储"
+                                        feedback = labelContext.getString(R.string.label_could_not_create_the_workspace_check_the)
                                     } finally {
                                         busy = false
                                     }
@@ -159,16 +169,18 @@ internal fun WorkspaceBindingCapsule(
                     feedback?.let { Text(it, style = NoemaTypography.BodySmall, color = NoemaColors.InkMuted) }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small),
                         verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                        if (!create) NoemaAction("新建项目", { create = true }, NoemaActionVariant.Primary)
-                        if (current != null) NoemaAction("解绑", {
-                            if (isTrusted()) authorization.unbind(page)
-                            dismiss()
+                        if (!create) NoemaAction(stringResource(R.string.ui_new_project), { create = true }, NoemaActionVariant.Primary)
+                        if (current != null) NoemaAction(stringResource(R.string.ui_unbind), {
+                            scope.launch {
+                                if (isTrusted()) authorization.unbind(page)
+                                dismiss()
+                            }
                         }, enabled = !busy)
-                        NoemaAction("工作区管理", {
+                        NoemaAction(stringResource(R.string.ui_manage_workspaces), {
                             dismiss()
                             onOpenWorkspaces()
                         }, enabled = !busy)
-                        NoemaAction("关闭", dismiss, enabled = !busy)
+                        NoemaAction(stringResource(R.string.ui_close), dismiss, enabled = !busy)
                     }
                 }
             }

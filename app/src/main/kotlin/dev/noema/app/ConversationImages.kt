@@ -1,5 +1,7 @@
 package dev.noema.app
 
+import androidx.compose.ui.platform.LocalContext
+
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -82,9 +84,9 @@ import java.io.RandomAccessFile
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-internal class ConversationImage(val mime: String, val bytes: ByteArray) {
+internal class ConversationImage(val mime: String, val bytes: ByteArray, val displayName: String? = null) {
     val isValid: Boolean get() = bytes.size in 1..MaxTurnImageBytes &&
-        mime in setOf("image/jpeg", "image/png", "image/webp")
+        (mime in dev.noema.agent.GeminiAudioMimeTypes || mime in setOf("image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain"))
 }
 
 internal typealias ConversationImageLoader = suspend (TurnRef, ModelAttachment, Int) -> ImageBitmap?
@@ -98,7 +100,8 @@ private const val ThumbnailEdge = 192
 
 internal suspend fun importConversationImage(context: Context, uri: Uri): ConversationImage = withContext(Dispatchers.IO) {
     if (uri.scheme != "content") throw IOException("Invalid image source")
-    val decoded = if (Build.VERSION.SDK_INT >= 28) decodeSelectedImage(context, uri) else decodeLegacyImage(context, uri)
+    val decoded = if (Build.VERSION.SDK_INT >= 28) decodeSelectedImage(ImageDecoder.createSource(context.contentResolver, uri))
+        else decodeLegacyImage { context.contentResolver.openInputStream(uri) }
     encodeConversationImage(decoded ?: throw IOException("Image could not be decoded"))
 }
 
@@ -123,8 +126,8 @@ internal suspend fun cropConversationImage(image: ConversationImage, drawArea: R
     }
 
 @RequiresApi(28)
-private fun decodeSelectedImage(context: Context, uri: Uri): Bitmap =
-    ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
+private fun decodeSelectedImage(source: ImageDecoder.Source): Bitmap =
+    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
         val width = info.size.width
         val height = info.size.height
         val longest = maxOf(width, height)
@@ -136,18 +139,36 @@ private fun decodeSelectedImage(context: Context, uri: Uri): Bitmap =
         )
     }
 
-private fun decodeLegacyImage(context: Context, uri: Uri): Bitmap? {
-    val resolver = context.contentResolver
+/** External shares may come from a streaming provider. Bound input bytes before the decoder sees them. */
+internal suspend fun importSharedImage(context: Context, uri: Uri): ConversationImage = withContext(Dispatchers.IO) {
+    val bytes = requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val n = input.read(buffer)
+            if (n < 0) break
+            require(n > 0 && output.size() + n <= 4 * MaxTurnImageBytes)
+            output.write(buffer, 0, n)
+        }
+        output.toByteArray()
+    }
+    val bitmap = if (Build.VERSION.SDK_INT >= 28) decodeSelectedImage(ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes)))
+        else decodeLegacyImage { bytes.inputStream() }
+    encodeConversationImage(requireNotNull(bitmap))
+}
+
+private fun decodeLegacyImage(open: () -> java.io.InputStream?): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    val bitmap = resolver.openInputStream(uri)?.use {
+    val bitmap = open()?.use {
         BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply {
             inSampleSize = imageSampleSize(bounds.outWidth, bounds.outHeight, SourceEdge)
         })
     } ?: return null
     val orientation = try {
-        resolver.openInputStream(uri)?.use {
+        open()?.use {
             ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         }
     } catch (_: IOException) { null }
@@ -326,12 +347,21 @@ internal class CameraPhoto private constructor(private val context: Context, pri
 internal fun ConversationAttachmentStrip(
     attachments: List<ModelAttachment>, owner: TurnRef, loader: ConversationImageLoader, modifier: Modifier = Modifier,
 ) {
+    val labelContext = LocalContext.current
     var selected by remember(owner) { mutableStateOf<ModelAttachment?>(null) }
     Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
         attachments.forEachIndexed { index, attachment ->
             val read: suspend (Int) -> ImageBitmap? = remember(owner, attachment, loader) { { edge -> loader(owner, attachment, edge) } }
             val shape = RoundedCornerShape(12.dp)
-            ImageTile("预览图片 ${index + 1}", read, Modifier.size(68.dp).clip(shape)
+            if (!attachment.mime.startsWith("image/")) {
+                Text(when (attachment.mime) {
+                    "application/pdf" -> labelContext.getString(R.string.label_pdf_attachment)
+                    in dev.noema.agent.GeminiAudioMimeTypes -> labelContext.getString(R.string.label_audio_attachment)
+                    else -> labelContext.getString(R.string.label_text_attachment)
+                }, style = NoemaTypography.BodySmall)
+                return@forEachIndexed
+            }
+            ImageTile(labelContext.getString(R.string.detail_preview_image, index + 1), read, Modifier.size(68.dp).clip(shape)
                 .border(NoemaSpacing.Hairline, NoemaColors.Hairline, shape)
                 .clickable { selected = attachment })
         }
@@ -355,6 +385,7 @@ internal fun ImageTile(label: String, read: suspend (Int) -> ImageBitmap?, modif
 
 @Composable
 private fun ConversationImageLightbox(read: suspend (Int) -> ImageBitmap?, onDismiss: () -> Unit) {
+    val labelContext = LocalContext.current
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false,
         securePolicy = SecureFlagPolicy.Inherit)) {
         val preview by produceState<Result<ImageBitmap?>?>(null, read) {
@@ -368,16 +399,16 @@ private fun ConversationImageLightbox(read: suspend (Int) -> ImageBitmap?, onDis
         }
         Column(Modifier.fillMaxSize().background(NoemaColors.Ink).padding(NoemaSpacing.Content)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                IconButton(onClick = onDismiss, modifier = Modifier.semantics { contentDescription = "关闭图片预览" }) {
+                IconButton(onClick = onDismiss, modifier = Modifier.semantics { contentDescription = labelContext.getString(R.string.label_close_image_preview) }) {
                     IconGlyph(NoemaIcon.Close, color = NoemaColors.Canvas)
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(12.dp)).transformable(transform),
                 contentAlignment = Alignment.Center) {
                 val bitmap = preview?.getOrNull()
-                if (bitmap == null) Text(if (preview == null) "正在读取图片…" else "本轮图片无法读取",
+                if (bitmap == null) Text(if (preview == null) labelContext.getString(R.string.label_reading_image) else labelContext.getString(R.string.label_unable_to_read_this_turn_s_images),
                     color = NoemaColors.Canvas, style = NoemaTypography.BodySmall)
-                else Image(bitmap, "本轮图片", Modifier.fillMaxSize().graphicsLayer {
+                else Image(bitmap, labelContext.getString(R.string.label_images_for_this_turn), Modifier.fillMaxSize().graphicsLayer {
                     scaleX = zoom
                     scaleY = zoom
                     translationX = pan.x

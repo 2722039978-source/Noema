@@ -1,0 +1,5 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="chart_previous">Previous data point</string>
+    <string name="chart_next">Next data point</string>
+</resources>

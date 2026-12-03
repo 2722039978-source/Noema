@@ -19,16 +19,20 @@ import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 import java.util.UUID
 
-class OfficeGenerateSkill(private val artifacts: ArtifactWriter) : SkillTool<OfficeArguments> {
+fun interface OfficeStrings {
+    fun text(id: Int, vararg arguments: Any): String
+}
+
+class OfficeGenerateSkill(private val artifacts: ArtifactWriter, private val strings: OfficeStrings) : SkillTool<OfficeArguments> {
     override val key = Key
     override val arguments = OfficeArguments.serializer()
 
     override suspend fun execute(arguments: OfficeArguments, context: ToolExecutionContext<*>): SkillResult = officeQueue.withLock {
         if (context.scope is SessionScope.Ephemeral) return@withLock SkillResult.Failure(
-            SkillFailureCode.Denied, "临时对话不可调用 Office 交付", ToolEffectState.NotDispatched,
+            SkillFailureCode.Denied, strings.text(R.string.office_temporary_denied), ToolEffectState.NotDispatched,
         )
         if (context.key != Key) return@withLock SkillResult.Failure(
-            SkillFailureCode.Denied, "Office 技能修订不匹配", ToolEffectState.NotDispatched,
+            SkillFailureCode.Denied, strings.text(R.string.office_revision_changed), ToolEffectState.NotDispatched,
         )
         val format = arguments.format
         val name = arguments.name.takeIf { it.endsWith(".${format.extension}", ignoreCase = true) }
@@ -38,11 +42,11 @@ class OfficeGenerateSkill(private val artifacts: ArtifactWriter) : SkillTool<Off
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: IllegalArgumentException) {
-            return@withLock SkillResult.Failure(SkillFailureCode.InvalidArguments, "Office 文稿参数不可用", ToolEffectState.NotDispatched)
+            return@withLock SkillResult.Failure(SkillFailureCode.InvalidArguments, strings.text(R.string.office_invalid_arguments), ToolEffectState.NotDispatched)
         } catch (_: LinkageError) {
-            return@withLock failure("当前 Office 运行组件加载失败")
+            return@withLock failure(strings.text(R.string.office_runtime_unavailable))
         } catch (_: Exception) {
-            return@withLock failure("Office 文稿生成或结构核验失败")
+            return@withLock failure(strings.text(R.string.office_generation_failed))
         }
 
         val digest = withContext(Dispatchers.Default) { sha256(bytes) }
@@ -51,18 +55,18 @@ class OfficeGenerateSkill(private val artifacts: ArtifactWriter) : SkillTool<Off
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            return@withLock failure("Office 草稿写后回读失败")
+            return@withLock failure(strings.text(R.string.office_readback_failed))
         }
         if (delivered.verification != Verification.Verified || delivered.sha256 != digest ||
             delivered.byteCount != bytes.size.toLong() || delivered.mime != format.mime || delivered.previewKind != format.previewKind) {
-            return@withLock failure("Office 草稿与回读结果不一致")
+            return@withLock failure(strings.text(R.string.office_readback_mismatch))
         }
 
         val turn = context.scope.turn
         val card = CardEnvelope(1, 0, delivered.kind, UUID.randomUUID().toString(), 0,
             turn.turnId, turn.runId, context.callId, key.skillId, delivered)
         SkillResult.Success(
-            ModelResult("${format.extension.uppercase()} 已重新打开核验，包含 ${arguments.pages.size} 个部分。", emptyList()),
+            ModelResult(strings.text(R.string.office_sections_verified, format.extension.uppercase(java.util.Locale.ROOT), arguments.pages.size), emptyList()),
             listOf(card), delivered.artifactId,
         )
     }
@@ -72,7 +76,7 @@ class OfficeGenerateSkill(private val artifacts: ArtifactWriter) : SkillTool<Off
     )
 
     companion object {
-        val Key = SkillKey("office.generate", "2", sha256("office.generate/v2/Pptx+Docx+Xlsx/name/theme/pages:title,rows,layout,subtitle".encodeToByteArray()))
+        val Key = SkillKey("office.generate", "3", sha256("office.generate/v3/Pptx+Docx+Xlsx/name/theme/pages:title,rows,layout,subtitle,cellTypes,cellStyles,paragraphs,image,notes".encodeToByteArray()))
         private val officeQueue = Mutex()
 
         private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)

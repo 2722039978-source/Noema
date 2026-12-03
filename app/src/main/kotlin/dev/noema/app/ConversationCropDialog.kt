@@ -4,6 +4,10 @@
  */
 package dev.noema.app
 
+import androidx.compose.ui.platform.LocalContext
+
+import androidx.compose.ui.res.stringResource
+
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -38,6 +42,9 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
@@ -57,6 +64,7 @@ import kotlinx.coroutines.launch
 internal fun ConversationCropDialog(
     image: ConversationImage, onCancel: () -> Unit, onApply: (ConversationImage) -> Unit,
 ) {
+    val labelContext = LocalContext.current
     val preview by produceState<CropPreview?>(null, image) {
         val bitmap = try { previewConversationImage(image.bytes, 2048) }
         catch (cancelled: CancellationException) { throw cancelled }
@@ -79,13 +87,33 @@ internal fun ConversationCropDialog(
             color = NoemaColors.Surface,
         ) {
             Column(Modifier.padding(NoemaSpacing.Content), verticalArrangement = Arrangement.spacedBy(NoemaSpacing.Small)) {
-                Text("裁切图片", color = NoemaColors.Ink, style = NoemaTypography.Title)
+                Text(stringResource(R.string.ui_crop_image), color = NoemaColors.Ink, style = NoemaTypography.Title)
                 Box(Modifier.fillMaxWidth().weight(1f).background(NoemaColors.Ink).onSizeChanged { viewport = it },
                     contentAlignment = Alignment.Center) {
                     when {
                         bitmap != null && !area.isEmpty -> Canvas(
                             Modifier.fillMaxSize().semantics {
-                                contentDescription = "拖动四角调整裁切范围，拖动框内移动选区"
+                                sourceCropBounds(area, selection, IntSize(bitmap.width, bitmap.height))?.let { bounds ->
+                                    stateDescription = labelContext.getString(R.string.crop_dimensions, bounds.width, bounds.height, bounds.left, bounds.top)
+                                }
+                                if (!applying) {
+                                    fun adjust(label: Int, region: CropRegion, dx: Float, dy: Float) =
+                                        CustomAccessibilityAction(labelContext.getString(label)) {
+                                            val next = CropDrag(selection, region).move(Offset(area.width * dx, area.height * dy), area, 2f)
+                                            (selection != next).also { selection = next }
+                                        }
+                                    customActions = listOf(
+                                        adjust(R.string.crop_left, CropRegion.Inside, -.05f, 0f),
+                                        adjust(R.string.crop_right, CropRegion.Inside, .05f, 0f),
+                                        adjust(R.string.crop_up, CropRegion.Inside, 0f, -.05f),
+                                        adjust(R.string.crop_down, CropRegion.Inside, 0f, .05f),
+                                        adjust(R.string.crop_wider, CropRegion.BottomRight, .05f, 0f),
+                                        adjust(R.string.crop_narrower, CropRegion.BottomRight, -.05f, 0f),
+                                        adjust(R.string.crop_taller, CropRegion.BottomRight, 0f, .05f),
+                                        adjust(R.string.crop_shorter, CropRegion.BottomRight, 0f, -.05f),
+                                    )
+                                }
+                                contentDescription = labelContext.getString(R.string.label_drag_the_corners_to_resize_the_crop)
                             }.pointerInput(area, applying) {
                                 if (!applying) {
                                     var drag: CropDrag? = null
@@ -113,14 +141,14 @@ internal fun ConversationCropDialog(
                             cropOverlay(area, selection)
                         }
                         preview == null || bitmap != null -> CircularProgressIndicator(color = NoemaColors.Canvas)
-                        else -> Text("无法打开这张图片", color = NoemaColors.Canvas, style = NoemaTypography.Body)
+                        else -> Text(stringResource(R.string.ui_unable_to_open_this_image), color = NoemaColors.Canvas, style = NoemaTypography.Body)
                     }
                 }
                 error?.let { Text(it, color = NoemaColors.Danger, style = NoemaTypography.BodySmall) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = onCancel, enabled = !applying) { Text("取消") }
+                    TextButton(onClick = onCancel, enabled = !applying) { Text(stringResource(R.string.ui_cancel)) }
                     TextButton(onClick = { selection = initialSelection(area) }, enabled = !area.isEmpty && !applying) {
-                        Text("重置")
+                        Text(stringResource(R.string.ui_reset))
                     }
                     TextButton(enabled = !selection.isEmpty && !applying, onClick = {
                         val chosen = selection
@@ -132,12 +160,12 @@ internal fun ConversationCropDialog(
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (_: Exception) {
-                                error = "无法保存选区，请重试"
+                                error = labelContext.getString(R.string.label_unable_to_save_the_crop_try_again)
                             } finally {
                                 applying = false
                             }
                         }
-                    }) { Text(if (applying) "裁切中…" else "应用裁切") }
+                    }) { Text(if (applying) labelContext.getString(R.string.label_cropping) else labelContext.getString(R.string.label_apply_crop)) }
                 }
             }
         }

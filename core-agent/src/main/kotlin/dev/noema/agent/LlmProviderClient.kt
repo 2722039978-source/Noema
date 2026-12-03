@@ -6,13 +6,15 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.JsonObject
 import java.net.URI
 
-enum class LlmProtocol { OpenAiResponses, OpenAiChat, DeepSeekChat, AnthropicMessages }
+enum class LlmProtocol { OpenAiResponses, OpenAiChat, DeepSeekChat, AnthropicMessages, GeminiGenerateContent }
 
 data class ModelProfile(
     val profileId: String, val revision: String, val modelId: String, val endpoint: URI, val protocol: LlmProtocol,
+    val allowLocalLoopback: Boolean = false,
 ) {
     init {
-        require(endpoint.scheme.equals("https", ignoreCase = true) && !endpoint.host.isNullOrBlank())
+        require(!endpoint.host.isNullOrBlank() && (endpoint.scheme.equals("https", true) ||
+            (allowLocalLoopback && endpoint.isModelLoopback() && protocol in setOf(LlmProtocol.OpenAiChat, LlmProtocol.OpenAiResponses))))
         require(endpoint.userInfo == null && endpoint.fragment == null)
     }
 }
@@ -21,6 +23,7 @@ sealed interface EffectiveReasoning {
     data object EndpointDefault : EffectiveReasoning
     data class OpenAiEffort(val value: String) : EffectiveReasoning
     data class DeepSeekThinking(val enabled: Boolean, val effort: String?) : EffectiveReasoning
+    data class GeminiThinking(val tokens: Int) : EffectiveReasoning { init { require(tokens >= 0) } }
     data class AnthropicBudget(val tokens: Int) : EffectiveReasoning { init { require(tokens >= 1024) } }
     data class AnthropicAdaptive(val effort: String) : EffectiveReasoning
 }
@@ -52,7 +55,7 @@ sealed interface ModelMessage {
     val sourceRefs: Set<String>
     data class System(val text: String, override val sourceRefs: Set<String>) : ModelMessage
     data class User(val text: String, override val sourceRefs: Set<String>, val attachments: List<ModelAttachment> = emptyList()) : ModelMessage
-    data class Assistant(val text: String?, val calls: List<ProviderCall>, override val sourceRefs: Set<String>) : ModelMessage
+    data class Assistant(val text: String?, val calls: List<ProviderCall>, override val sourceRefs: Set<String>, val pauseRef: String? = null) : ModelMessage
     data class ToolReply(val callId: String, val result: String, override val sourceRefs: Set<String>) : ModelMessage
 }
 
@@ -63,6 +66,18 @@ data class LlmRequest(
     val tools: List<ProviderTool>, val egress: EgressGrantRef, val protocolSessionId: String,
     val continuationRef: ContinuationRef? = null,
 ) {
+    // Set only by the preparer for a deeply immutable draft. Data-class copy drops the binding.
+    internal var encodedBody: ByteArray? = null
+        private set
+
+    internal var attachmentHashes: Map<ModelAttachment, String> = emptyMap()
+        private set
+    internal fun bindEncodedBody(bytes: ByteArray, hashes: Map<ModelAttachment, String>): LlmRequest = apply {
+        encodedBody = bytes
+        attachmentHashes = hashes.toMap()
+    }
+    internal fun frozen(): LlmRequest = if (encodedBody != null) this else snapshotDraft().withGrant(egress)
+
     val requiredSourceRefs: Set<String> get() = modelSourceRefs(messages, tools, continuationRef)
     init {
         require(maxOutputTokens > 0 && messages.isNotEmpty() && protocolSessionId.isNotBlank())
@@ -72,6 +87,7 @@ data class LlmRequest(
         }
         require(tools.distinctBy { it.wireName }.size == tools.size)
         require(when (effective) {
+            is EffectiveReasoning.GeminiThinking -> profile.protocol == LlmProtocol.GeminiGenerateContent
             is EffectiveReasoning.AnthropicAdaptive, is EffectiveReasoning.AnthropicBudget -> profile.protocol == LlmProtocol.AnthropicMessages
             is EffectiveReasoning.DeepSeekThinking -> profile.protocol == LlmProtocol.DeepSeekChat
             is EffectiveReasoning.OpenAiEffort -> profile.protocol == LlmProtocol.OpenAiChat || profile.protocol == LlmProtocol.OpenAiResponses
@@ -104,7 +120,7 @@ enum class StreamFailure {
 sealed interface LlmStreamEvent {
     data class TextDelta(val text: String) : LlmStreamEvent
     data class PublicSummary(val text: String) : LlmStreamEvent
-    data class Completed(val sealedCalls: List<ProviderCall>, val continuationRef: ContinuationRef? = null) : LlmStreamEvent
+    data class Completed(val sealedCalls: List<ProviderCall>, val continuationRef: ContinuationRef? = null, val usage: ModelUsage? = null, val pausedByProvider: Boolean = false) : LlmStreamEvent
     data class Failed(
         val reason: StreamFailure,
         val retryAfterMs: Long? = null,

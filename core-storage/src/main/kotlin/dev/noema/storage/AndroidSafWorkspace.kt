@@ -41,8 +41,18 @@ internal class AndroidSafWorkspace(context: Context) {
         require(info.resourceId == root && info.directory)
         val effective = currentFlags(uri) and flags
         if (effective and READ == 0) throw SecurityException("Tree grant unavailable")
+
         WorkspaceEntity("", "SAF", info.name, uri.toString(), authority, root, effective,
-            "Granted", if (effective and WRITE != 0) "SafWritable" else "ReadOnly", null, System.currentTimeMillis())
+            "Granted", capability(uri, root, effective), null, System.currentTimeMillis())
+    }
+
+    private fun capability(tree: Uri, documentId: String, flags: Int): String =
+        safDirectoryCapability(flags) { documentFlags(DocumentsContract.buildDocumentUriUsingTree(tree, documentId)) }
+
+    suspend fun capability(root: WorkspaceEntity, flags: Int): String = withContext(Dispatchers.IO) {
+        try { capability(treeUri(root), requireNotNull(root.rootDocumentId), flags) }
+        catch (_: IOException) { "ReadOnly" }
+        catch (_: SecurityException) { "ReadOnly" }
     }
 
     suspend fun flags(root: WorkspaceEntity): Int = withContext(Dispatchers.IO) {
@@ -155,11 +165,16 @@ internal class AndroidSafWorkspace(context: Context) {
             if (id in previous || id == parent.directoryId || children(tree, parent.directoryId).none { it.resourceId == id }) {
                 throw IOException("New document identity cannot be verified")
             }
+            val checked = resolve(root, id, write = true)
+            val info = documentInfo(checked)
+            if (info.directory || info.byteCount?.let { it != 0L } == true || resolver.openInputStream(checked)?.use { it.read() } != -1)
+                throw IOException("New document is not an empty file")
             SafDocument(parent.workspaceId, parent.authority, parent.rootId, id)
         }
 
     fun hasVerifiedCreate(root: WorkspaceEntity): Boolean {
-        if (root.authority != EXTERNAL_STORAGE_AUTHORITY) return false
+        if (root.authority != EXTERNAL_STORAGE_AUTHORITY) return root.backendKind == "SAF" &&
+            root.grantState == "Granted" && root.capabilityClass == "SafCreate" && root.grantedFlags and WRITE != 0
         val provider = app.packageManager.resolveContentProvider(EXTERNAL_STORAGE_AUTHORITY, 0) ?: return false
         return verifiedExternalStorageCreate(
             root.authority, provider.packageName, provider.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM != 0,
@@ -254,6 +269,12 @@ internal class AndroidSafWorkspace(context: Context) {
 
 private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
 private const val EXTERNAL_STORAGE_PACKAGE = "com.android.externalstorage"
+
+internal inline fun safDirectoryCapability(grantFlags: Int, documentFlags: () -> Int): String = when {
+    grantFlags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0 -> "ReadOnly"
+    documentFlags() and Document.FLAG_DIR_SUPPORTS_CREATE != 0 -> "SafCreate"
+    else -> "SafWritable"
+}
 
 internal fun verifiedExternalStorageCreate(authority: String, packageName: String, system: Boolean) =
     authority == EXTERNAL_STORAGE_AUTHORITY && packageName == EXTERNAL_STORAGE_PACKAGE && system

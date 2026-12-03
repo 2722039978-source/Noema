@@ -1,0 +1,8 @@
+<resources>
+    <string name="cua_macro_name">宏名称</string>
+    <string name="cua_macro_description">描述</string>
+    <string name="cua_invalid_parameters">请为每个参数填写可公开的文本。</string>
+    <string name="cua_input_parameter">第 %1$d 步的参数名（可选）</string>
+    <string name="cua_recent_apps">打开最近任务</string>
+    <string name="cua_recents_handoff">结束本次操控会话，由你在 Android 最近任务界面选择应用。</string>
+</resources>

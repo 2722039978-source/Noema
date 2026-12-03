@@ -13,6 +13,21 @@ import dev.noema.agent.ReasoningEffort
 import dev.noema.agent.ResumeStage
 import dev.noema.agent.RunCheckpoint
 import dev.noema.agent.ScopedEvent
+import dev.noema.agent.EffectiveReasoning
+import dev.noema.agent.EgressGrantRef
+import dev.noema.agent.LlmProtocol
+import dev.noema.agent.LlmProviderClient
+import dev.noema.agent.LlmRequest
+import dev.noema.agent.LlmStreamEvent
+import dev.noema.agent.LocalPermissionEngine
+import dev.noema.agent.ModelMessage
+import dev.noema.agent.ModelPreparation
+import dev.noema.agent.ModelProfile
+import dev.noema.agent.ProviderCall
+import dev.noema.agent.ProviderTool
+import dev.noema.agent.RunCoordinator
+import dev.noema.agent.TurnDriver
+import dev.noema.agent.TurnPrompt
 import dev.noema.skills.SessionScope
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -30,6 +45,54 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class RoomSessionStoreTest {
+    @Test
+    fun streamedTextUsesOneTimedMessageWriteAndOneTerminalWriteInRoom() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "stream-ledger-${UUID.randomUUID()}.db"
+        try {
+            withDatabase(context, name) { database ->
+                val store = RoomPersistentSessionStore(database, AndroidWorkspaceStore(context, database))
+                val owner = store.open(null)
+                val profile = ModelProfile("test", "1", "test", java.net.URI("https://api.openai.com/v1/responses"), LlmProtocol.OpenAiResponses)
+                val provider = object : LlmProviderClient {
+                    override val protocol = profile.protocol
+                    override fun stream(request: LlmRequest) = kotlinx.coroutines.flow.flow {
+                        repeat(128) { emit(LlmStreamEvent.TextDelta("字")) }
+                        withTimeout(10_000) {
+                            while (database.sessionDao().assistant(owner.turn.turnId)?.visibleBody != "字".repeat(128)) {
+                                kotlinx.coroutines.delay(25)
+                            }
+                        }
+                        emit(LlmStreamEvent.TextDelta("。"))
+                        emit(LlmStreamEvent.Completed(emptyList()))
+                    }
+                }
+                val driver = object : TurnDriver<SessionScope.Persistent> {
+                    override suspend fun prepare(prompt: TurnPrompt<SessionScope.Persistent>, approvalId: String?): ModelPreparation {
+                        val sources = prompt.messages.flatMap { it.sourceRefs }.toSet()
+                        val grant = EgressGrantRef("grant", "request", profile.endpoint, sources, "a".repeat(64))
+                        return ModelPreparation.Ready(LlmRequest("request", owner, profile, prompt.effort,
+                            EffectiveReasoning.EndpointDefault, 2048, prompt.messages, emptyList(), grant, "session", null))
+                    }
+
+                    override suspend fun resolve(call: ProviderCall, tool: ProviderTool, scope: SessionScope.Persistent, epoch: Long) =
+                        error("No tools in this text stream")
+                }
+                val run = RunCoordinator(owner, this@runBlocking, store, provider, LocalPermissionEngine({ null }), driver)
+                withTimeout(15_000) { requireNotNull(run.start(ModelMessage.User("任务", setOf("user:input")))).join() }
+                val body = "字".repeat(128) + "。"
+                assertEquals(body, database.sessionDao().assistant(owner.turn.turnId)?.visibleBody)
+                val writes = database.openHelper.readableDatabase.query(
+                    "SELECT COUNT(*) FROM run_event WHERE runId=? AND kind='AssistantText'", arrayOf(owner.turn.runId),
+                ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
+                assertEquals(2, writes)
+                assertEquals(body, store.conversation(owner.turn.conversationId)?.turns?.single()?.assistantText)
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test
     fun largeImageSurvivesReopenAndCanOnlyBeReadByItsOwningTurn() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -49,8 +112,20 @@ class RoomSessionStoreTest {
                 val attached = requireNotNull(store.conversation(owner.turn.conversationId)).turns.single().attachments.single()
                 assertEquals(image.attachment, attached)
                 assertArrayEquals(expected, store.readTurnImage(owner, attached))
+                val hash = requireNotNull(database.sessionDao().imageHash(owner.turn.turnId, attached.artifactId))
+                val blob = requireNotNull(database.workspaceDao().blob(hash))
+                val privateFile = java.io.File(requireNotNull(database.privateFiles), blob.relativeBlobKey)
+                assertEquals(true, privateFile.isFile)
+                assertNull(database.sessionDao().imageSlice(owner.turn.turnId, attached.artifactId, 1, 1))
                 assertNull(store.readTurnImage(SessionScope.Persistent(owner.turn.copy(runId = "wrong")), attached))
                 assertNull(store.readTurnImage(owner, attached.copy(mime = "image/png")))
+                val other = store.openTurn(PersistentTurnInput(null, "其他", "", ReasoningEffort(), null,
+                    listOf(TurnImageInput(UUID.randomUUID().toString(), "image/jpeg", expected))))
+                assertEquals(true, store.deleteConversation(owner.turn.conversationId))
+                assertEquals(true, privateFile.isFile)
+                assertEquals(true, store.deleteConversation(other.turn.conversationId))
+                assertNull(database.workspaceDao().blob(hash))
+                assertEquals(false, privateFile.exists())
             }
         } finally {
             context.deleteDatabase(name)
@@ -177,6 +252,36 @@ class RoomSessionStoreTest {
         } finally {
             context.deleteDatabase(name)
         }
+    }
+
+    @Test fun branchingKeepsOnlyTheSelectedPrefixAndCannotReplayPrivateResponsesOrWorkspaceGrants() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "branch-" + UUID.randomUUID() + ".db"
+        try {
+            withDatabase(context, name) { db ->
+                val store = RoomPersistentSessionStore(db, AndroidWorkspaceStore(context, db))
+                val first = store.openTurn(PersistentTurnInput(null, "Source", "a", ReasoningEffort(), null))
+                val source = first.turn.conversationId
+                db.sessionDao().insert(MessageEntity("answer-a", first.turn.turnId, 1, "Assistant", "first", "Complete"))
+                val second = store.openTurn(PersistentTurnInput(source, "Source", "b", ReasoningEffort(), null))
+                db.sessionDao().setMemorySnapshot(second.turn.turnId, "owned-by-original")
+                db.sessionDao().insert(MessageEntity("answer-b", second.turn.turnId, 1, "Assistant", "private answer", "Complete"))
+                store.openTurn(PersistentTurnInput(source, "Source", "after branch", ReasoningEffort(), null))
+                assertNull(store.branchThrough("other", second.turn.turnId, "Wrong owner"))
+                val branchId = requireNotNull(store.branchThrough(source, second.turn.turnId, "Branch"))
+                val turns = requireNotNull(store.conversation(branchId)).turns
+                assertEquals(listOf("a", "b"), turns.map { it.input })
+                assertEquals(listOf("first", "private answer"), turns.map { it.assistantText })
+                assertFalse(turns.first().localBranchAnswer)
+                org.junit.Assert.assertTrue(turns.last().localBranchAnswer)
+                assertNull(turns.last().memorySnapshotId)
+                assertNull(turns.last().workspaceId)
+                assertFalse(turns.any { it.scope == first || it.scope == second || it.cards.isNotEmpty() })
+                assertFalse(db.sessionDao().quickSources(branchId).any { it.body == "private answer" })
+                val nested = requireNotNull(store.branchThrough(branchId, turns.last().scope.turn.turnId, "Next branch"))
+                org.junit.Assert.assertTrue(requireNotNull(store.conversation(nested)).turns.last().localBranchAnswer)
+            }
+        } finally { context.deleteDatabase(name) }
     }
 
     private suspend fun <T> withDatabase(context: Context, name: String, block: suspend (NoemaDatabase) -> T): T {

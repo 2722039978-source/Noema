@@ -8,6 +8,30 @@ import org.junit.Test
 import java.net.URI
 
 class ModelDisclosureTest {
+    @Test fun untrustedDerivedToolSourceForcesLocalApprovalForTheRestOfTheTurn() = runBlocking {
+        val scope = SessionScope.Persistent(TurnRef("c","t","r"))
+        val profile = ModelProfile("p","1","m",URI("https://model.example/v1/messages"),LlmProtocol.AnthropicMessages)
+        val ledger = ModelDisclosureScope(scope, profile) { 2L }
+        ledger.register("user", ModelDisclosure.AlreadyAuthorized)
+        val engine = LocalPermissionEngine(ledger)
+        val req = modelEgressPermission(scope, profile, "request", setOf("user"), "a".repeat(64), 2L)
+        assertTrue(engine.evaluate(req) is PermissionDecision.Allow)
+        ledger.derive("untrusted-web:https://news.example", setOf("user"))
+        assertTrue(engine.evaluate(req) is PermissionDecision.Ask)
+        assertTrue(ledger.hasUntrustedInput())
+    }
+
+    @Test fun restoredLinuxReceiptProtectsToolsAndPreservesOrdinaryModelEgress() = runBlocking {
+        val owner = SessionScope.Persistent(TurnRef("c", "t", "r"))
+        val profile = ModelProfile("p", "1", "m", URI("https://model.example/v1/messages"), LlmProtocol.AnthropicMessages)
+        val ledger = ModelDisclosureScope(owner, profile) { 2L }
+        ledger.rememberUntrusted("untrusted-linux:old", currentTurn = false)
+        ledger.register("new-input", ModelDisclosure.AlreadyAuthorized)
+        assertTrue(ledger.hasUntrustedInput())
+        val request = modelEgressPermission(owner, profile, "next", setOf("new-input"), "b".repeat(64), 2L)
+        assertTrue(LocalPermissionEngine(ledger).evaluate(request) is PermissionDecision.Allow)
+    }
+
     @Test fun everyContentChannelAndToolSchemaContributesToTheEgressScope() {
         val scope = SessionScope.Persistent(TurnRef("c","t","r"))
         val profile = ModelProfile("p","1","m",URI("https://model.example/v1/messages"),LlmProtocol.AnthropicMessages)

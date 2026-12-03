@@ -52,6 +52,7 @@ internal class McpInvocation(
     val source: ExternalToolInvocation,
     val toolName: String,
     val endpoint: McpServerEndpoint,
+    val rpcMethod: String = "tools/call",
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<McpInvocation>
 
@@ -70,9 +71,12 @@ internal class McpInvocation(
             proof.scope != context.scope || proof.callId != context.callId || proof.key != context.key ||
             proof.epoch != context.epoch || proof.grant != context.grant || proof.sourceRefs != source.sourceRefs ||
             proof.effect != SkillEffect.Unknown || context.scope !is SessionScope.Persistent ||
-            rpc.string("method") != "tools/call" || params.string("name") != toolName ||
-            params["arguments"] != source.args || usesLocalFile(source.args) || pending != null || used
+            rpc.string("method") != rpcMethod || usesLocalFile(source.args) || pending != null || used
         ) return false
+        if (rpcMethod == "tools/call") {
+            if (params.string("name") != toolName || params["arguments"] != source.args) return false
+        } else if (rpcMethod !in setOf("resources/list", "resources/read", "prompts/list", "prompts/get") ||
+            JsonObject(params - "_meta") != source.args) return false
         if (!source.revalidate() || !source.isCurrent()) return false
         val gate = PermissionRequest(
             context.scope,
@@ -97,6 +101,12 @@ internal fun usesLocalFile(value: JsonElement): Boolean = when (value) {
 
 private val LocalUri = Regex("(?:content|file|android\\.resource|intent|data):", RegexOption.IGNORE_CASE)
 
+internal fun validMcpCredentialHeader(name: String): Boolean =
+    name.length in 1..64 && Regex("[A-Za-z][A-Za-z0-9-]*").matches(name) &&
+        !name.startsWith("Mcp-", true) && !name.startsWith("Proxy-", true) &&
+        (name.endsWith("key", true) || name.endsWith("token", true) ||
+            name.endsWith("auth", true) || name.endsWith("authorization", true))
+
 internal class ScopedMcpHttp(
     private val server: McpServerEndpoint,
     private val profile: McpServerEntity,
@@ -104,6 +114,8 @@ internal class ScopedMcpHttp(
     private val current: () -> Boolean,
     private val configurationIsCurrent: suspend () -> Boolean,
 ) : McpHttpPort {
+    override fun permitsResultResumption() = false
+
     override suspend fun exchange(request: McpHttpRequest): McpHttpResponse {
         currentCoroutineContext().ensureActive()
         if (request.server != server || !server.allows(request.endpoint)) refuse(McpFailureCode.Denied)
@@ -121,15 +133,25 @@ internal class ScopedMcpHttp(
             runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: refuse(McpFailureCode.Denied)
         }
         val headers = request.headers
+        // A resumed result stream needs its own source-bound approval. Leave a dropped call unknown.
+        if (request.method == McpHttpMethod.Get && (request.authority != null ||
+                headers.keys.any { it.equals("Last-Event-ID", true) })) refuse(McpFailureCode.Denied)
         if (headers.keys.any { it.lowercase(Locale.ROOT) in ForbiddenHeaders }) refuse(McpFailureCode.Denied)
         val binding = CredentialBinding.forMcp(profile.serverId, server.endpoint)
         if (binding.origin != profile.origin) refuse(McpFailureCode.Denied)
         val credential = if (profile.requiresCredential) credentials.credentialFor(binding)?.takeIf {
-            it.secret.isNotEmpty() && it.secret.length <= 8192 && it.secret.all { ch -> ch in '!'..'~' }
+            it.secret.isNotEmpty() && it.secret.length <= dev.noema.agent.MaxWireCredentialBytes && it.secret.all { ch -> ch in '!'..'~' }
         } ?: refuse(McpFailureCode.Authentication) else null
         val wire = Request.Builder().url(url).apply {
             headers.forEach { (name, value) -> header(name, value) }
-            credential?.let { header("Authorization", "Bearer ${it.secret}") }
+            credential?.let {
+                val name = profile.credentialHeader
+                if (name == null) header("Authorization", "Bearer ${it.secret}") else {
+                    if (!validMcpCredentialHeader(name) || headers.keys.any { k -> k.equals(name, true) })
+                        refuse(McpFailureCode.Authentication)
+                    header(name, it.secret)
+                }
+            }
             method(when (request.method) {
                 McpHttpMethod.Get -> "GET"
                 McpHttpMethod.Post -> "POST"

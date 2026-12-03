@@ -47,6 +47,15 @@ sealed interface ReasoningSupport {
             EffectiveReasoning.AnthropicAdaptive(tiers[request.tier.ordinal])
     }
 
+    data class Gemini(val minimum: Int, val maximum: Int) : ReasoningSupport {
+        init { require(minimum >= 0 && maximum >= minimum) }
+        override fun effective(request: ReasoningEffort, outputTokens: Int): EffectiveReasoning? {
+            val limit = minOf(maximum, outputTokens - 1)
+            if (limit < minimum) return null
+            return EffectiveReasoning.GeminiThinking(minimum + ((limit - minimum).toLong() * request.permille / 1000).toInt())
+        }
+    }
+
     data class AnthropicManual(val maxThinking: Int) : ReasoningSupport {
         init { require(maxThinking >= 1024) }
 
@@ -70,6 +79,7 @@ data class ModelCapabilities(
     init {
         require(maxOutputTokens > 0 && (windowTokens == null || windowTokens > 0))
         require(when (reasoning) {
+            is ReasoningSupport.Gemini -> profile.protocol == LlmProtocol.GeminiGenerateContent
             is ReasoningSupport.OpenAi -> profile.protocol in setOf(LlmProtocol.OpenAiResponses, LlmProtocol.OpenAiChat)
             is ReasoningSupport.DeepSeek -> profile.protocol == LlmProtocol.DeepSeekChat
             is ReasoningSupport.AnthropicAdaptive, is ReasoningSupport.AnthropicManual ->

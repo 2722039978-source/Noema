@@ -78,6 +78,31 @@ class ModelProfileSettingsTest {
     }
 
     @Test
+    fun loopbackAndAzureRequireExactHostAndWhitelistedQuery() {
+        val local = ModelProvider.CompatibleChat.defaultDraft("local").copy(apiBase = "http://127.0.0.1:8020/v1")
+        assertTrue(local.validated() is ModelDraftValidation.Invalid)
+        val configured = profile(local.copy(allowLocalLoopback = true, compatibleReasoning = true))
+        assertTrue(configured.editDraft().allowLocalLoopback)
+        assertEquals("http://127.0.0.1:8020", configured.origin)
+        assertEquals(EffectiveReasoning.OpenAiEffort("xhigh"), configured.capabilities()?.effective(ReasoningEffort(1f)))
+        for (host in listOf("localhost", "127.0.0.2", "192.168.1.1", "127.0.0.1.example")) {
+            assertTrue(local.copy(allowLocalLoopback = true, apiBase = "http://$host/v1").validated() is ModelDraftValidation.Invalid)
+        }
+        val azure = local.copy(apiBase = "https://org.openai.azure.com/openai/deployments/chat?api-version=2024-10-21")
+        assertTrue(profile(azure).endpoint.endsWith("/chat/completions?api-version=2024-10-21"))
+        assertTrue(azure.copy(apiBase = azure.apiBase + "&key=x").validated() is ModelDraftValidation.Invalid)
+    }
+
+    @Test
+    fun geminiPresetPinsHostModelPathAndBudget() {
+        val row = profile(ModelProvider.Gemini.defaultDraft())
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", row.endpoint)
+        assertEquals(EffectiveReasoning.GeminiThinking(24_576), row.capabilities()?.effective(ReasoningEffort(1f)))
+        assertNull(row.copy(endpoint = row.endpoint.replace("gemini-2.5-flash", "other")).capabilities())
+        assertNull(row.copy(endpoint = row.endpoint.replace("alt=sse", "key=other")).capabilities())
+    }
+
+    @Test
     fun compatiblePresetsUseDistinctProtocolsAndExplicitImageClaims() {
         val chat = ModelProvider.CompatibleChat.defaultDraft("remote-model").copy(apiBase = "https://gateway.example/v1")
         val responses = ModelProvider.CompatibleResponses.defaultDraft("remote-model").copy(apiBase = chat.apiBase)
@@ -197,8 +222,7 @@ class ModelProfileSettingsTest {
             assertTrue(draft.copy(apiBase = url).validated() is ModelDraftValidation.Invalid)
         }
         for (id in listOf("deepseek-chat", "deepseek-reasoner")) {
-            val invalid = draft.copy(modelId = id).validated() as ModelDraftValidation.Invalid
-            assertTrue(invalid.message.contains("deepseek-flash") && invalid.message.contains("deepseek-v4-pro"))
+            assertEquals(id, profile(draft.copy(modelId = id)).modelId)
             for (provider in listOf(ModelProvider.CompatibleChat, ModelProvider.CompatibleResponses)) {
                 val relay = provider.defaultDraft(id).copy(apiBase = "https://gateway.example/v1")
                 assertEquals(id, profile(relay).modelId)
@@ -240,10 +264,10 @@ class ModelProfileSettingsTest {
             origin = "https://api.anthropic.com", reasoningMode = "AnthropicManual")
         assertNull(legacy.capabilities())
         val draft = legacy.editDraft()
-        assertEquals(ModelProvider.CompatibleChat, draft.provider)
-        assertEquals("", draft.apiBase)
-        assertTrue(draft.validated() is ModelDraftValidation.Invalid)
-        val replacement = (draft.copy(apiBase = "https://gateway.example/v1").prepareSave(legacy) as ModelDraftValidation.Valid).profile
+        assertEquals(ModelProvider.Anthropic, draft.provider)
+        assertEquals("https://api.anthropic.com/v1/messages", draft.apiBase)
+        assertTrue(draft.validated() is ModelDraftValidation.Valid)
+        val replacement = (draft.copy(provider = ModelProvider.CompatibleChat, apiBase = "https://gateway.example/v1").prepareSave(legacy) as ModelDraftValidation.Valid).profile
         assertFalse(legacy.profileId == replacement.profileId)
         assertEquals("https://gateway.example/v1/chat/completions", replacement.endpoint)
     }

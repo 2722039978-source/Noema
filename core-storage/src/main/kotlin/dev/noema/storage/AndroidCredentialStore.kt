@@ -16,7 +16,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 
-enum class CredentialPurpose { ModelApi, McpApi, SshSecret }
+enum class CredentialPurpose { ModelApi, McpApi, SshSecret, SearchApi }
 
 @ConsistentCopyVisibility
 data class CredentialBinding private constructor(
@@ -28,20 +28,24 @@ data class CredentialBinding private constructor(
         require(id.isNotBlank() && id.length <= 160 && id.none(Char::isISOControl))
         val endpoint = URI(origin)
         require(when (purpose) {
-            CredentialPurpose.ModelApi, CredentialPurpose.McpApi -> httpsOrigin(endpoint) == origin
+            CredentialPurpose.ModelApi -> dev.noema.agent.modelOrigin(endpoint) == origin
+            CredentialPurpose.McpApi, CredentialPurpose.SearchApi -> httpsOrigin(endpoint) == origin
             CredentialPurpose.SshSecret -> sshOrigin(requireNotNull(endpoint.host), endpoint.port) == origin
         })
     }
 
     companion object {
         fun forModel(profile: ModelProfile) =
-            forModelProfile(profile.profileId, httpsOrigin(profile.endpoint))
+            forModelProfile(profile.profileId, dev.noema.agent.modelOrigin(profile.endpoint))
 
         fun forModelProfile(profileId: String, origin: String) =
             CredentialBinding(profileId, origin, CredentialPurpose.ModelApi)
 
         fun forMcp(serverId: String, endpoint: URI) =
             CredentialBinding(serverId, httpsOrigin(endpoint), CredentialPurpose.McpApi)
+
+        fun forSearch(providerId: String, endpoint: URI) =
+            CredentialBinding(providerId, httpsOrigin(endpoint), CredentialPurpose.SearchApi)
 
         fun forSsh(profileId: String, host: String, port: Int) =
             CredentialBinding(profileId, sshOrigin(host, port), CredentialPurpose.SshSecret)
@@ -135,21 +139,21 @@ class AndroidCredentialStore(
         ModelCredential(secret) { lease.current }
     }
 
-    suspend fun storeHardware(binding: CredentialBinding, secret: ByteArray): CredentialWrite = installing(secret) { bytes ->
+    suspend fun storeHardware(binding: CredentialBinding, secret: ByteArray): CredentialWrite = installing(binding, secret) { bytes ->
         synchronized(approvals) { discardApproval(binding) }
         invalidateLease(binding)
         val protected = vault.protectWithHardware(binding, bytes)
         if (protected == null) fallback(binding, bytes, debugAvailable = true) else persist(binding, protected)
     }
 
-    suspend fun chooseMemoryOnly(offer: CredentialFallbackOffer, secret: ByteArray): CredentialWrite = installing(secret) { bytes ->
+    suspend fun chooseMemoryOnly(offer: CredentialFallbackOffer, secret: ByteArray): CredentialWrite = installing(offer.owner, secret) { bytes ->
         val phase = if (offer.debugAvailable) ConfirmationPhase.Choice else ConfirmationPhase.MemoryOnly
         if (!consume(offer.owner, offer.nonce, phase, bytes)) return@installing approvalExpired()
         installMemoryOnly(offer.owner, bytes)
     }
 
     /** Direct MemoryOnly choice from the focused local credential editor. */
-    suspend fun storeMemoryOnly(binding: CredentialBinding, secret: ByteArray): CredentialWrite = installing(secret) { bytes ->
+    suspend fun storeMemoryOnly(binding: CredentialBinding, secret: ByteArray): CredentialWrite = installing(binding, secret) { bytes ->
         synchronized(approvals) { discardApproval(binding) }
         installMemoryOnly(binding, bytes)
     }
@@ -172,7 +176,7 @@ class AndroidCredentialStore(
     }
 
     suspend fun confirmDebug(confirmation: CredentialDebugConfirmation, secret: ByteArray): CredentialWrite =
-        installing(secret) { bytes ->
+        installing(confirmation.owner, secret) { bytes ->
             val (owner, nonce) = confirmation.owner to confirmation.nonce
             if (!consume(owner, nonce, ConfirmationPhase.Debug, bytes)) return@installing approvalExpired()
             invalidateLease(owner)
@@ -241,12 +245,12 @@ class AndroidCredentialStore(
         approvals.remove(binding)?.digest?.fill(0)
     }
 
-    private suspend fun installing(provided: ByteArray, operation: (ByteArray) -> CredentialWrite): CredentialWrite =
+    private suspend fun installing(binding: CredentialBinding, provided: ByteArray, operation: (ByteArray) -> CredentialWrite): CredentialWrite =
         serialized {
             if (provided.size !in 1..MAX_CREDENTIAL_BYTES) return@serialized invalidKey()
             val bytes = provided.copyOf()
             try {
-                if (validCredential(bytes)) operation(bytes) else invalidKey()
+                if (validCredential(bytes, binding.purpose)) operation(bytes) else invalidKey()
             } finally {
                 bytes.fill(0)
             }
@@ -267,7 +271,13 @@ class AndroidCredentialStore(
     }
 }
 
-internal const val MAX_CREDENTIAL_BYTES = 16 * 1024
+internal const val MAX_CREDENTIAL_BYTES = dev.noema.agent.MaxWireCredentialBytes
 
-internal fun validCredential(bytes: ByteArray): Boolean =
-    bytes.size in 1..MAX_CREDENTIAL_BYTES && bytes.all { it.toInt() in 0x21..0x7e }
+internal fun validCredential(bytes: ByteArray, purpose: CredentialPurpose): Boolean {
+    if (bytes.size !in 1..MAX_CREDENTIAL_BYTES) return false
+    if (purpose == CredentialPurpose.SshSecret) {
+        return bytes.all { it.toInt() in 0x20..0x7e || it.toInt() == 10 || it.toInt() == 13 } &&
+            bytes.any { it.toInt() in 0x21..0x7e }
+    }
+    return bytes.all { it.toInt() in 0x21..0x7e }
+}

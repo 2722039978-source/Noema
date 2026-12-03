@@ -71,7 +71,9 @@ class ModelDestinationPolicy(
     internal fun modelListUrl(profile: ModelProfile): HttpUrl? {
         if (!allows(profile)) return null
         val url = validatedUrl(profile) ?: return null
+        if (profile.protocol == LlmProtocol.GeminiGenerateContent) return url.newBuilder().encodedPath("/v1beta/models").query(null).build()
         val suffix = when (profile.protocol) {
+            LlmProtocol.GeminiGenerateContent -> error("Gemini model list handled above")
             LlmProtocol.OpenAiResponses -> "/responses"
             LlmProtocol.OpenAiChat, LlmProtocol.DeepSeekChat -> "/chat/completions"
             LlmProtocol.AnthropicMessages -> "/messages"
@@ -84,8 +86,14 @@ class ModelDestinationPolicy(
         val endpoint = profile.endpoint
         val url = endpoint.toString().toHttpUrlOrNull() ?: return null
         val path = endpoint.rawPath.ifEmpty { "/" }
-        val port = if (endpoint.port == -1) 443 else endpoint.port
-        if (!url.isHttps || endpoint.rawQuery != null || url.encodedPath != path || url.port != port) return null
+        val port = if (endpoint.port != -1) endpoint.port else if (url.isHttps) 443 else 80
+        val gemini = profile.protocol == LlmProtocol.GeminiGenerateContent
+        if (gemini && (!profile.modelId.matches(Regex("[A-Za-z0-9._-]{1,160}")) ||
+                path != "/v1beta/models/${profile.modelId}:streamGenerateContent")) return null
+        val queryAllowed = if (gemini) endpoint.rawQuery == "alt=sse" else endpoint.rawQuery == null ||
+            azureVersionAllowed(profile.protocol, url.host, endpoint.rawQuery)
+        val allowedTransport = url.isHttps || (profile.allowLocalLoopback && endpoint.isModelLoopback())
+        if (!allowedTransport || !queryAllowed || url.encodedPath != path || url.port != port) return null
         val host = endpoint.host.removeSurrounding("[", "]").lowercase(Locale.ROOT)
         return url.takeIf { it.host == host }
     }
@@ -94,6 +102,7 @@ class ModelDestinationPolicy(
         if (url.port != 443) return false
         val host = url.host
         val requiredPath = when (protocol) {
+            LlmProtocol.GeminiGenerateContent -> url.encodedPath.takeIf { host == "generativelanguage.googleapis.com" }
             LlmProtocol.OpenAiResponses -> "/v1/responses".takeIf { host == "api.openai.com" }
             LlmProtocol.OpenAiChat -> "/v1/chat/completions".takeIf { host == "api.openai.com" }
             LlmProtocol.DeepSeekChat -> "/chat/completions".takeIf { host == "api.deepseek.com" }
@@ -103,7 +112,7 @@ class ModelDestinationPolicy(
     }
 
     private companion object {
-        val OFFICIAL_HOSTS = setOf("api.openai.com", "api.deepseek.com", "api.anthropic.com")
+        val OFFICIAL_HOSTS = setOf("api.openai.com", "api.deepseek.com", "api.anthropic.com", "generativelanguage.googleapis.com")
     }
 }
 
@@ -116,6 +125,7 @@ class OkHttpLlmProviderClient internal constructor(
     private val destinationPolicy: ModelDestinationPolicy,
     baseClient: OkHttpClient?,
     private val setupDiagnostics: Boolean = false,
+    private val setupLabels: ModelSetupLabels = DefaultSetupLabels,
 ) : LlmProviderClient {
     constructor(
         protocol: LlmProtocol,
@@ -138,9 +148,8 @@ class OkHttpLlmProviderClient internal constructor(
         val prepared = atRunBoundary(RunDiagnostic.RequestEncoding) {
             try {
                 withContext(Dispatchers.IO) {
-                    val draft = request.snapshotDraft()
-                    val snapshot = draft.withGrant(request.egress)
-                    val bytes = encoder.encode(draft)
+                    val snapshot = request.frozen()
+                    val bytes = snapshot.encodedBody ?: encoder.encode(snapshot.snapshotDraft())
                     PreparedRequest(snapshot, bytes, hashModelBody(bytes))
                 }
             } catch (_: IllegalArgumentException) {
@@ -151,7 +160,8 @@ class OkHttpLlmProviderClient internal constructor(
                 return@flow
             }
         }
-        if (prepared.sha256 != prepared.snapshot.egress.bodyDigest) {
+        if (prepared.sha256 != prepared.snapshot.egress.bodyDigest ||
+            !withContext(Dispatchers.IO) { encoder.attachmentsCurrent(prepared.snapshot) }) {
             emit(LlmStreamEvent.Failed(StreamFailure.SourceValidation))
             return@flow
         }
@@ -164,7 +174,7 @@ class OkHttpLlmProviderClient internal constructor(
             return@flow
         }
         try {
-            val call = transport.newCall(networkRequest(prepared, credential.secret))
+            val call = transport.modelCall(networkRequest(prepared, credential.secret), prepared.snapshot.profile, prepared.snapshot.requested)
             coroutineScope {
                 val socketCloser = launch(start = CoroutineStart.UNDISPATCHED) {
                     try { awaitCancellation() } finally { call.cancel() }
@@ -190,7 +200,7 @@ class OkHttpLlmProviderClient internal constructor(
                         val body = response.body
                         if (body == null || !isEventStream(response)) {
                             emit(LlmStreamEvent.Failed(StreamFailure.Malformed,
-                                diagnostic = "服务商未返回流式响应（HTTP ${response.code}）".takeIf { setupDiagnostics }))
+                                diagnostic = setupLabels.text(SetupMessage.NoStream, response.code).takeIf { setupDiagnostics }))
                             return@use
                         }
                         flow {
@@ -200,7 +210,7 @@ class OkHttpLlmProviderClient internal constructor(
                         }.flowOn(Dispatchers.IO).collect { event ->
                             try {
                                 emit(if (setupDiagnostics && event is LlmStreamEvent.Failed && event.http == null) {
-                                    event.copy(diagnostic = "${event.userMessage()}（HTTP ${response.code}）")
+                                    event.copy(diagnostic = "${setupLabels.text(event.reason.setupKey)} (HTTP ${response.code})")
                                 } else event)
                             } catch (failure: Exception) {
                                 call.cancel()
@@ -219,7 +229,7 @@ class OkHttpLlmProviderClient internal constructor(
                 HttpsConnectionFailure.Tls -> StreamFailure.Tls
                 null -> StreamFailure.Network
             }
-            emit(LlmStreamEvent.Failed(reason, diagnostic = if (setupDiagnostics) modelSetupFailureMessage(failure) else null))
+            emit(LlmStreamEvent.Failed(reason, diagnostic = if (setupDiagnostics) modelSetupFailureMessage(failure, setupLabels) else null))
         }
     }.onCompletion { cause ->
         if (cause is CancellationException) encoder.discardContinuations(request.scope, request.protocolSessionId)
@@ -229,7 +239,7 @@ class OkHttpLlmProviderClient internal constructor(
         .url(prepared.snapshot.profile.endpoint.toString())
         .header("Accept", "text/event-stream")
         .header("Cache-Control", "no-store")
-        .modelAuthentication(protocol, secret)
+        .modelAuthentication(prepared.snapshot.profile, secret)
         .post(ApprovedBody(prepared.bytes))
         .build()
 
@@ -244,13 +254,26 @@ class OkHttpLlmProviderClient internal constructor(
     }
 }
 
-internal fun String.isWireCredential(): Boolean = length in 1..8192 && all { it in '!'..'~' }
+const val MaxWireCredentialBytes = 16 * 1024
 
-internal fun Request.Builder.modelAuthentication(protocol: LlmProtocol, secret: String): Request.Builder = apply {
-    if (protocol == LlmProtocol.AnthropicMessages) {
+fun azureVersionAllowed(protocol: LlmProtocol, host: String, query: String?): Boolean =
+    protocol in setOf(LlmProtocol.OpenAiChat, LlmProtocol.OpenAiResponses) &&
+        host.lowercase(Locale.ROOT).endsWith(".openai.azure.com") &&
+        query in setOf("api-version=2024-06-01", "api-version=2024-10-21", "api-version=2025-04-01-preview")
+
+internal fun String.isWireCredential(): Boolean = length in 1..MaxWireCredentialBytes && all { it in '!'..'~' }
+
+internal fun ModelProfile.isAzureOpenAi() = protocol in setOf(LlmProtocol.OpenAiChat, LlmProtocol.OpenAiResponses) &&
+    endpoint.host.endsWith(".openai.azure.com", ignoreCase = true)
+
+internal fun Request.Builder.modelAuthentication(profile: ModelProfile, secret: String): Request.Builder = apply {
+    val protocol = profile.protocol
+    if (protocol == LlmProtocol.GeminiGenerateContent) header("x-goog-api-key", secret)
+    else if (protocol == LlmProtocol.AnthropicMessages) {
         header("x-api-key", secret)
         header("anthropic-version", "2023-06-01")
-    } else {
+    } else if (profile.isAzureOpenAi()) header("api-key", secret)
+    else {
         header("Authorization", "Bearer $secret")
     }
 }

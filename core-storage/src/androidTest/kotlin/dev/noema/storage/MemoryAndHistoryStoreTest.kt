@@ -48,6 +48,25 @@ class MemoryAndHistoryStoreTest {
     }
 
     @Test
+    fun presetMemoryTitlesFollowLocaleAndPreserveEditedOrUserCreatedLabels() = runBlocking {
+        withDatabase(Room.inMemoryDatabaseBuilder(context, NoemaDatabase::class.java).build()) { db ->
+            val english = context.createConfigurationContext(android.content.res.Configuration(context.resources.configuration).apply {
+                setLocale(java.util.Locale.ENGLISH)
+            }).resources
+            val memory = RoomMemoryBlockStore(db, displayResources = { english })
+            val key = "personal-preferences"
+            val legacy = english.getString(R.string.legacy_seed_preferences)
+            db.memoryBlockDao().put(MemoryBlockEntity(key, key, legacy, "", true, 1))
+            val title = english.getString(R.string.memory_seed_preferences)
+            assertEquals(title, memory.list().single().title)
+            assertEquals(key, memory.search(title).single().key)
+            assertEquals("My notes", memory.upsert(key, "My notes", "edited")?.title)
+            assertEquals(legacy, memory.upsert("custom", legacy, "mine")?.title)
+            assertEquals(setOf("My notes", legacy), memory.list().map { it.title }.toSet())
+        }
+    }
+
+    @Test
     fun renameAndDeleteAreScopedAndClearDependentRunRows() = runBlocking {
         withDatabase(Room.inMemoryDatabaseBuilder(context, NoemaDatabase::class.java).build()) { db ->
             val sessions = RoomPersistentSessionStore(db, AndroidWorkspaceStore(context, db))
@@ -107,10 +126,15 @@ class MemoryAndHistoryStoreTest {
     }
 
     @Test
-    fun migrateVersionSevenInPlaceAndSeedOnlyOnce() = runBlocking {
+    fun migrateVersionSevenInPlaceAndSeedOnlyOnce() = migrateAndCheck(7)
+
+    @Test
+    fun migrateVersionEightAndBackfillSearchIndexesInPlace() = migrateAndCheck(8)
+
+    private fun migrateAndCheck(version: Int) = runBlocking {
         val name = "memory-migration-${UUID.randomUUID()}.db"
         val schema = InstrumentationRegistry.getInstrumentation().context.assets
-            .open("dev.noema.storage.NoemaDatabase/7.json").bufferedReader().use { JSONObject(it.readText()).getJSONObject("database") }
+            .open("dev.noema.storage.NoemaDatabase/$version.json").bufferedReader().use { JSONObject(it.readText()).getJSONObject("database") }
         try {
             context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { legacy ->
                 val entities = schema.getJSONArray("entities")
@@ -129,10 +153,34 @@ class MemoryAndHistoryStoreTest {
                 legacy.execSQL("INSERT INTO `turn` (turnId, conversationId, ordinal, createdAt, userIntentRef, effortPermille) VALUES ('old-turn', 'legacy', 0, 1, 'old-user', 400)")
                 legacy.execSQL("INSERT INTO message VALUES ('old-user', 'old-turn', 0, 'User', '已有消息', 'Complete')")
                 legacy.execSQL("INSERT INTO turn_image VALUES ('old-image', 'old-turn', 0, 'image/png', X'02')")
-                legacy.version = 7
+                if (version == 8) {
+                    legacy.execSQL("INSERT INTO memory_block VALUES ('p','personal-preferences','Preferences','indexed memory',1,1)")
+                    legacy.execSQL("INSERT INTO memory_block VALUES ('l','long-term-project','Project','',1,1)")
+                }
+                legacy.version = version
             }
             withDatabase(NoemaDatabase.open(context, name)) { db ->
                 assertEquals("旧版本对话", db.sessionDao().conversation("legacy")?.title)
+                assertEquals("legacy", db.searchDao().titles("旧版本对话", 10, 0).single().conversationId)
+                assertEquals("old-user", db.searchDao().messages("已有消息", 10, 0).single().messageId)
+                if (version == 8) assertEquals("p", db.searchDao().memory("indexed", 10, 0).single().blockId)
+                db.sessionDao().renameConversation("legacy", "updated title")
+                assertTrue(db.searchDao().titles("旧版本对话", 10, 0).isEmpty())
+                assertEquals("legacy", db.searchDao().titles("updated", 10, 0).single().conversationId)
+                val search = db.searchDao()
+                val writer = db.openHelper.writableDatabase
+                writer.execSQL("UPDATE conversation SET rowid=90 WHERE conversationId='legacy'")
+                writer.execSQL("VACUUM")
+                assertEquals("legacy", search.conversations("有消", 10).single().conversationId)
+                assertEquals("legacy", search.titles("updated", 10, 0).single().conversationId)
+                db.sessionDao().renameConversation("legacy", "literal \"quote\" % _")
+                assertEquals("legacy", search.conversations("\"quote\" % _", 10).single().conversationId)
+                assertTrue(search.titles("NEAR (:*)", 10, 0).isEmpty())
+                writer.execSQL("UPDATE conversation SET archivedAt=3 WHERE conversationId='legacy'")
+                assertTrue(search.conversations("有消", 10).isEmpty())
+                assertTrue(search.messages("已有消息", 10, 0).isEmpty())
+                assertTrue(search.titles("quote", 10, 0).isEmpty())
+                assertNull(db.sessionDao().turn("old-turn")?.workspaceId)
                 assertEquals("已有消息", db.sessionDao().input("old-user", "old-turn")?.visibleBody)
                 assertEquals("old-image", db.sessionDao().images("old-turn").single().attachmentId)
                 assertNull(db.sessionDao().turn("old-turn")?.memorySnapshotId)

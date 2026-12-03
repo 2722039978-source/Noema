@@ -40,15 +40,17 @@ class CuaScriptRunner(
         val deadline = began + MAX_SCRIPT_MS
         var latest: CuaToolReceipt? = null
         var stop: CuaScriptStop? = null
+        var scriptIndex: Int? = null
 
         suspend fun send(command: CuaScriptCommand?, picture: Boolean = false): CuaToolReceipt {
             val step = base.step.copy(stepId = UUID.randomUUID().toString())
-            val request = base.copy(step = step, operation = command?.operation() ?: CuaOperation.Observe,
+            val request = base.copy(step = step, scriptIndex = scriptIndex, operation = command?.operation() ?: CuaOperation.Observe,
                 condition = (command as? AssertConditionCommand)?.target, captureImage = base.captureImage && picture)
             return perform(request)
         }
 
         for ((index, command) in script.steps.withIndex()) {
+            scriptIndex = index
             val started = now()
             if (!base.callerActive()) {
                 stop = CuaScriptStop.Stopped
@@ -82,7 +84,15 @@ class CuaScriptRunner(
                     } ?: WaitOutcome(latest, if (now() >= deadline) CuaScriptStop.TimedOut else null)
                 }
                 else -> {
-                    val current = send(command)
+                    var current = send(command)
+                    var remaining = script.retries[index] ?: 0
+                    while (remaining > 0 && current.result.effectState == CuaEffectState.NotDispatched &&
+                        current.result.reason == CuaBlockReason.SelectorNotFound && now() + 150 < deadline && base.callerActive()) {
+                        pause(150)
+                        if (!base.callerActive() || now() >= deadline) break
+                        remaining--
+                        current = send(command)
+                    }
                     val leftIntentionally = index == script.steps.lastIndex && command is SystemActionCommand &&
                         current.result.effectState == CuaEffectState.Dispatched &&
                         current.result.reason == CuaBlockReason.TargetNotVisible
@@ -98,6 +108,7 @@ class CuaScriptRunner(
         if (stop == null && !base.callerActive()) stop = CuaScriptStop.Stopped
         if (stop == null && now() >= deadline) stop = CuaScriptStop.TimedOut
         if (base.callerActive() && stop !in terminalStops && latest?.result?.reason != CuaBlockReason.TargetNotVisible) {
+            scriptIndex = null
             val terminal = send(null, picture = true)
             latest = terminal
             val terminalStop = terminal.stop()

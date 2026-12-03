@@ -21,10 +21,7 @@ internal data class CuaNodeMetadata(
     val hasChildren: Boolean = false,
 )
 
-internal enum class CuaNodeRole(val label: String) {
-    Container("区域"), ScrollArea("滚动区域"), Text("文本"), Image("图像"),
-    Action("按钮"), Choice("选择项"), Progress("进度"), Input("输入框"),
-}
+internal enum class CuaNodeRole { Container, ScrollArea, Text, Image, Action, Choice, Progress, Input }
 
 internal object CuaNodePolicy {
     private val structuralClass = Regex("(?:Layout|Group|Container|WebView|ComposeView|FlutterView|RecyclerView|ViewPager2?)$")
@@ -37,9 +34,16 @@ internal object CuaNodePolicy {
     )
     private val secretValue = Regex(
         """(?:\bsk-[a-z0-9_-]{8,}|\b(?:bearer|token|secret|password)\s*[=: ]+\s*[\w+/.-]{8,}|""" +
-            """-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:\d[ -]?){13,19}\b|^\s*\d{4,8}\s*$)""",
+            """-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:\d[ -]?){13,19}\b)""",
         RegexOption.IGNORE_CASE,
     )
+    private val shortDigits = Regex("""\s*\d{1,8}\s*""")
+    private val ordinaryNumberContext = Regex(
+        """\b(?:year|price|quantity|count|qty|postal|zip|page|search|calculator|formula)\b|年份|价格|数量|邮编|计算器""",
+    )
+    private fun privateDigits(value: String, context: String?): Boolean = shortDigits.matches(value) &&
+        (context.isNullOrBlank() || isCredential(context) || !ordinaryNumberContext.containsMatchIn(normalize(context)))
+
     private val camelBreak = Regex("(?<=[a-z0-9])(?=[A-Z])")
     private val words = Regex("[^\\p{L}\\p{N}]+")
     private val whitespace = Regex("\\s+")
@@ -65,7 +69,8 @@ internal object CuaNodePolicy {
         InputType.TYPE_TEXT_VARIATION_NORMAL, InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE,
         InputType.TYPE_TEXT_VARIATION_LONG_MESSAGE, InputType.TYPE_TEXT_VARIATION_PERSON_NAME,
         InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS, InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT,
-        InputType.TYPE_TEXT_VARIATION_FILTER,
+        InputType.TYPE_TEXT_VARIATION_FILTER, InputType.TYPE_TEXT_VARIATION_URI,
+        InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS, InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
     )
 
     fun role(node: CuaNodeMetadata): CuaNodeRole? {
@@ -97,11 +102,33 @@ internal object CuaNodePolicy {
         )
     }
 
+    private val numberField = Regex("""(?:(?:et|edit|input|field) )?(?:quantity|count|qty|year|postal(?: code)?|zip(?: code)?|page|search)(?: (?:input|field|edit text|box))?""")
+    fun isAddressField(node: CuaNodeMetadata): Boolean =
+        (node.inputType and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION) ==
+            (InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)) ||
+            normalize(node.resourceName?.substringAfterLast('/')).trim() in setOf("url", "url bar", "address bar", "omnibox", "location bar")
+
+    fun reviewableUrl(value: String): Boolean = try {
+        val uri = java.net.URI(value)
+        uri.scheme?.lowercase(Locale.ROOT) in setOf("http", "https") && !uri.host.isNullOrBlank() &&
+            uri.rawUserInfo == null && ordinaryText(value)
+    } catch (_: java.net.URISyntaxException) { false }
+
+    fun structural(node: CuaNodeMetadata) = structuralClass.containsMatchIn(node.className.orEmpty())
+
     private fun ordinaryInput(node: CuaNodeMetadata): Boolean {
         if (!node.editable) return false
         if (node.inputType == InputType.TYPE_NULL) return node.canSetText
-        return node.inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
-            node.inputType and InputType.TYPE_MASK_VARIATION in ordinaryTextVariations
+        val variation = node.inputType and InputType.TYPE_MASK_VARIATION
+        return when (node.inputType and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_TEXT -> variation in ordinaryTextVariations
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_NORMAL &&
+                numberField.matches(normalize(node.resourceName?.substringAfterLast('/')).trim())
+            InputType.TYPE_CLASS_PHONE -> false
+            InputType.TYPE_CLASS_DATETIME -> variation in setOf(InputType.TYPE_DATETIME_VARIATION_NORMAL,
+                InputType.TYPE_DATETIME_VARIATION_DATE, InputType.TYPE_DATETIME_VARIATION_TIME)
+            else -> false
+        }
     }
 
     private fun passwordType(inputType: Int): Boolean {
@@ -114,6 +141,14 @@ internal object CuaNodePolicy {
         }
     }
 
+    private val screenWideHazards = setOf(
+        CuaActionClass.Pay, CuaActionClass.Transfer, CuaActionClass.GrantSensitivePermission, CuaActionClass.Handoff,
+    )
+
+    fun isScreenHazard(effect: CuaActionClass?, node: CuaNodeMetadata, root: Boolean, heading: Boolean): Boolean =
+        effect in screenWideHazards && (root || heading || role(node) in setOf(CuaNodeRole.Text, CuaNodeRole.Container) ||
+            (node.hasChildren && node.clickable) || isCredential(node.resourceName?.substringAfterLast('/')))
+
     fun hazard(vararg observations: String?): CuaActionClass? {
         val normalized = observations.map { normalize(it).trim() }
         return hazards.firstOrNull { (_, pattern) -> normalized.any(pattern::containsMatchIn) }?.first
@@ -123,30 +158,30 @@ internal object CuaNodePolicy {
         effect.takeIf { it in actions }
     }
 
-    fun label(value: CharSequence?): String? {
+    fun label(value: CharSequence?, context: String? = null): String? {
         if (value == null) return ""
         if (value.length > LABEL_SCAN_LIMIT || value.any { Character.getType(it) == Character.FORMAT.toInt() }) return null
         val bounded = value.take(LABEL_SCAN_LIMIT).toString()
-        if (isCredential(bounded) || secretValue.containsMatchIn(bounded)) return null
+        if (isCredential(bounded) || privateDigits(bounded, context) || secretValue.containsMatchIn(bounded)) return null
         val cleaned = bounded.map { char ->
             if (char.isISOControl() || Character.getType(char) == Character.FORMAT.toInt()) ' ' else char
         }.joinToString("").trim().replace(whitespace, " ")
         return cleaned.substring(0, cleaned.offsetByCodePoints(0, minOf(80, cleaned.codePointCount(0, cleaned.length))))
     }
 
-    fun ordinaryText(value: String): Boolean = value.isNotBlank() && value.length <= 1_000 &&
+    fun ordinaryText(value: String, context: String? = null): Boolean = value.isNotBlank() && value.length <= 1_000 &&
         value.none { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() } &&
-        !isCredential(value) && !secretValue.containsMatchIn(value)
+        !isCredential(value) && !privateDigits(value, context) && !secretValue.containsMatchIn(value)
 
     fun isCredential(value: String?): Boolean = secret.containsMatchIn(normalize(value))
 
     fun boundedText(value: CharSequence?): String? = value?.take(LABEL_SCAN_LIMIT)?.toString()
 
-    fun fieldLabel(resource: String?): String = when (normalize(resource).trim()) {
-        "search", "search box", "search input", "search field", "query" -> "搜索"
-        "title", "note title" -> "标题"
-        "note", "note body", "description", "draft", "comment" -> "正文"
-        else -> ""
+    fun fieldLabel(resource: String?): Int? = when (normalize(resource).trim()) {
+        "search", "search box", "search input", "search field", "query" -> R.string.cua_field_search
+        "title", "note title" -> R.string.cua_field_title
+        "note", "note body", "description", "draft", "comment" -> R.string.cua_field_body
+        else -> null
     }
 
     private fun normalize(value: String?): String = Normalizer.normalize(value.orEmpty(), Normalizer.Form.NFKC)

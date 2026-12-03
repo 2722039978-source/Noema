@@ -1,5 +1,6 @@
 package dev.noema.design
 
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -10,15 +11,31 @@ import org.junit.Test
 
 class NoemaTokensTest {
     @Test
+    fun darkStatusAndDiffTextRetainReadableContrast() {
+        val palette = NoemaPalette(dark = true)
+        assertEquals(0xFF15171B.toInt(), palette.Canvas.toArgb())
+        val pairs = StatusTone.entries.map { it.foreground(true) to it.background(true) } + listOf(
+            palette.DiffAddInk to palette.DiffAddSurface,
+            palette.DiffRemoveInk to palette.DiffRemoveSurface,
+            palette.InkMuted to palette.Canvas,
+        )
+        for ((ink, background) in pairs) {
+            val ratio = (ink.luminance() + .05f) / (background.luminance() + .05f)
+            org.junit.Assert.assertTrue("contrast $ratio", ratio >= 4.5f)
+        }
+    }
+
+    @Test
     fun fixedPaletteMatchesTheWhiteCanvasAndEffortTrack() {
-        assertEquals(0xFFFFFFFF.toInt(), NoemaColors.Canvas.toArgb())
-        assertEquals(0xFFF6F7FA.toInt(), NoemaColors.Surface.toArgb())
-        assertEquals(0xFFE6E8F0.toInt(), NoemaColors.Hairline.toArgb())
-        assertEquals(0xFFF2F4F8.toInt(), NoemaColors.UserMessage.toArgb())
-        assertEquals(0xFF0E0F12.toInt(), NoemaColors.Ink.toArgb())
-        assertEquals(0xFF1346C9.toInt(), NoemaColors.EffortStart.toArgb())
-        assertEquals(0xFF735BF5.toInt(), NoemaColors.EffortMid.toArgb())
-        assertEquals(0xFF9F5EF8.toInt(), NoemaColors.EffortEnd.toArgb())
+        val palette = NoemaPalette(dark = false)
+        assertEquals(0xFFFFFFFF.toInt(), palette.Canvas.toArgb())
+        assertEquals(0xFFF6F7FA.toInt(), palette.Surface.toArgb())
+        assertEquals(0xFFE6E8F0.toInt(), palette.Hairline.toArgb())
+        assertEquals(0xFFF2F4F8.toInt(), palette.UserMessage.toArgb())
+        assertEquals(0xFF0E0F12.toInt(), palette.Ink.toArgb())
+        assertEquals(0xFF1346C9.toInt(), palette.EffortStart.toArgb())
+        assertEquals(0xFF735BF5.toInt(), palette.EffortMid.toArgb())
+        assertEquals(0xFF9F5EF8.toInt(), palette.EffortEnd.toArgb())
         assertEquals(48.dp, NoemaSpacing.TouchTarget)
         assertEquals(36.dp, NoemaSpacing.EffortRail)
         assertEquals(32.dp, NoemaSpacing.CompactEffortRail)
@@ -35,8 +52,8 @@ class NoemaTokensTest {
         )
         assertEquals(StatusTone.entries.toSet(), expected.keys)
         expected.forEach { (tone, pair) ->
-            assertEquals(tone.name, pair.first.toInt(), tone.background.toArgb())
-            assertEquals(tone.name, pair.second.toInt(), tone.foreground.toArgb())
+            assertEquals(tone.name, pair.first.toInt(), tone.background(false).toArgb())
+            assertEquals(tone.name, pair.second.toInt(), tone.foreground(false).toArgb())
         }
     }
 

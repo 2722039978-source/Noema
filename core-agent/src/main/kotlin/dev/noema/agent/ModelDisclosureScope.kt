@@ -16,6 +16,25 @@ class ModelDisclosureScope(
     )
     private val sources = mutableMapOf<String, Source>()
 
+    private val untrusted = mutableSetOf<String>()
+    private var liveUntrusted = false
+
+    /** Only locally identified tool owners may mark a turn. Marks never expire during that turn. */
+    @Synchronized
+    fun markUntrusted(origin: String) = rememberUntrusted(origin, currentTurn = true)
+
+    @Synchronized
+    fun rememberUntrusted(origin: String, currentTurn: Boolean) {
+        require(origin.substringBefore(':') in setOf("untrusted-web", "untrusted-mcp", "untrusted-cua", "untrusted-linux", "untrusted-history"))
+        untrusted.add(origin)
+        if (currentTurn) liveUntrusted = true
+    }
+
+    fun isSelectedProfile(candidate: ModelProfile?) = profile == candidate
+
+    @Synchronized
+    fun hasUntrustedInput() = untrusted.isNotEmpty()
+
     @Synchronized
     fun register(sourceRef: String, disclosure: ModelDisclosure, permitsOtherDestinations: Boolean = true) {
         require(sourceRef.isNotBlank())
@@ -78,7 +97,7 @@ class ModelDisclosureScope(
         return PermissionFacts(
             epoch = epoch,
             privacyAllows = sourceAccess != ModelDisclosure.LocalOnly,
-            requiresConfirmation = sourceAccess == ModelDisclosure.ConfirmForRequest,
+            requiresConfirmation = liveUntrusted || sourceAccess == ModelDisclosure.ConfirmForRequest,
             lowRisk = sourceAccess == ModelDisclosure.AlreadyAuthorized,
             humanSummary = "向 ${egress.origin} 发送本次请求涉及的 ${egress.orderedSourceRefs.size} 项数据来源",
         )
@@ -87,6 +106,9 @@ class ModelDisclosureScope(
     private fun record(sourceRef: String, source: Source) {
         val previous = sources[sourceRef]
         require(previous == null || previous == source) { "Source already registered with different provenance" }
+        if (sourceRef.substringBefore(':') in setOf("untrusted-web", "untrusted-mcp", "untrusted-cua", "untrusted-linux", "untrusted-history")) {
+            markUntrusted(sourceRef)
+        }
         sources[sourceRef] = source
     }
 

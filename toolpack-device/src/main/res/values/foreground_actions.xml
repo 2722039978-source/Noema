@@ -1,0 +1,15 @@
+<resources>
+    <string name="device_clip_limit">Clipboard text exceeds the read limit.</string>
+    <string name="device_share_unverified">This file has no verified read-only share target.</string>
+    <string name="device_share">Share</string>
+    <string name="device_foreground">Keep Noema in an unlocked foreground window.</string>
+    <string name="device_clip_empty">There is no text on the clipboard.</string>
+    <string name="device_clip_type">Only a single plain-text clipboard item can be approved for reading.</string>
+    <string name="device_unavailable">System action unavailable.</string>
+    <string name="device_invalid">Text is empty, too long, or contains unsupported characters.</string>
+    <string name="device_clip_unknown">The clipboard result could not be verified.</string>
+    <string name="device_unknown">Unknown</string>
+    <string name="device_on">On</string>
+    <string name="device_off">Off</string>
+    <string name="device_status">API %1$d · Battery %2$s · Power saver %3$s</string>
+</resources>
